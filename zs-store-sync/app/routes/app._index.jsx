@@ -1031,7 +1031,13 @@ export default function Index() {
                   <button
                     className="zs-fb-cta"
                     type="button"
-                    onClick={() => window.dispatchEvent(new Event("zs:open-support"))}
+                    onClick={() => {
+                      // Zilancer's own live chat; without it (not loaded yet) the email opens instead.
+                      try {
+                        if (window.ZilancerChat && typeof window.ZilancerChat.open === "function") return window.ZilancerChat.open();
+                      } catch { /* chat not loaded */ }
+                      window.open("mailto:contact@zilancer.com?subject=ZS%20StoreSync%20support", "_blank", "noopener");
+                    }}
                   >
                     {t("Chat with us")}
                   </button>

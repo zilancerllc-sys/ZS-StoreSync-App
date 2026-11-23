@@ -334,11 +334,16 @@ function PlanCard({ plan }) {
   );
 }
 
-// The chat script loads only when asked for (app.jsx SupportChat listens for
-// this event), so "Chat with us" asks for it instead of opening an email.
 function openChat(e) {
-  e.preventDefault();
-  window.dispatchEvent(new Event("zs:open-support"));
+  try {
+    // Zilancer's own live chat (support.zilancer.com); falls through to email if not loaded.
+    if (window.ZilancerChat && typeof window.ZilancerChat.open === "function") {
+      e.preventDefault();
+      window.ZilancerChat.open();
+    }
+  } catch {
+    // chat not ready: the link falls through to email
+  }
 }
 
 function SupportCard({ shop }) {

@@ -3,11 +3,11 @@ import { isCompShop } from "../credits.server";
 import { Await, Outlet, useLoaderData, useLocation, useRouteError } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { AppProvider } from "@shopify/shopify-app-react-router/react";
-import { MessageCircle } from "lucide-react";
 import { authenticate } from "../shopify.server";
 import { syncAffiliate } from "../lib/affiliate.server";
 import { isOwnerShop } from "../lib/owner.server";
 import prisma from "../db.server";
+import { chatIdentity } from "../lib/chat-identity.server";
 import { I18nProvider, useT } from "../i18n";
 import { messagesFor, resolveLocale } from "../i18n/messages.server";
 
@@ -15,101 +15,65 @@ import SetupBar from "../components/SetupBar.jsx";
 import SetupStatus from "../components/SetupStatus.jsx";
 import AppSidebar, { SIDEBAR_STYLES, activeItemFor } from "../components/AppSidebar.jsx";
 import { setupStatus } from "../lib/setup-status.server";
-const TAWK_SRC = "https://embed.tawk.to/6a538d517c60fa1d457184bb/1jtb60286";
-
-// Support chat, loaded only when the merchant asks for it.
-//
-// This used to mount on every screen: a third-party script on every page of an
-// embedded admin app, receiving the shop's domain as the visitor name whether
-// or not support was ever wanted. Now nothing leaves the page until the button
-// is clicked — at which point the merchant has actively chosen to start a
-// conversation, which is also when identifying their store is actually useful.
-// The install email and plan go with the store name, so a chat the merchant
-// leaves can still be answered by email.
-function SupportChat({ shop, email, plan }) {
-  const t = useT();
-  const [state, setState] = useState("idle"); // idle | loading | ready
-  const stateRef = useRef(state);
-  stateRef.current = state;
-
-  const openChat = () => {
-    if (stateRef.current === "ready") {
-      window.Tawk_API?.maximize?.();
-      return;
-    }
-    if (stateRef.current === "loading") return;
-    setState("loading");
-
-    window.Tawk_API = window.Tawk_API || {};
-    if (shop) window.Tawk_API.visitor = email ? { name: shop, email } : { name: shop };
-    // Tawk renders its own launcher once the script is up, so if onLoad never
-    // fires we still have to stand down — otherwise this button sits on
-    // "Opening…" next to a working chat bubble.
-    const settle = setTimeout(() => setState("ready"), 8000);
-    window.Tawk_API.onLoad = () => {
-      clearTimeout(settle);
-      setState("ready");
-      try {
-        window.Tawk_API.setAttributes({ store: shop || "", plan: plan || "free" }, () => {});
-      } catch { /* attributes are a convenience */ }
-      window.Tawk_API?.maximize?.();
-    };
-    window.Tawk_LoadStart = new Date();
-
-    const script = document.createElement("script");
-    script.async = true;
-    script.src = TAWK_SRC;
-    script.charset = "UTF-8";
-    script.setAttribute("crossorigin", "*");
-    // Let the merchant try again instead of leaving the button spinning.
-    script.onerror = () => {
-      clearTimeout(settle);
-      setState("idle");
-    };
-    document.head.appendChild(script);
+// Runs fn once the page has loaded and the browser has a quiet moment, so a
+// third-party script never competes with the page's first paint, hydration or a
+// merchant's first clicks. Returns a cancel function for an effect's cleanup.
+function whenPageIdle(fn, delay = 0) {
+  let cancelled = false;
+  let timer = null;
+  let idle = null;
+  const go = () => { if (!cancelled) fn(); };
+  const run = () => {
+    timer = setTimeout(() => {
+      if (window.requestIdleCallback) idle = window.requestIdleCallback(go, { timeout: 3000 });
+      else go();
+    }, delay);
   };
+  if (document.readyState === "complete") run();
+  else window.addEventListener("load", run, { once: true });
+  return () => {
+    cancelled = true;
+    clearTimeout(timer);
+    window.removeEventListener("load", run);
+    if (idle != null && window.cancelIdleCallback) window.cancelIdleCallback(idle);
+  };
+}
 
-  // Pages open the chat (e.g. the Home "Need a hand?" card) by dispatching
-  // this event, so the script still loads only when someone asks for it.
-  useEffect(() => {
-    window.addEventListener("zs:open-support", openChat);
-    return () => window.removeEventListener("zs:open-support", openChat);
-  });
+// Zilancer's own live chat, owner 2026-11-23: one conversation per store that
+// never ends, and no email form -- the signed token from the loader
+// (lib/chat-identity.server.js) says who the merchant is. Tawk.to was removed on
+// the owner's word. Loaded on idle so it never slows the admin.
+// support.zilancer.com, never affiliate.zilancer.com: ad blockers block hosts
+// named "affiliate.*" when requested from other sites.
+const ZCHAT_SRC = "https://support.zilancer.com/support/widget.js";
+// ZS StoreSync's brand colour (white text on it reads well).
+const ZCHAT_COLOR = "#b05e1e";
+function loadZilancerChat(token) {
+  if (document.getElementById("zilancer-chat-script")) return;
+  const s = document.createElement("script");
+  s.id = "zilancer-chat-script";
+  s.src = ZCHAT_SRC;
+  s.defer = true;
+  s.setAttribute("data-app", "zs-store-sync");
+  s.setAttribute("data-identity", token);
+  s.setAttribute("data-color", ZCHAT_COLOR);
+  s.onerror = () => s.remove();
+  document.head.appendChild(s);
+}
 
-  // Once loaded, Tawk renders its own launcher — showing ours too would put
-  // two chat bubbles in the same corner.
-  if (state === "ready") return null;
-
-  return (
-    <button
-      type="button"
-      onClick={openChat}
-      aria-label={t("Contact support")}
-      disabled={state === "loading"}
-      style={{
-        position: "fixed",
-        right: 20,
-        bottom: 20,
-        zIndex: 999,
-        display: "inline-flex",
-        alignItems: "center",
-        gap: 8,
-        padding: "11px 16px",
-        borderRadius: 999,
-        border: "none",
-        background: "#a98b76",
-        color: "#fff",
-        fontSize: 13.5,
-        fontWeight: 600,
-        fontFamily: "inherit",
-        cursor: state === "loading" ? "wait" : "pointer",
-        boxShadow: "0 6px 20px rgba(58,49,40,.22)",
-      }}
-    >
-      <MessageCircle size={16} />
-      {state === "loading" ? t("Opening…") : t("Support")}
-    </button>
-  );
+// eslint-disable-next-line react/prop-types
+function SupportChat({ tokenP }) {
+  // The loader data (and so tokenP) is new after every revalidation; keyed on it,
+  // the effect would be cancelled before the idle moment ever came. Read the
+  // latest value from a ref and run once.
+  const latest = useRef(tokenP);
+  latest.current = tokenP;
+  useEffect(() => whenPageIdle(() => {
+    Promise.resolve(latest.current)
+      .catch(() => null)
+      .then((token) => { if (token) loadZilancerChat(token); });
+  }, 1500), []);
+  return null;
 }
 
 export const loader = async ({ request }) => {
@@ -128,13 +92,19 @@ export const loader = async ({ request }) => {
     prisma.subscription.findUnique({ where: { shop: session.shop }, select: { plan: true } }).catch(() => null),
   ]);
 
+  // Not awaited: the page renders at once, the setup bar fills in after.
+  const setupP = setupStatus(session.shop).catch(() => null);
+  const plan = isCompShop(session.shop) ? "pro" : sub?.plan || null;
+  // Own live chat identity: not awaited either (null = no chat).
+  const chatTokenP = chatIdentity({ admin, shop: session.shop, email: contact?.email || null, plan, setupP });
+
   return {
-    // Not awaited: the page renders at once, the setup bar fills in after.
-    setup: setupStatus(session.shop).catch(() => null),
+    chatToken: chatTokenP,
+    setup: setupP,
     apiKey: process.env.SHOPIFY_API_KEY || "",
     shop: session.shop,
     supportEmail: contact?.email || null,
-    plan: isCompShop(session.shop) ? "pro" : sub?.plan || null,
+    plan,
     isOwner: isOwnerShop(session.shop),
     locale,
     messages: messagesFor(locale),
@@ -149,16 +119,16 @@ export function shouldRevalidate({ nextUrl, defaultShouldRevalidate }) {
 }
 
 export default function App() {
-  const { apiKey, shop, supportEmail, plan, isOwner, locale, messages, setup } = useLoaderData();
+  const { apiKey, shop, supportEmail, plan, isOwner, locale, messages, setup, chatToken } = useLoaderData();
 
   return (
     <I18nProvider locale={locale} messages={messages}>
-      <AppShell apiKey={apiKey} shop={shop} supportEmail={supportEmail} plan={plan} isOwner={isOwner} setup={setup} />
+      <AppShell apiKey={apiKey} shop={shop} supportEmail={supportEmail} plan={plan} isOwner={isOwner} setup={setup} chatToken={chatToken} />
     </I18nProvider>
   );
 }
 
-function AppShell({ apiKey, shop, supportEmail, plan, isOwner, setup }) {
+function AppShell({ apiKey, shop, supportEmail, plan, isOwner, setup, chatToken }) {
   const t = useT();
   const location = useLocation();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -199,7 +169,7 @@ function AppShell({ apiKey, shop, supportEmail, plan, isOwner, setup }) {
   // Bridge — the `embedded` prop it used to need is gone.
   return (
     <AppProvider apiKey={apiKey}>
-      <SupportChat shop={shop} email={supportEmail} plan={plan} />
+      <SupportChat tokenP={chatToken} />
       <s-app-nav>
         <s-link href="/app">{t("Dashboard")}</s-link>
         <s-link href="/app/start">{t("Get Started")}</s-link>
