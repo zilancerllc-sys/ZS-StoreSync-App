@@ -49,7 +49,7 @@ export const RECOMMENDED_APPS = [
     category: "Product 3D & 360",
     description: "Convert more visitors with interactive 360-degree product spins generated automatically using AI.",
     link: "https://apps.shopify.com/zs-spin-view",
-    icon: "https://cdn.shopify.com/app-store/listing_images/9a4e12c15d721c7f7a030cf4b67e5756/icon/CK7TjLuH1pQDEAE=.png",
+    icon: "https://cdn.shopify.com/app-store/listing_images/9a4e12c15d721c7f7a030cf4b67e5756/icon/CKLR952lhJgDEAE=.png",
     colorClass: "plum",
     badge: "Free plan available",
   },
