@@ -27,6 +27,14 @@ const TEXT_FIELDS = {
   VARIANT_TITLE: "variantTitle",
 };
 
+// Each condition carries its own matchType over its `values`. We always send
+// one value, so ANY and ALL mean the same thing, but Shopify rejects ALL when
+// the relation is EQUALS ("Match type must be ANY when relation is equals"),
+// which made category / title / type / vendor "equals" collections fail.
+function valuesMatchType(relation) {
+  return relation === "EQUALS" ? "ANY" : "ALL";
+}
+
 function categoryGid(value) {
   const v = String(value);
   return v.startsWith("gid://") ? v : `gid://shopify/TaxonomyCategory/${v}`;
@@ -47,7 +55,7 @@ function ruleToCondition(rule, shop) {
     const r = TEXT_RELATIONS[relation];
     if (!r) return null;
     return {
-      condition: { [TEXT_FIELDS[column]]: { relation: r, values, matchType: "ALL" } },
+      condition: { [TEXT_FIELDS[column]]: { relation: r, values, matchType: valuesMatchType(r) } },
     };
   }
   if (column === "PRODUCT_CATEGORY_ID" || column === "PRODUCT_CATEGORY_ID_WITH_DESCENDANTS") {
@@ -62,7 +70,7 @@ function ruleToCondition(rule, shop) {
               includeDescendants: column === "PRODUCT_CATEGORY_ID_WITH_DESCENDANTS",
             },
           ],
-          matchType: "ALL",
+          matchType: valuesMatchType(relation),
         },
       },
     };
