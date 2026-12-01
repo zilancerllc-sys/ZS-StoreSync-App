@@ -56,3 +56,7 @@ redirect_urls = [
 
 [build]
 automatically_update_urls_on_dev = true
+
+# No storefront code; declared because of write_themes (Shopify blocks deploys without this from 2026-12-08).
+[network_access]
+allowed_sources = []
