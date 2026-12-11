@@ -19,6 +19,7 @@ import { Buffer } from "node:buffer";
 import { customerRef } from "./redact.server";
 import { sourcesFromRuleSet } from "./lib/collection-sources";
 import { completeProduct, mediaInputs, chunk, MAX_VARIANTS } from "./lib/product-paging.js";
+import { variantSellingFields } from "./lib/variant-selling.js";
 import {
   isCustomizationFile,
   fileTooBig,
@@ -219,9 +220,9 @@ async function publishToOnlineStore(ctx, id, label) {
 // the list query and in the follow-up page queries below, so a product with
 // more than one page of any of them is read completely (completeProduct).
 const VARIANT_FIELDS = `
-  sku title price compareAtPrice barcode
+  sku title price compareAtPrice barcode taxable inventoryPolicy
   inventoryQuantity
-  inventoryItem { measurement { weight { value unit } } }
+  inventoryItem { tracked requiresShipping countryCodeOfOrigin harmonizedSystemCode unitCost { amount } measurement { weight { value unit } } }
   selectedOptions { name value }
   metafields(first: 50) { pageInfo { hasNextPage } edges { node { namespace key value type } } }`;
 const MEDIA_FIELDS = `
@@ -441,7 +442,9 @@ function variantBulkInput(v, withOptionValues, metafields, ctx = null, existing 
     ...fields,
     barcode: v.barcode ?? undefined,
   };
-  const invItem = {};
+  const selling = variantSellingFields(v);
+  Object.assign(input, selling.variant);
+  const invItem = { ...selling.inventoryItem };
   if (v.sku) invItem.sku = v.sku;
   const w = v.inventoryItem?.measurement?.weight;
   if (w?.value != null)
