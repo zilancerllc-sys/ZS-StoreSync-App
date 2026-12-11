@@ -302,6 +302,7 @@ const Q_PRODUCTS = `#graphql
       edges { node {
         id title handle descriptionHtml vendor productType tags status templateSuffix
         isGiftCard requiresSellingPlan publishedAt
+        category { id }
         seo { title description }
         options { name values }
         variants(first: 100) {
@@ -446,6 +447,7 @@ const M_PRODUCT_OPTIONS_CREATE = `#graphql
 // `productOptions` are create-only, and sending them makes productUpdate fail
 // input coercion. Keep only the fields the update input actually accepts.
 const PRODUCT_UPDATE_FIELDS = [
+  "category",
   "title",
   "handle",
   "descriptionHtml",
@@ -798,6 +800,8 @@ async function migrateProducts(ctx) {
       descriptionHtml: p.descriptionHtml,
       vendor: p.vendor,
       productType: p.productType,
+      // Shopify's product taxonomy is shared by every store, so the id carries over
+      category: p.category?.id || undefined,
       tags: p.tags,
       status: p.status || "ACTIVE",
       templateSuffix: p.templateSuffix || null,
