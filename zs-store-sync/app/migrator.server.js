@@ -20,6 +20,7 @@ import { customerRef } from "./redact.server";
 import { sourcesFromRuleSet } from "./lib/collection-sources";
 import { completeProduct, mediaInputs, chunk, MAX_VARIANTS } from "./lib/product-paging.js";
 import { variantSellingFields } from "./lib/variant-selling.js";
+import { channelPlan } from "./lib/channel-mirror.js";
 import {
   isCustomizationFile,
   fileTooBig,
@@ -192,6 +193,69 @@ async function getOnlineStorePublicationId(ctx) {
     );
   }
   return ctx._onlineStorePub;
+}
+
+const Q_SOURCE_CHANNELS = `#graphql
+  query SourceChannels($id: ID!) {
+    node(id: $id) {
+      ... on Product { resourcePublications(first: 50, onlyPublished: true) { nodes { publication { name } } } }
+      ... on Collection { resourcePublications(first: 50, onlyPublished: true) { nodes { publication { name } } } }
+    }
+  }`;
+
+const M_PUBLISHABLE_UNPUBLISH = `#graphql
+  mutation Unpublish($id: ID!, $input: [PublicationInput!]!) {
+    publishableUnpublish(id: $id, input: $input) {
+      userErrors { field message }
+    }
+  }`;
+
+async function targetPublications(ctx) {
+  if (ctx._targetPubs !== undefined) return ctx._targetPubs;
+  ctx._targetPubs = null;
+  try {
+    const d = await gql(ctx.target, Q_PUBLICATIONS);
+    ctx._targetPubs = (d?.publications?.edges || []).map((e) => e.node);
+  } catch {
+    /* scope not granted: fall back to the Online Store only */
+  }
+  return ctx._targetPubs;
+}
+
+// Put a created/updated product or collection on the same sales channels as
+// the source item (by channel name), and take it off the others. If either
+// store won't tell us its channels, fall back to the Online Store rule.
+async function mirrorChannels(ctx, sourceId, targetId, label, publishedFallback) {
+  let names = null;
+  try {
+    const d = await gql(ctx.source, Q_SOURCE_CHANNELS, { id: sourceId });
+    const nodes = d?.node?.resourcePublications?.nodes;
+    if (Array.isArray(nodes)) names = nodes.map((n) => n.publication?.name).filter(Boolean);
+  } catch {
+    /* source can't read publications */
+  }
+  const pubs = names ? await targetPublications(ctx) : null;
+  if (!names || !pubs?.length) {
+    if (publishedFallback) await publishToOnlineStore(ctx, targetId, label);
+    return;
+  }
+  const plan = channelPlan(names, pubs);
+  for (const [mutation, key, ids] of [
+    [M_PUBLISHABLE_PUBLISH, "publishablePublish", plan.publish],
+    [M_PUBLISHABLE_UNPUBLISH, "publishableUnpublish", plan.unpublish],
+  ]) {
+    if (!ids.length) continue;
+    try {
+      const d = await gql(ctx.target, mutation, {
+        id: targetId,
+        input: ids.map((publicationId) => ({ publicationId })),
+      });
+      const errs = d?.[key]?.userErrors;
+      if (errs?.length) ctx.onLog(`  ⚠ Sales channels not matched: ${label} — ${errText(errs)}`);
+    } catch (err) {
+      ctx.onLog(`  ⚠ Sales channels not matched: ${label} — ${String(err.message).slice(0, 100)}`);
+    }
+  }
 }
 
 async function publishToOnlineStore(ctx, id, label) {
@@ -799,6 +863,7 @@ async function migrateProducts(ctx) {
         } else {
           counters.updated++;
           onLog(`↻ Updated: ${p.title}`);
+          await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
         }
       } catch (err) {
         counters.failed++;
@@ -906,9 +971,9 @@ async function migrateProducts(ctx) {
         }
       }
 
-      // mirror the source: only what was live on its Online Store goes live
-      if (newProduct?.id && p.publishedAt) {
-        await publishToOnlineStore(ctx, newProduct.id, p.title);
+      // mirror the source: the same sales channels, nothing more
+      if (newProduct?.id) {
+        await mirrorChannels(ctx, p.id, newProduct.id, p.title, !!p.publishedAt);
       }
 
       counters.created++;
@@ -1142,6 +1207,7 @@ async function migrateCollections(ctx) {
         } else {
           counters.updated++;
           onLog(`↻ Updated: ${c.title}`);
+          await mirrorChannels(ctx, c.id, existingCol.id, c.title, true);
           if (!c.ruleSet) {
             await linkCollectionProducts(ctx, existingCol.id, c);
           }
@@ -1177,7 +1243,7 @@ async function migrateCollections(ctx) {
         // #7 — manual collection: copy product membership by handle
         const newCollectionId = data?.collectionCreate?.collection?.id || null;
         if (newCollectionId) {
-          await publishToOnlineStore(ctx, newCollectionId, c.title);
+          await mirrorChannels(ctx, c.id, newCollectionId, c.title, true);
         }
         if (!c.ruleSet && newCollectionId) {
           await linkCollectionProducts(ctx, newCollectionId, c);
