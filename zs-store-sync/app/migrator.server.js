@@ -5022,11 +5022,17 @@ async function migrateTranslations(ctx) {
             counters.skipped++;
             continue;
           }
-          const r = await gql(target, M_TRANSLATIONS_REGISTER, {
-            resourceId: targetId,
-            translations,
-          });
-          const errs = r?.translationsRegister?.userErrors;
+          // Shopify takes at most 100 keys per translationsRegister call (and 250 items per
+          // input array), so big resources such as theme JSON templates go in chunks.
+          const errs = [];
+          for (let i = 0; i < translations.length; i += 100) {
+            const r = await gql(target, M_TRANSLATIONS_REGISTER, {
+              resourceId: targetId,
+              translations: translations.slice(i, i + 100),
+            });
+            errs.push(...(r?.translationsRegister?.userErrors || []));
+            if (i + 100 < translations.length) await sleep(120);
+          }
           if (errs?.length) {
             counters.failed++;
             onLog(`✕ Translation failed: ${label} — ${errText(errs)}`);
