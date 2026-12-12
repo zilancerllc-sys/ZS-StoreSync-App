@@ -4803,8 +4803,7 @@ async function migrateInventory(ctx) {
   };
 
   for (const item of items) {
-    // every write here is charged (updates too), so sync mode must stop at the limit as well
-    if (!ctx.hasQuota()) {
+    if (ctx.stopOnQuota()) {
       onLog("Quota reached — stopping stock levels.");
       break;
     }
@@ -5119,8 +5118,7 @@ async function migrateTranslations(ctx) {
 
   for (const locale of locales) {
     for (const type of TRANSLATION_ORDER) {
-      // every write here is charged (updates too), so sync mode must stop at the limit as well
-      if (!ctx.hasQuota()) {
+      if (ctx.stopOnQuota()) {
         onLog("Quota reached — stopping translations.");
         return;
       }
@@ -5147,8 +5145,7 @@ async function migrateTranslations(ctx) {
       let unmatched = 0;
 
       for (const res of resources) {
-        // every write here is charged (updates too), so sync mode must stop at the limit as well
-        if (!ctx.hasQuota()) {
+        if (ctx.stopOnQuota()) {
           onLog("Quota reached — stopping translations.");
           return;
         }
