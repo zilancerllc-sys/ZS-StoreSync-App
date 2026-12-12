@@ -11,6 +11,7 @@ export const NO_EMAIL_SHOPS = new Set([
   "miro-makauri.myshopify.com", // Miro&Makauri
   "jf7cn8-00.myshopify.com", // NariLuxe
   "i1pjmn-1n.myshopify.com", // Zilancer
+  "ts33wf-ih.myshopify.com", // Zilancer (new owner store, 2026-12-11)
   "verduurzamingscentrumnederland.myshopify.com", // Verduurzamingscentrumnederland
   "makspatch-fiybr0gi.myshopify.com", // Mak's Patch
   "pkr0z0-gr.myshopify.com", // ZS Sections
