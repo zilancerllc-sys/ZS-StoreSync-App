@@ -214,6 +214,8 @@ export async function loadOwnerDashboard(periodKey = "7d") {
       stuck: active && !live && !isSource && !!installedAt && now - new Date(installedAt).getTime() > STUCK_AFTER_MS,
       reviewedAt: iso(meta?.reviewedAt),
       reviewAskedAt: iso(c?.reviewAskSentAt),
+      // Last free setup offer sent from the dashboard (lifecycle offerSetupByHand).
+      setupOfferAt: iso([...(eventsOf[shop] || [])].reverse().find((e) => e.type === "setup_offer")?.createdAt),
       canEmail: !!(c?.email && c.optedIn && !c.unsubscribedAt && !c.uninstalledAt) && !isNoEmail({ shop, email }),
       // On the owner's no-email list (lib/no-email.js): never emailed, by any path.
       noEmail: isNoEmail({ shop, email }),

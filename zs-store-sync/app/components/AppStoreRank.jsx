@@ -55,7 +55,8 @@ function Difficulty({ n }) {
   return <span className={`od-chip ${cls}`} title={`The first 10 apps average ${n} reviews`}>{label} · {n}</span>;
 }
 
-const pos = (n) => (n == null ? <span className="rk-mut">not in top 120</span> : <span className="rk-pos">#{n}</span>);
+// depth = how far that day's read went (600 now; older rows went to 120).
+const pos = (n, depth) => (n == null ? <span className="rk-mut">{(depth ?? 0) >= 600 ? "below #600" : "below #120 · re-reading to 600"}</span> : <span className="rk-pos">#{n}</span>);
 
 export default function AppStoreRank({ r }) {
   const fetcher = useFetcher();
@@ -67,13 +68,30 @@ export default function AppStoreRank({ r }) {
   const post = (data) => fetcher.submit(data, { method: "post" });
   const add = (kind, value, clear) => { if (value.trim()) { post({ intent: "rank-add", kind, key: value }); clear(""); } };
   const a = r.app;
+  const fmt = (n) => Number(n).toLocaleString("en-US");
+  // Seen by us: our ad's impressions (30 days, App Store ads) and the listing
+  // visits that came from this search (30 days, Google Analytics).
+  const seen = (key) => {
+    const ad = r.volume?.[key]?.[1];
+    const v = r.visits30 ? r.visits30[key] || 0 : null;
+    return (
+      <div>
+        <span className="rk-pos">{ad == null ? "—" : fmt(ad)}</span> <span className="rk-mut">ad views</span>
+        {v != null && <div className="rk-mut">{fmt(v)} visit{v === 1 ? "" : "s"}</div>}
+      </div>
+    );
+  };
+  const vol = (key) => {
+    const n = r.volume?.[key]?.[0];
+    return n == null ? <span className="rk-mut">no data</span> : <span><span className="rk-pos">~{fmt(n)}</span> <span className="rk-mut">/ 30 days</span></span>;
+  };
   const kws = [...r.keywords].sort((x, y) => (x.position ?? 9999) - (y.position ?? 9999));
   const found = kws.filter((k) => k.position != null).length;
   const top10 = kws.filter((k) => k.position != null && k.position <= 10).length;
 
   return (
     <div className="od-card">
-      <style>{css}</style>
+      <style dangerouslySetInnerHTML={{ __html: css }} />
       <div className="od-card-h">
         <div>
           <p className="od-card-t">App Store rank</p>
@@ -105,27 +123,29 @@ export default function AppStoreRank({ r }) {
         <div className="od-stat">
           <div className="od-stat-l">Keywords</div>
           <div className="od-stat-v">{found}/{kws.length}</div>
-          <div className="od-stat-h">found in the top 120 · {top10} in the top 10</div>
+          <div className="od-stat-h">found in the top 600 · {top10} in the top 10</div>
         </div>
       </div>
 
       <div style={{ overflowX: "auto" }}>
         <table className="rk-tbl">
-          <thead><tr><th>Keyword</th><th>Position</th><th>Day</th><th>Week</th><th>30 days</th><th>Difficulty</th><th>Top 3</th><th /></tr></thead>
+          <thead><tr><th>Keyword</th><th>Position</th><th>Day</th><th>Week</th><th>30 days</th><th>Difficulty</th><th title={`Our ad shown (App Store ads, 30 days to ${r.volumeAsOf || "?"}) · listing visits from this search (Google Analytics, last 30 days)`}>Seen by us</th><th title={`Searches on the App Store in 30 days, estimated from our ads (impressions ÷ visibility), as of ${r.volumeAsOf || "?"}`}>App Store searches</th><th>Top 3</th><th /></tr></thead>
           <tbody>
             {kws.slice(0, shown).map((k) => (
               <tr key={k.key}>
                 <td><a href={`https://apps.shopify.com/search?q=${encodeURIComponent(k.key)}`} target="_blank" rel="noreferrer" style={{ color: "inherit" }}>{k.key}</a></td>
-                <td>{k.day ? pos(k.position) : <span className="rk-mut">not read yet</span>}{k.position != null && <div className="rk-mut">page {Math.ceil(k.position / 24)}</div>}</td>
+                <td>{k.day ? pos(k.position, k.total) : <span className="rk-mut">not read yet</span>}{k.position != null && <div className="rk-mut">page {Math.ceil(k.position / 24)}</div>}</td>
                 <td><Move now={k.position} then={k.dayAgo} /></td>
                 <td><Move now={k.position} then={k.weekAgo} /></td>
                 <td><Spark history={k.history} /></td>
                 <td><Difficulty n={k.topReviews} /></td>
+                <td>{seen(k.key)}</td>
+                <td>{vol(k.key)}</td>
                 <td><div className="rk-top" title={k.top.map((t) => `${t.name} (${t.reviews})`).join("\n")}>{k.top.map((t) => t.name).join(" · ") || "—"}</div></td>
                 <td><button className="rk-x" title="Stop tracking this keyword" onClick={() => post({ intent: "rank-remove", kind: "keyword", key: k.key })}>×</button></td>
               </tr>
             ))}
-            {!kws.length && <tr><td colSpan={8} className="rk-mut" style={{ textAlign: "center", padding: 20 }}>No keywords tracked. Add one below.</td></tr>}
+            {!kws.length && <tr><td colSpan={10} className="rk-mut" style={{ textAlign: "center", padding: 20 }}>No keywords tracked. Add one below.</td></tr>}
           </tbody>
         </table>
       </div>
@@ -138,6 +158,7 @@ export default function AppStoreRank({ r }) {
         <input placeholder="Add a search keyword, e.g. copy products" value={kw} onChange={(e) => setKw(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && add("keyword", kw, setKw)} />
         <button className="od-btn" disabled={busy("rank-add")} onClick={() => add("keyword", kw, setKw)}>Add keyword</button>
+        {kws.length < 100 && <button className="od-btn" disabled={busy("rank-defaults")} onClick={() => post({ intent: "rank-defaults" })}>Add the default keyword list</button>}
       </div>
 
       <p className="od-card-t" style={{ fontSize: 13, marginTop: 18 }}>Competitors</p>

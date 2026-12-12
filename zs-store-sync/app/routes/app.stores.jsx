@@ -12,11 +12,12 @@ import { checkStores, loadOwnerDashboard, setStoreMeta } from "../lib/owner-dash
 import { cachedRevenue, loadRevenue } from "../lib/owner-revenue.server";
 import OwnerMoney from "../components/OwnerMoney";
 import { syncReviewsCached } from "../lib/app-store-reviews.server";
-import { requestReview } from "../lifecycle.server";
+import { offerSetupByHand, requestReview } from "../lifecycle.server";
 import { listingTraffic } from "../lib/ga4.server";
 import { downloadFile } from "../lib/download";
-import { addTarget, loadRanks, removeTarget, runRankCheck } from "../lib/app-store-rank.server";
+import { addDefaultKeywords, addTarget, loadRanks, rankCheckRunning, removeTarget, runRankCheck } from "../lib/app-store-rank.server";
 import { RANK } from "../lib/app-store-rank.config";
+import { SEARCH_VOLUME, VOLUME_AS_OF } from "../lib/app-store-search-volume";
 import AppStoreRank from "../components/AppStoreRank";
 import EmailStats from "../components/EmailStats";
 import { loadEmailStats } from "../lib/email-stats.server";
@@ -58,7 +59,11 @@ export const loader = async ({ request }) => {
     listingTraffic(data.start.slice(0, 10), endDay === new Date().toISOString().slice(0, 10) ? "today" : endDay),
     new Promise((r) => setTimeout(() => r({ connected: true, error: "Google Analytics took too long; reload to try again." }), 8000)),
   ]);
-  const rankP = loadRanks(RANK.handle, RANK).catch((e) => {
+  // The rank card's "visits from search" column: always the last 30 days.
+  const rankP = Promise.all([
+    loadRanks(RANK.handle, RANK),
+    Promise.race([listingTraffic("30daysAgo", "today"), new Promise((r) => setTimeout(() => r(null), 8000))]).catch(() => null),
+  ]).then(([r, t30]) => (r ? { ...r, visits30: t30?.keywordMap || null, volume: SEARCH_VOLUME, volumeAsOf: VOLUME_AS_OF } : r)).catch((e) => {
     console.error("[rank] load failed:", e?.message || e);
     return null;
   });
@@ -87,11 +92,16 @@ export const action = async ({ request }) => {
   // App Store rank card (components/AppStoreRank.jsx).
   if (intent === "rank-check") {
     // A full read takes minutes: start it and let the page reload for results.
+    // One already going (the hourly look, or an earlier press) is not restarted.
+    if (rankCheckRunning()) return { ok: false, rank: true, message: "A rank check is already running. Reload the page in a few minutes." };
     runRankCheck(RANK.handle, RANK, { full: true }).catch((e) => console.error("[rank check]", e?.message || e));
     return { ok: true, rank: true, message: "Rank check started. Reload the page in a few minutes." };
   }
   if (intent === "rank-add") {
     return { ...(await addTarget(String(form.get("kind")), String(form.get("key") || ""))), rank: true };
+  }
+  if (intent === "rank-defaults") {
+    return { ...(await addDefaultKeywords(RANK)), rank: true };
   }
   if (intent === "rank-remove") {
     return { ...(await removeTarget(String(form.get("kind")), String(form.get("key") || ""))), rank: true };
@@ -104,6 +114,14 @@ export const action = async ({ request }) => {
       ? { ok: true, shop, message: `Review request sent to ${shop}.` }
       : { ok: false, shop, message: `Not sent: ${r.reason}.` };
   }
+  if (intent === "setup") {
+    const r = await offerSetupByHand(shop);
+    return r.ok
+      ? { ok: true, shop, message: r.kind === "more" ? `"Anything left to copy?" offer sent to ${shop}.` : `Free setup offer sent to ${shop} (what stops its first migration).` }
+      : { ok: false, shop, message: `Not sent: ${r.reason}.` };
+  }
+  // The table no longer has reviewed / test boxes (2026-12-12): reviewed comes
+  // from App Store review matching, test / dev from the rules. Kept harmless.
   if (intent === "reviewed") {
     const on = form.get("value") === "1";
     await setStoreMeta(shop, { reviewedAt: on ? new Date() : null });
@@ -182,12 +200,23 @@ const ago = (s) => {
   if (h < 48) return `${Math.round(h)}h ago`;
   return `${Math.round(h / 24)}d ago`;
 };
+const COL_TIPS = {
+  Installed: "When the store installed ZS StoreSync (and when it left, if it did)",
+  Stage: "How far the store got: Installed, Connected a store, Migrated data, Auto-syncing",
+  Plan: "The ZS StoreSync plan the app has on file for this store",
+  Connected: "Stores connected as a data source (and enabled auto-syncs)",
+  "Last run": "When the store last started a migration or sync run",
+  Runs: "Finished runs / all runs (and the runs in the chosen period)",
+  Review: "Reviewed = matched to an App Store review; Requested = review email sent from here",
+};
 const STAGE_CLASS = { Dormant: "mut", Frozen: "bad", Closed: "bad", Unreachable: "bad", Left: "bad", "Auto-syncing": "ok", "Migrated data": "ok", "Connected a store": "warn", "Source store": "mut", Installed: "mut" };
 const EVENT_TEXT = {
   install: (e) => (e.detail === "reinstall" ? "reinstalled" : "installed"),
   uninstall: () => "uninstalled",
   plan: (e) => `plan → ${e.detail}`,
   review_request: () => "review requested",
+  // Logged by offerSetupByHand (lifecycle.server.js).
+  setup_offer: (e) => (e.detail === "more" ? "offered more help" : "free setup offered"),
   setup: (e) => `setup · ${e.detail || ""}`,
 };
 
@@ -310,7 +339,7 @@ const TABS = [
   ["all", "All", () => true],
   ["active", "Active", (r) => r.active],
   ["stuck", "Stuck", (r) => r.stuck],
-  ["live", "Using the widget", (r) => r.active && r.live],
+  ["live", "Using ZS StoreSync", (r) => r.active && r.live],
   ["paid", "Paid", (r) => r.active && r.paid],
   ["free", "Free", (r) => r.active && !r.paid],
   ["noreview", "Not reviewed", (r) => r.active && !r.reviewedAt],
@@ -375,6 +404,7 @@ export default function OwnerDashboard() {
   const [showTest, setShowTest] = useState(false);
   const [dl, setDl] = useState(false);
   const [arm, setArm] = useState(null); // shop whose review request awaits a second click
+  const [armSetup, setArmSetup] = useState(null); // same, for the free setup offer
   const s = d.stats;
 
   const rows = useMemo(() => {
@@ -479,12 +509,12 @@ export default function OwnerDashboard() {
           </div>
           <div style={{ overflowX: "auto" }}>
             <table className="od-table">
-              <thead><tr>{["Store", "Installed", "Stage", "Plan", "Connected", "Last run", "Runs", "Review", ""].map((h) => <th key={h}>{h}</th>)}</tr></thead>
+              <thead><tr>{["Store", "Installed", "Stage", "Plan", "Connected", "Last run", "Runs", "Review", ""].map((h) => <th key={h} title={COL_TIPS[h]}>{h}</th>)}</tr></thead>
               <tbody>
                 {rows.slice(0, shown).map((r) => (
                   <tr key={r.shop} className={r.isTest ? "test" : ""}>
                     <td>
-                      <div className="od-shop"><a href={`https://${r.shop}`} target="_blank" rel="noreferrer" style={{ color: "inherit", textDecoration: "none" }}>{r.storeName || r.shop.replace(".myshopify.com", "")}</a>{r.isTest && <span className="od-chip mut" style={{ marginLeft: 6 }}>test</span>}{r.isDev && <span className="od-chip mut" style={{ marginLeft: 6 }}>dev</span>}</div>
+                      <div className="od-shop"><a href={`https://${r.shop}`} target="_blank" rel="noreferrer" style={{ color: "inherit", textDecoration: "none" }}>{r.storeName || r.shop.replace(".myshopify.com", "")}</a>{r.isTest && <span className="od-chip mut" style={{ marginLeft: 6 }}>test</span>}{r.isDev && <span className="od-chip mut" style={{ marginLeft: 6 }}>dev</span>}{r.noEmail && <span className="od-chip bad" style={{ marginLeft: 6 }} title="On the owner's no-email list: this app never emails it">no email</span>}</div>
                       <div className="od-small">{r.storeName ? r.shop.replace(".myshopify.com", "") + " · " : ""}{r.email || "no email"}{r.name ? ` · ${r.name}` : ""}</div>
                     </td>
                     <td style={{ whiteSpace: "nowrap" }}>{fmtDate(r.installedAt)}{r.uninstalledAt && <div className="od-small">left {fmtDate(r.uninstalledAt)}</div>}</td>
@@ -514,10 +544,26 @@ export default function OwnerDashboard() {
                             </button>
                           )
                         )}
-                        {r.noEmail ? <span className="od-chip mut" title="On the owner's no-email list: never emailed">no email</span>
-                          : r.email && r.active && <a className="od-btn" href={mailtoFor(r, d.apiKey)} target="_blank" rel="noreferrer">Email</a>}
-                        <label className="od-check"><input type="checkbox" checked={!!r.reviewedAt} onChange={(e) => post("reviewed", r.shop, e.target.checked ? "1" : "0")} /> reviewed</label>
-                        <a className="od-btn" href={`https://${r.shop}`} target="_blank" rel="noreferrer" title="Open this store in a new tab">View store</a>
+                        {r.active && !r.isSource && (() => {
+                          const recent = r.setupOfferAt && Date.now() - new Date(r.setupOfferAt).getTime() < 14 * 24 * 60 * 60 * 1000;
+                          if (recent) return <span className="od-chip warn" title={`Free setup offer sent ${fmtDate(r.setupOfferAt)}`}>Offered {fmtDate(r.setupOfferAt).slice(5)}</span>;
+                          return armSetup === r.shop ? (
+                            <>
+                              <button className="od-btn p" disabled={busy(r.shop, "setup")}
+                                title={`Send the free setup offer to ${r.email}`}
+                                onClick={() => { setArmSetup(null); post("setup", r.shop); }}>Send offer</button>
+                              <button className="od-btn" onClick={() => setArmSetup(null)}>Cancel</button>
+                            </>
+                          ) : (
+                            <button className="od-btn" disabled={!r.canEmail || busy(r.shop, "setup")}
+                              title={r.noEmail ? "On the owner's no-email list: never emailed" : !r.canEmail ? "No email, or the store unsubscribed" : r.live ? "Email this store: we'll copy anything still missing, free" : "Email this store a note on what stops its first migration, and that we'll set it up free"}
+                              onClick={() => setArmSetup(r.shop)}>
+                              {busy(r.shop, "setup") ? "Sending…" : r.live ? "Offer more" : "Offer free setup"}
+                            </button>
+                          );
+                        })()}
+                        {r.email && r.active && !r.noEmail && r.canEmail && <a className="od-btn" href={mailtoFor(r, d.apiKey)} target="_blank" rel="noreferrer">Email</a>}
+                        <a className="od-btn" href={`https://${r.shop}`} target="_blank" rel="noreferrer" title="Open this store's homepage (ZS StoreSync has no storefront part)">View store</a>
                       </div>
                     </td>
                   </tr>
@@ -532,7 +578,7 @@ export default function OwnerDashboard() {
             </div>
           )}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 0", gap: 12, flexWrap: "wrap" }}>
-            <span className="od-note" style={{ margin: 0 }}>{d.lastChecked ? `Stores last checked ${ago(d.lastChecked)}. ` : "Press Check stores once to match Partners. "}{d.reviews ? `${d.reviews.matched.length} of ${d.reviews.reviews} App Store reviews matched to a store${d.reviews.unmatched.length ? ` (no store found for ${d.reviews.unmatched.map((u) => u.name).join(", ")}: tick reviewed by hand)` : ""}. ` : "App Store reviews are matched to stores by store name. "}<a href="https://apps.shopify.com/zs-storesync/reviews" target="_blank" rel="noreferrer">Check the reviews</a>.</span>
+            <span className="od-note" style={{ margin: 0 }}>{d.lastChecked ? `Stores last checked ${ago(d.lastChecked)}. ` : "Press Check stores once to match Partners. "}{d.reviews ? `${d.reviews.matched.length} of ${d.reviews.reviews} App Store reviews matched to a store${d.reviews.unmatched.length ? ` (no store found for ${d.reviews.unmatched.map((u) => u.name).join(", ")})` : ""}. ` : "App Store reviews are matched to stores by store name. "}<a href="https://apps.shopify.com/zs-storesync/reviews" target="_blank" rel="noreferrer">Check the reviews</a>.</span>
             <button className="od-btn" disabled={dl} onClick={async () => { setDl(true); try { await downloadFile("/app/stores-export.csv", "installed-stores.csv"); } finally { setDl(false); } }}>{dl ? "Preparing…" : "Download CSV"}</button>
           </div>
         </div>

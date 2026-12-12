@@ -474,6 +474,62 @@ export async function sendUninstallAskEmail({ to, shop, token }) {
   });
 }
 
+// ─── Free setup offer, sent by hand from the owner dashboard ─────────────────
+// Plain text from a person, like the uninstall question: a status note about
+// this store lands under Updates, offer-styled HTML under Promotions.
+//   kind "start"     nothing connected yet
+//   kind "connected" another store connected, no migration finished
+//   kind "more"      data already copied: offer to copy what is still missing
+export function setupOfferText({ shop, token, kind, link }) {
+  const fact = {
+    start: `I checked ${shop}: ${APP_NAME} is installed, but no other store is connected yet and nothing has been copied.`,
+    connected: `I checked ${shop}: another store is connected, but no migration has finished yet, so nothing has been copied.`,
+    more: `I checked ${shop}: ${APP_NAME} has already copied data to it.`,
+  }[kind];
+  const step = {
+    start: `To start, install ${APP_NAME} on the store you are copying from, copy its connection code, and paste it on the Get started page in ${APP_NAME}.`,
+    connected: `To copy your data, open New Migration in ${APP_NAME}, choose what to migrate and click Run Migration.`,
+    more: "If anything is still missing (pages, menus, blogs, metafields, translations or discounts), tell me what and I'll copy it for you.",
+  }[kind];
+  const lines = [
+    "Hi,",
+    "",
+    fact,
+    "",
+    kind === "more" ? step : step + (link ? ` It is here:\n${link}` : ""),
+    "",
+    kind === "more"
+      ? "Reply to this email and I'll do it for you, free. You approve a standard Shopify collaborator request; no password is shared."
+      : "Or reply to this email and I'll set it up for you, free. You approve a standard Shopify collaborator request; no password is shared.",
+    "",
+    "WhatsApp: +8801408270201",
+    "",
+    "Masud",
+    `${APP_NAME} team`,
+  ];
+  if (token) {
+    lines.push("");
+    if (!/not configured/.test(POSTAL_ADDRESS)) lines.push(POSTAL_ADDRESS);
+    lines.push(`Unsubscribe: ${unsubscribeUrl(token)}`);
+  }
+  return lines.join("\n");
+}
+
+export async function sendSetupOfferEmail({ to, shop, token, kind, link }) {
+  return sendEmail({
+    type: "setup_offer",
+    shop,
+    to,
+    from: PERSONAL_FROM,
+    replyTo: REPLY_TO,
+    subject: kind === "more"
+      ? `Anything left to copy to ${shop}?`
+      : `${APP_NAME} hasn't copied anything to ${shop} yet`,
+    text: setupOfferText({ shop, token, kind, link }),
+    unsubscribeToken: token,
+  });
+}
+
 // ─── 2. Feedback nudge, two days in ──────────────────────────────────────────
 // Points at the in-app rating widget rather than asking for a public review by
 // email: it is the flow Shopify sanctions, and it already exists in the app.

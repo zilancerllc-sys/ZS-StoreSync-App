@@ -152,6 +152,8 @@ export async function listingTraffic(startDate, endDate = "today") {
       views: totals[0]?.m[0] || 0,
       visitors: totals[0]?.m[1] || 0,
       keywords: sort(keywords).slice(0, 25),
+      // Every keyword (the rank card looks up its own list here).
+      keywordMap: keywords,
       sources: sort(sources),
       events: events.map((e) => ({ k: e.d[0], n: e.m[0] })),
       // The App Store's own event for a press on "Install" on the listing.

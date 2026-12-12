@@ -21,17 +21,22 @@
 // that is repeated the same day overwrites rather than duplicates. The tracked
 // keywords and competitors are AppStoreRankTarget rows the owner edits on the
 // dashboard. Cross-shop data: callers MUST have passed requireOwnerShop().
+/* global globalThis */
 import prisma from "../db.server";
 
 const BASE = "https://apps.shopify.com";
 const HEADERS = { "user-agent": "Mozilla/5.0 (owner dashboard rank check)", "accept-language": "en-US" };
-const SEARCH_PAGES = 5; // positions 1-120; below that counts as "not in the top 120"
+// Owner 2026-11-22: show the real position, not "not in the top 120". The App
+// Store lists hundreds of apps per search, so reading stops at 25 pages
+// (positions 1-600); below that shows as "below #600".
+const SEARCH_PAGES = 25;
+export const SEARCH_DEPTH = SEARCH_PAGES * 24;
 const CATEGORY_PAGES = 30; // categories can hold 500+ apps
 const PAUSE_MS = 5000; // between requests, plus up to 3s of jitter
 const MAX_429 = 4; // refusals in one run before it stops for the hour
 const RUN_EVERY_MS = 60 * 60 * 1000; // hourly; each look reads only what today still lacks
 
-const g = global;
+const g = globalThis;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pause = () => sleep(PAUSE_MS + Math.random() * 3000);
 const today = () => new Date().toISOString().slice(0, 10);
@@ -92,14 +97,16 @@ export async function keywordRank(handle, keyword) {
     const cards = parseCards(html, "search");
     if (page === 1) top = cards.slice(0, 10);
     const i = cards.findIndex((c) => c.handle === handle);
-    if (i >= 0) return { position: pos + i + 1, top };
+    if (i >= 0) return { position: pos + i + 1, top, total: SEARCH_DEPTH };
     // Only an empty page is the end: a full page can still parse to fewer than
     // 24 (an ad left out, an odd card), which must not stop the count early.
     if (!cards.length) break;
     pos += cards.length;
     await pause();
   }
-  return { position: null, top };
+  // total = how deep this read went, so a day read to the old depth of 120 is
+  // read again (runRankCheck) and never shown as "below #600".
+  return { position: null, top, total: SEARCH_DEPTH };
 }
 
 // Position of `handle` in a category, and how many apps the category holds.
@@ -181,9 +188,26 @@ export async function addTarget(kind, key) {
   if (!k || k.length > 80) return { ok: false, message: "Type a keyword (or an app handle) first." };
   if (kind === "competitor" && !/^[a-z0-9-]+$/.test(k)) return { ok: false, message: "Use the app's handle, the part after apps.shopify.com/." };
   const n = await prisma.appStoreRankTarget.count({ where: { kind } });
-  if (n >= (kind === "keyword" ? 40 : 10)) return { ok: false, message: `That is the most ${kind}s the daily check reads.` };
+  if (n >= (kind === "keyword" ? 100 : 10)) return { ok: false, message: `That is the most ${kind}s the daily check reads.` };
   await prisma.appStoreRankTarget.upsert({ where: { kind_key: { kind, key: k } }, update: {}, create: { kind, key: k } });
-  return { ok: true, message: `${kind === "keyword" ? "Keyword" : "Competitor"} "${k}" added. Press Check now, or it is read in tomorrow's run.` };
+  // The hourly look reads whatever today still lacks, so a new target is read
+  // within the hour, not "in tomorrow's run" as this used to say.
+  return { ok: true, message: `${kind === "keyword" ? "Keyword" : "Competitor"} "${k}" added. Press Check now, or it is read within the hour.` };
+}
+
+// Adds every keyword of the app's own list (app-store-rank.config.js) that is
+// not tracked yet; nothing tracked is removed.
+export async function addDefaultKeywords(defaults) {
+  let added = 0;
+  for (const key of defaults.keywords) {
+    const n = await prisma.appStoreRankTarget.count({ where: { kind: "keyword" } });
+    if (n >= 100) break;
+    const had = await prisma.appStoreRankTarget.findUnique({ where: { kind_key: { kind: "keyword", key } } });
+    if (had) continue;
+    await prisma.appStoreRankTarget.create({ data: { kind: "keyword", key } }).catch(() => {});
+    added++;
+  }
+  return { ok: true, message: added ? `${added} keywords from the list added; they are read within the next hours.` : "Every keyword on the list is already tracked." };
 }
 
 export async function removeTarget(kind, key) {
@@ -196,6 +220,18 @@ export async function removeTarget(kind, key) {
 // unless `full` (the dashboard's Check now). A failed read stores nothing for
 // that key, so the dashboard keeps the last good day instead of a false drop;
 // repeated 429s end the run and the next hourly look carries on.
+export const rankCheckRunning = () => !!g.zsRankRunning;
+
+// The category slugs read today or yesterday; only when there are none (a new
+// install of the card, or a long gap) every slug ever stored.
+export async function recentCategories(day) {
+  const since = new Date(Date.parse(day) - 86400000).toISOString().slice(0, 10);
+  const pick = (where) => prisma.appStoreRank.findMany({ where, distinct: ["key"], select: { key: true } });
+  let rows = await pick({ kind: "category", day: { gte: since } });
+  if (!rows.length) rows = await pick({ kind: "category" });
+  return rows.map((r) => r.key);
+}
+
 export async function runRankCheck(handle, defaults, { full = false } = {}) {
   if (g.zsRankRunning) return { ok: false, message: "A rank check is already running." };
   g.zsRankRunning = true;
@@ -205,9 +241,14 @@ export async function runRankCheck(handle, defaults, { full = false } = {}) {
   let read = 0;
   try {
     const targets = await getTargets(defaults);
-    const done = new Set(full ? [] : (await prisma.appStoreRank.findMany({ where: { day }, select: { kind: true, key: true } })).map((r) => `${r.kind}|${r.key}`));
-    // Categories come from our listing; on a resumed day, from today's rows.
-    let categories = (await prisma.appStoreRank.findMany({ where: { kind: "category" }, distinct: ["key"], select: { key: true } })).map((r) => r.key);
+    const done = new Set(full ? [] : (await prisma.appStoreRank.findMany({ where: { day }, select: { kind: true, key: true, position: true, total: true } }))
+      .filter((r) => !(r.kind === "keyword" && r.position == null && (r.total ?? 0) < SEARCH_DEPTH))
+      .map((r) => `${r.kind}|${r.key}`));
+    // Categories come from our listing; on a resumed day (listing already read),
+    // from the last two days' rows. Read from every row ever stored, a category
+    // the listing had left was still read every day -- up to 30 pages, each a
+    // chance of a 429 -- and saved as "not in the category".
+    let categories = await recentCategories(day);
     const work = [
       ["app", handle, async () => {
         const own = await listingInfo(handle);

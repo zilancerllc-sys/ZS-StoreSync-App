@@ -29,6 +29,7 @@ import {
   sendFeedbackEmail,
   sendReviewRequestEmail,
   sendUninstallAskEmail,
+  sendSetupOfferEmail,
 } from "./notify.server";
 import { logAppEvent } from "./lib/app-events.server";
 import { isOwnerShop } from "./lib/owner.server";
@@ -419,4 +420,62 @@ export async function requestReview(shop) {
   await db.merchantContact.update({ where: { shop }, data: { reviewAskSentAt: new Date() } });
   logAppEvent(shop, "review_request");
   return { ok: true };
+}
+
+// ─── Free setup offer from the owner dashboard ───────────────────────────────
+// One per store per 14 days. The AppEvent log is the record (it outlives the
+// contact row and needs no column). Which letter goes out follows the same
+// facts as the dashboard's stage: nothing connected / connected but nothing
+// copied / data already copied ("more"). Returns { ok, kind } or { ok, reason }.
+const SETUP_OFFER_GAP_MS = 14 * 24 * 60 * 60 * 1000;
+
+export async function offerSetupByHand(shop) {
+  const c = await db.merchantContact.findUnique({ where: { shop } });
+  if (!c || !c.email) return { ok: false, reason: "no email address on file" };
+  if (isNoEmail({ shop, email: c.email })) return { ok: false, reason: "the store is on the owner's no-email list" };
+  if (c.uninstalledAt) return { ok: false, reason: "the store has uninstalled" };
+  if (!c.optedIn || c.unsubscribedAt) return { ok: false, reason: "the store unsubscribed from email" };
+  if (isOwnerShop(shop)) return { ok: false, reason: "this is one of our own stores" };
+  const last = await db.appEvent.findFirst({
+    where: { shop, type: "setup_offer" },
+    orderBy: { createdAt: "desc" },
+    select: { createdAt: true },
+  });
+  if (last && Date.now() - last.createdAt.getTime() < SETUP_OFFER_GAP_MS) {
+    return { ok: false, reason: `an offer already went out on ${last.createdAt.toISOString().slice(0, 10)}` };
+  }
+  // Claimed before sending (the event row), so a second click or tab sees it
+  // and does not send a second offer; removed again if the send fails.
+  const claim = await db.appEvent.create({ data: { shop, type: "setup_offer" } });
+  const others = await db.appEvent.count({
+    where: { shop, type: "setup_offer", id: { not: claim.id }, createdAt: { gte: new Date(Date.now() - SETUP_OFFER_GAP_MS) } },
+  });
+  if (others) {
+    await db.appEvent.delete({ where: { id: claim.id } }).catch(() => {});
+    return { ok: false, reason: "an offer is already being sent" };
+  }
+  let kind;
+  try {
+    const [conns, done, schedules] = await Promise.all([
+      db.storeConnection.count({ where: { ownerShop: shop } }),
+      db.migrationJob.count({ where: { shop, status: { in: ["completed", "partial"] } } }),
+      db.syncSchedule.count({ where: { ownerShop: shop, enabled: true } }),
+    ]);
+    kind = done > 0 || schedules > 0 ? "more" : conns > 0 ? "connected" : "start";
+  } catch (e) {
+    console.error("[lifecycle] setup check failed:", e?.message || e);
+    await db.appEvent.delete({ where: { id: claim.id } }).catch(() => {});
+    return { ok: false, reason: "the store's setup could not be checked, try again" };
+  }
+  const apiKey = process.env.SHOPIFY_API_KEY || "";
+  const link = apiKey && kind !== "more"
+    ? `https://${shop}/admin/apps/${apiKey}${kind === "connected" ? "/app/migrate" : "/app/start"}`
+    : "";
+  const sent = await sendSetupOfferEmail({ to: c.email, shop, token: c.unsubscribeToken, kind, link }).catch(() => false);
+  if (!sent) {
+    await db.appEvent.delete({ where: { id: claim.id } }).catch(() => {});
+    return { ok: false, reason: "the email could not be sent" };
+  }
+  await db.appEvent.update({ where: { id: claim.id }, data: { detail: kind } }).catch(() => {});
+  return { ok: true, kind };
 }
