@@ -20,6 +20,7 @@ import { customerRef } from "./redact.server";
 import { sourcesFromRuleSet } from "./lib/collection-sources";
 import { completeProduct, mediaInputs, chunk, MAX_VARIANTS } from "./lib/product-paging.js";
 import { variantSellingFields } from "./lib/variant-selling.js";
+import { isThrottledClientError } from "./lib/gql-errors.js";
 import { channelPlan } from "./lib/channel-mirror.js";
 import {
   isCustomizationFile,
@@ -82,8 +83,23 @@ async function gql(admin, query, variables = {}) {
   // simple retry loop for THROTTLED / transient errors
   for (;;) {
     attempt++;
-    const res = await admin.graphql(query, { variables });
-    const json = await res.json();
+    let json;
+    try {
+      const res = await admin.graphql(query, { variables });
+      json = await res.json();
+    } catch (err) {
+      // The Shopify client throws GraphqlQueryError for any 200 response that
+      // carries GraphQL errors, so THROTTLED never reaches the json check
+      // below — it has to be caught here, or one throttle aborts a whole run.
+      if (isThrottledClientError(err) && attempt < 6) {
+        await sleep(1000 * attempt);
+        continue;
+      }
+      if (isThrottledClientError(err)) {
+        throw new Error("GraphQL throttled: rate limit not recovering.");
+      }
+      throw err;
+    }
 
     const hasThrottledError = json?.errors?.some?.(
       (e) => e?.extensions?.code === "THROTTLED",
@@ -778,22 +794,31 @@ async function migrateProducts(ctx) {
     const firstSku = p.variants?.edges?.[0]?.node?.sku?.trim();
 
     // duplicate detection: by SKU first, then handle
+    // A failed lookup fails this product only — thrown, it ended the whole
+    // products step and left every later product unprocessed and uncounted.
     let existing = null;
-    if (firstSku) {
-      const r = await gql(target, Q_TARGET_BY_SKU, {
-        q: `sku:${qv(firstSku)}`,
-      });
-      existing = r?.products?.edges?.[0]?.node ?? null;
-    }
-    if (!existing && p.handle) {
-      const r = await gql(target, Q_TARGET_PRODUCT_BY_HANDLE, {
-        handle: p.handle,
-      });
-      existing = r?.productByHandle ?? null;
+    let productMf;
+    try {
+      if (firstSku) {
+        const r = await gql(target, Q_TARGET_BY_SKU, {
+          q: `sku:${qv(firstSku)}`,
+        });
+        existing = r?.products?.edges?.[0]?.node ?? null;
+      }
+      if (!existing && p.handle) {
+        const r = await gql(target, Q_TARGET_PRODUCT_BY_HANDLE, {
+          handle: p.handle,
+        });
+        existing = r?.productByHandle ?? null;
+      }
+      productMf = await metafieldsInput(ctx, p, { excludeSeo: true });
+    } catch (err) {
+      counters.failed++;
+      onLog(`✕ Couldn't check ${p.title} on this store — ${String(err.message).slice(0, 120)}`);
+      continue;
     }
 
     const realOptions = hasRealOptions(p);
-    const productMf = await metafieldsInput(ctx, p, { excludeSeo: true });
     const product = {
       title: p.title,
       handle: p.handle,
@@ -1123,22 +1148,29 @@ async function linkCollectionProducts(ctx, collectionId, sourceCollection) {
     }
   }
 
+  let linked = 0;
   for (let i = 0; i < ids.length; i += 100) {
     const batch = ids.slice(i, i + 100);
     if (!batch.length) continue;
     try {
-      await gql(target, M_COLLECTION_ADD_PRODUCTS, {
+      const r = await gql(target, M_COLLECTION_ADD_PRODUCTS, {
         id: collectionId,
         productIds: batch,
       });
-    } catch {
-      onLog(`  ⚠ Could not add some products to ${sourceCollection.title}`);
+      const errs = r?.collectionAddProducts?.userErrors;
+      if (errs?.length) {
+        onLog(`  ⚠ Could not add some products to ${sourceCollection.title} — ${errText(errs)}`);
+      } else {
+        linked += batch.length;
+      }
+    } catch (err) {
+      onLog(`  ⚠ Could not add some products to ${sourceCollection.title} — ${String(err.message).slice(0, 100)}`);
     }
     await sleep(200);
   }
   if (handles.length) {
     onLog(
-      `  → linked ${ids.length}/${handles.length} products to ${sourceCollection.title}`,
+      `  → linked ${linked}/${handles.length} products to ${sourceCollection.title}`,
     );
   }
 }
@@ -1155,12 +1187,22 @@ async function migrateCollections(ctx) {
       onLog("Quota reached — stopping collections.");
       break;
     }
-    const r = await gql(target, Q_TARGET_COLLECTION_BY_HANDLE, {
-      handle: c.handle,
-    });
-    const existingCol = r?.collectionByHandle || null;
-
-    const collectionMf = await metafieldsInput(ctx, c, { excludeSeo: true });
+    // one failed lookup fails this collection, not the rest of the step
+    let existingCol;
+    let collectionMf;
+    let units = null;
+    try {
+      const r = await gql(target, Q_TARGET_COLLECTION_BY_HANDLE, {
+        handle: c.handle,
+      });
+      existingCol = r?.collectionByHandle || null;
+      collectionMf = await metafieldsInput(ctx, c, { excludeSeo: true });
+      if (c.ruleSet) units = await sourceShopUnits(ctx);
+    } catch (err) {
+      counters.failed++;
+      onLog(`✕ Couldn't check ${c.title} on this store — ${String(err.message).slice(0, 120)}`);
+      continue;
+    }
     const input = {
       title: c.title,
       handle: c.handle,
@@ -1177,7 +1219,7 @@ async function migrateCollections(ctx) {
     };
     let sources = null;
     if (c.ruleSet) {
-      const built = sourcesFromRuleSet(c.ruleSet, c.title, await sourceShopUnits(ctx));
+      const built = sourcesFromRuleSet(c.ruleSet, c.title, units);
       if (built.skip) {
         counters.skipped++;
         onLog(`↪︎ Skipped: ${c.title} — ${built.skip}`);
@@ -1414,7 +1456,10 @@ async function mapGid(ctx, sourceGid) {
   } catch {
     out = null;
   }
-  ctx._gidMap.set(sourceGid, out);
+  // Only hits are cached: a miss may be an item a later step of this run
+  // creates (a product pointing at a collection or page), and a cached null
+  // would drop every later reference to it too.
+  if (out) ctx._gidMap.set(sourceGid, out);
   return out;
 }
 
@@ -2176,6 +2221,21 @@ const M_METAFIELD_DEF_CREATE = `#graphql
     }
   }`;
 
+// Standard definitions (reviews.rating, facts.birth_date, …) can't be made with
+// metafieldDefinitionCreate — Shopify answers "reserved for standard
+// definitions". They are switched on from Shopify's template instead.
+const M_STANDARD_DEF_ENABLE = `#graphql
+  mutation StdDefEnable($ownerType: MetafieldOwnerType!, $namespace: String!, $key: String!, $pin: Boolean) {
+    standardMetafieldDefinitionEnable(ownerType: $ownerType, namespace: $namespace, key: $key, pin: $pin) {
+      createdDefinition { id key }
+      userErrors { field message }
+    }
+  }`;
+
+function isStandardDefinitionError(text) {
+  return /reserved for standard definitions/i.test(String(text || ""));
+}
+
 async function migrateMetafields(ctx) {
   const { source, target, onLog, counters, hasQuota, consume } = ctx;
 
@@ -2236,8 +2296,19 @@ async function migrateMetafields(ctx) {
             validations,
           },
         });
-        const errs = data?.metafieldDefinitionCreate?.userErrors;
-        if (errs?.length && /taken|exists|in use/i.test(errText(errs))) {
+        let errs = data?.metafieldDefinitionCreate?.userErrors;
+        let viaStandard = false;
+        if (errs?.length && isStandardDefinitionError(errText(errs))) {
+          const std = await gql(target, M_STANDARD_DEF_ENABLE, {
+            ownerType,
+            namespace: d.namespace,
+            key: d.key,
+            pin: d.pinnedPosition != null,
+          });
+          errs = std?.standardMetafieldDefinitionEnable?.userErrors;
+          viaStandard = true;
+        }
+        if (errs?.length && /taken|exists|in use|already enabled/i.test(errText(errs))) {
           counters.skipped++;
           onLog(`↪︎ Exists: ${ownerType} ${d.namespace}.${d.key}`);
         } else if (errs?.length) {
@@ -2246,7 +2317,9 @@ async function migrateMetafields(ctx) {
         } else {
           counters.created++;
           consume();
-          onLog(`✓ Definition: ${ownerType} ${d.namespace}.${d.key}`);
+          onLog(
+            `✓ Definition: ${ownerType} ${d.namespace}.${d.key}${viaStandard ? " (Shopify standard definition switched on)" : ""}`,
+          );
         }
       } catch (err) {
         counters.failed++;
@@ -2532,8 +2605,12 @@ async function migrateOrders(ctx) {
         onLog(`↪︎ Skipped (exists): ${o.name}`);
         continue;
       }
-    } catch {
-      /* ignore lookup errors, attempt create */
+    } catch (err) {
+      // Never create when we couldn't check: a re-run would add a duplicate
+      // order, and orders have no unique key that would stop it.
+      counters.failed++;
+      onLog(`✕ Couldn't check whether ${o.name} was already copied — ${String(err.message).slice(0, 100)}`);
+      continue;
     }
 
     const lineItems = (o.lineItems?.edges || []).map((e) => {
@@ -2617,7 +2694,7 @@ const Q_DRAFT_ORDERS = `#graphql
     draftOrders(first: 25, after: $cursor) {
       pageInfo { hasNextPage endCursor }
       edges { node {
-        id name email note2 tags
+        id name email note2 tags status
         lineItems(first: 50) {
           edges { node {
             title quantity sku
@@ -2666,6 +2743,13 @@ async function migrateDraftOrders(ctx) {
       onLog("Quota reached — stopping draft orders.");
       break;
     }
+    // A completed draft already became an order, which the orders step copies;
+    // recreating it here would add a second, open copy of the same sale.
+    if (o.status === "COMPLETED") {
+      counters.skipped++;
+      onLog(`↪︎ Skipped (completed draft, copied as an order): ${o.name}`);
+      continue;
+    }
     try {
       const copied = await alreadyCopied(ctx, o, {
         tagPrefix: "zss-draft",
@@ -2677,8 +2761,12 @@ async function migrateDraftOrders(ctx) {
         onLog(`↪︎ Skipped (exists): ${o.name}`);
         continue;
       }
-    } catch {
-      /* ignore lookup errors, attempt create */
+    } catch (err) {
+      // Never create when we couldn't check: a re-run would add a duplicate
+      // order, and orders have no unique key that would stop it.
+      counters.failed++;
+      onLog(`✕ Couldn't check whether ${o.name} was already copied — ${String(err.message).slice(0, 100)}`);
+      continue;
     }
 
     const lineItems = (o.lineItems?.edges || []).map((e) => {
@@ -4715,7 +4803,8 @@ async function migrateInventory(ctx) {
   };
 
   for (const item of items) {
-    if (ctx.stopOnQuota()) {
+    // every write here is charged (updates too), so sync mode must stop at the limit as well
+    if (!ctx.hasQuota()) {
       onLog("Quota reached — stopping stock levels.");
       break;
     }
@@ -5030,7 +5119,8 @@ async function migrateTranslations(ctx) {
 
   for (const locale of locales) {
     for (const type of TRANSLATION_ORDER) {
-      if (ctx.stopOnQuota()) {
+      // every write here is charged (updates too), so sync mode must stop at the limit as well
+      if (!ctx.hasQuota()) {
         onLog("Quota reached — stopping translations.");
         return;
       }
@@ -5057,7 +5147,8 @@ async function migrateTranslations(ctx) {
       let unmatched = 0;
 
       for (const res of resources) {
-        if (ctx.stopOnQuota()) {
+        // every write here is charged (updates too), so sync mode must stop at the limit as well
+        if (!ctx.hasQuota()) {
           onLog("Quota reached — stopping translations.");
           return;
         }

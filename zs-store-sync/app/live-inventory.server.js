@@ -247,15 +247,22 @@ export async function drainLivePair(settings, settledBefore) {
     return "dropped";
   }
 
-  const rows = await db.pendingInventorySync.findMany({
+  let rows = await db.pendingInventorySync.findMany({
     where: { ownerShop, sourceShop, createdAt: { lt: settledBefore } },
     orderBy: { createdAt: "asc" },
     take: ITEMS_PER_TICK,
   });
   if (!rows.length) return "none";
   // Taken off the queue first: a later change re-queues the item, so one bad
-  // item can never block the queue.
-  await db.pendingInventorySync.deleteMany({ where: { id: { in: rows.map((r) => r.id) } } });
+  // item can never block the queue. The delete is also the claim: two Fly
+  // machines tick at once, and only the one whose DELETE removed a row may
+  // write it — otherwise both write, and the slower one can put back a stale
+  // stock level.
+  const claimed = await db.$queryRaw`
+    DELETE FROM "PendingInventorySync" WHERE id = ANY(${rows.map((r) => r.id)}::text[]) RETURNING id`;
+  const claimedIds = new Set(claimed.map((r) => r.id));
+  rows = rows.filter((r) => claimedIds.has(r.id));
+  if (!rows.length) return "none";
 
   const { admin: source } = await unauthenticated.admin(sourceShop);
   const { admin: target } = await unauthenticated.admin(ownerShop);
