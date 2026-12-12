@@ -11,6 +11,8 @@ import { brandStyles } from "./zs-styles.js";
 import { RECOMMENDED_APPS } from "../recommended-apps";
 import { useT } from "../i18n";
 import { isNoEmail } from "../lib/no-email.js";
+import { reviewPromptDue, reviewPromptCode, PROMPT_GAP_DAYS } from "../lib/review-ask.js";
+import { logAppEvent } from "../lib/app-events.server";
 import {
   ArrowLeftRight, Package, Layers, FileText, Image, Users,
   ShoppingCart, Boxes, Tag, Zap, ShieldCheck, BookOpen,
@@ -82,8 +84,27 @@ export const loader = async ({ request }) => {
   const pullingStores =
     readyConnections === 0 ? (await listPullingStores(shop)).map((p) => p.ownerShop) : [];
 
+  // Shopify's in-app review prompt (lib/review-ask.js): after a completed run, at
+  // most once in 30 days, never after a review. The page asks; the action records
+  // Shopify's answer as an AppEvent "review_prompt".
+  let reviewPrompt = false;
+  if (finishedRuns > 0) {
+    const [lastPrompt, reviewedBefore, meta] = await Promise.all([
+      db.appEvent.findFirst({ where: { shop, type: "review_prompt" }, orderBy: { createdAt: "desc" }, select: { createdAt: true } }).catch(() => null),
+      db.appEvent.count({ where: { shop, type: "review_prompt", detail: "already-reviewed" } }).catch(() => 0),
+      db.storeMeta.findUnique({ where: { shop }, select: { reviewedAt: true } }).catch(() => null),
+    ]);
+    reviewPrompt = reviewPromptDue({
+      finishedRuns,
+      lastPromptAt: lastPrompt?.createdAt || null,
+      everReviewed: reviewedBefore > 0,
+      reviewedAt: meta?.reviewedAt || null,
+    });
+  }
+
   return {
     reviewAsk: finishedRuns > 0,
+    reviewPrompt,
     needsSetup: readyConnections === 0 && pullingStores.length === 0,
     sourceFor: pullingStores,
     stats: {
@@ -110,6 +131,15 @@ export const loader = async ({ request }) => {
 export const action = async ({ request }) => {
   const { session } = await authenticate.admin(request);
   const form = await request.formData();
+
+  if (form.get("intent") === "reviewPrompt") {
+    // Shopify's answer to reviews.request. A second tab inside the gap is not logged twice.
+    const code = reviewPromptCode(form.get("code"));
+    const since = new Date(Date.now() - PROMPT_GAP_DAYS * 86400000);
+    const recent = await db.appEvent.count({ where: { shop: session.shop, type: "review_prompt", createdAt: { gte: since } } });
+    if (!recent) logAppEvent(session.shop, "review_prompt", code);
+    return { ok: true };
+  }
 
   if (form.get("intent") === "feedback") {
     const rating = Number(form.get("rating"));
@@ -490,7 +520,9 @@ function ReviewCard() {
 
 // ─── Feedback rating modal ────────────────────────────────────────────────────
 // Flow: pick stars → 1-3 asks for a written note that we email to the team;
-// 4-5 invites the merchant to leave a public App Store review.
+// 4-5 invites the merchant to leave a public App Store review. Every rating can
+// reach the App Store: the private note is an extra option, never a gate in
+// front of the public review (Shopify's review-gating rule).
 // eslint-disable-next-line react/prop-types
 function FeedbackModal({ onClose }) {
   const t = useT();
@@ -615,6 +647,11 @@ function FeedbackModal({ onClose }) {
                 {submitting ? t("Sending…") : t("Send feedback")}
               </button>
             </div>
+            <p className="zs-fb-modal-sub" style={{ margin: "12px 0 0", textAlign: "center" }}>
+              <a href={APP_STORE_REVIEW_URL} target="_blank" rel="noopener noreferrer" style={{ color: "inherit", textDecoration: "underline" }}>
+                {t("Or leave a review on the Shopify App Store")}
+              </a>
+            </p>
           </>
         )}
 
@@ -673,7 +710,28 @@ const TYPE_LABEL = {
 
 export default function Index() {
   const t = useT();
-  const { stats, plan, jobs, needsSetup, reviewAsk, sourceFor } = useLoaderData();
+  const { stats, plan, jobs, needsSetup, reviewAsk, reviewPrompt, sourceFor } = useLoaderData();
+  // Shopify's own review prompt, only when the loader says it is due. Shopify decides
+  // whether it opens (it has its own limits); its answer is recorded so the next
+  // visits within 30 days do not ask again.
+  const reviewPromptFetcher = useFetcher();
+  useEffect(() => {
+    if (!reviewPrompt) return undefined;
+    try { if (sessionStorage.getItem("zsReviewAsked")) return undefined; sessionStorage.setItem("zsReviewAsked", "1"); } catch { return undefined; }
+    const record = (code) => reviewPromptFetcher.submit({ intent: "reviewPrompt", code: String(code || "") }, { method: "post" });
+    const timer = setTimeout(async () => {
+      const request = window.shopify?.reviews?.request;
+      if (typeof request !== "function") { record("unsupported"); return; }
+      try {
+        const res = await request();
+        record(res?.code || (res?.success ? "success" : "error"));
+      } catch {
+        record("error");
+      }
+    }, 4000);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reviewPrompt]);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   // Session-only dismissal — the banner returns on the next page load.
   const [feedbackDismissed, setFeedbackDismissed] = useState(false);

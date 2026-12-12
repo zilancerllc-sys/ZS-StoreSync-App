@@ -801,5 +801,6 @@
   "Pick a location on this store for at least one source location.": "少なくとも1つのコピー元ロケーションに、このストアのロケーションを選んでください。",
   "Enter a price change of 0 or more.": "0以上の価格変更を入力してください。",
   "That fixed amount is too large.": "その固定金額は大きすぎます。",
-  "Thanks — you've already sent feedback recently. Try again later.": "ありがとうございます。最近すでにフィードバックを送信済みです。しばらくしてからもう一度お試しください。"
+  "Thanks — you've already sent feedback recently. Try again later.": "ありがとうございます。最近すでにフィードバックを送信済みです。しばらくしてからもう一度お試しください。",
+  "Or leave a review on the Shopify App Store": "または Shopify App Store でレビューを書く"
 }
