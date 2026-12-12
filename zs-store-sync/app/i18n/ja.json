@@ -794,5 +794,12 @@
   "Products & catalog": "商品とカタログ",
   "Shipping, markets & B2B": "配送・マーケット・B2B",
   "Store to store copy": "ストア間コピー",
-  "Upgrade plan": "プランをアップグレード"
+  "Upgrade plan": "プランをアップグレード",
+  "This run can't be restored.": "この実行は復元できません。",
+  "This run has no backups left to restore.": "この実行には復元できるバックアップが残っていません。",
+  "Live stock sync is already on in the other direction. Turn it off on that store first.": "在庫のライブ同期はすでに逆方向で有効です。先にそのストアでオフにしてください。",
+  "Pick a location on this store for at least one source location.": "少なくとも1つのコピー元ロケーションに、このストアのロケーションを選んでください。",
+  "Enter a price change of 0 or more.": "0以上の価格変更を入力してください。",
+  "That fixed amount is too large.": "その固定金額は大きすぎます。",
+  "Thanks — you've already sent feedback recently. Try again later.": "ありがとうございます。最近すでにフィードバックを送信済みです。しばらくしてからもう一度お試しください。"
 }

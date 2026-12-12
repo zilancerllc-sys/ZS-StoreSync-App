@@ -597,6 +597,11 @@ function FeedbackModal({ onClose }) {
               // eslint-disable-next-line jsx-a11y/no-autofocus
               autoFocus
             />
+            {fetcher.state === "idle" && fetcher.data?.ok === false && fetcher.data?.error && (
+              <p role="alert" style={{ color: "#b42318", fontSize: 13, margin: "8px 0 0" }}>
+                {t(fetcher.data.error)}
+              </p>
+            )}
             <div className="zs-fb-actions">
               <button className="zs-fb-btn ghost" onClick={onClose} type="button">
                 {t("Cancel")}

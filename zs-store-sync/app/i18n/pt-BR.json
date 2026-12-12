@@ -794,5 +794,12 @@
   "Products & catalog": "Produtos e catálogo",
   "Shipping, markets & B2B": "Frete, mercados e B2B",
   "Store to store copy": "Cópia de loja para loja",
-  "Upgrade plan": "Fazer upgrade do plano"
+  "Upgrade plan": "Fazer upgrade do plano",
+  "This run can't be restored.": "Esta execução não pode ser restaurada.",
+  "This run has no backups left to restore.": "Esta execução não tem mais backups para restaurar.",
+  "Live stock sync is already on in the other direction. Turn it off on that store first.": "A sincronização de estoque ao vivo já está ativa na outra direção. Desative-a primeiro naquela loja.",
+  "Pick a location on this store for at least one source location.": "Escolha um local desta loja para pelo menos um local de origem.",
+  "Enter a price change of 0 or more.": "Informe uma alteração de preço de 0 ou mais.",
+  "That fixed amount is too large.": "Esse valor fixo é alto demais.",
+  "Thanks — you've already sent feedback recently. Try again later.": "Obrigado — você já enviou feedback recentemente. Tente novamente mais tarde."
 }

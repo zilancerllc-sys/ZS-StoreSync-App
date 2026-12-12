@@ -81,7 +81,7 @@ export default function EmailStats({ e, names }) {
         <div>
           <p className="od-card-t">Emails</p>
           <span className="od-small">
-            What happened to the email this app sent in the last {e.days || 30} days, from Resend's delivery, open and click events.
+            What happened to the email this app sent in the last {e.days || 30} days, from Resend&rsquo;s delivery, open and click events.
             {e.lastEventAt ? ` Last event ${e.lastEventAt.slice(0, 16).replace("T", " ")} UTC.` : ""}
           </span>
         </div>
@@ -112,8 +112,8 @@ export default function EmailStats({ e, names }) {
             </table>
           </div>
           <p className="od-note">
-            Opened = the email's tracking image loaded. Apple Mail loads it for the reader (counts as opened) and Gmail or Outlook may block it (not counted), so treat opens as a rough signal; clicks and replies are the reliable ones.
-            Email sent before 15 Nov 2026 was imported from Resend, which kept only each email's latest event and not the store.
+            Opened = the email&rsquo;s tracking image loaded. Apple Mail loads it for the reader (counts as opened) and Gmail or Outlook may block it (not counted), so treat opens as a rough signal; clicks and replies are the reliable ones.
+            Email sent before 15 Nov 2026 was imported from Resend, which kept only each email&rsquo;s latest event and not the store.
           </p>
 
           {e.recent?.length > 0 && (

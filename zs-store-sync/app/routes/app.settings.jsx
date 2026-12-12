@@ -96,6 +96,7 @@ const pageStyles = `
   .zs-card-head p{font-size:12.5px;color:var(--zs-muted);margin:2px 0 0;}
   .zs-code-box{display:flex;align-items:center;gap:12px;margin-top:20px;background:var(--zs-dark);border-radius:var(--zs-r-md);padding:20px 24px;}
   .zs-code{font-family:var(--zs-font-display);font-size:34px;font-weight:600;letter-spacing:4px;color:#fff;flex:1;}
+  @media(max-width:640px){.zs-code-box{flex-wrap:wrap;padding:16px;}.zs-code{font-size:26px;letter-spacing:2px;}}
   .zs-copy{background:var(--zs-clay);color:#fff;border:none;padding:11px 18px;border-radius:var(--zs-r-sm);font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:7px;box-shadow:var(--zs-shadow-clay);transition:transform .15s,background .15s;}
   .zs-copy:hover{transform:translateY(-2px);background:var(--zs-clay-deep);}
   .zs-copy.done{background:var(--zs-sage-deep);}
