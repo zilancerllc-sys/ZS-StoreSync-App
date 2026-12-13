@@ -10,6 +10,16 @@
 export const CODE_BATCH = 250;
 // a generous ceiling so a broken cursor can never loop forever
 const MAX_CODE_PAGES = 400;
+// codes read per page (Q_DISCOUNT_CODES_PAGE codes(first: 250)), so a full
+// read stops after this many codes: a discount with more is cut at its oldest
+// MAX_CODES_READ codes, and its newest codes are read separately (reverse page)
+export const CODES_PER_PAGE = 250;
+export const MAX_CODES_READ = MAX_CODE_PAGES * CODES_PER_PAGE;
+
+// Did a full read stop at its cap? (count: codes read, usable + used up)
+export function codeReadCapped(count) {
+  return Number(count) >= MAX_CODES_READ;
+}
 
 // fetchPage(cursor) → DiscountRedeemCodeConnection
 //   { pageInfo, edges[{node{code asyncUsageCount}}] }
@@ -62,6 +72,18 @@ export function missingCodeBatches(codes, have, size = CODE_BATCH) {
   const out = [];
   for (let i = 0; i < rest.length; i += size) out.push(rest.slice(i, i + size));
   return out;
+}
+
+// The codes a sync adds to our existing copy: the source's usable codes (its
+// oldest MAX_CODES_READ when the full read was cut at its cap) plus its newest
+// usable codes (sourceNewest: [{ code, usable }] from the reverse page), less
+// those the copy holds — its codes read in full (`have`, also capped) and its
+// newest page (`targetNewest`). Without the newest page, codes added on the
+// source of a discount over the cap were found missing but never added.
+// → DiscountRedeemCodeInput batches
+export function topUpCodeBatches(codes, sourceNewest, have, targetNewest, size = CODE_BATCH) {
+  const newest = (sourceNewest || []).filter((x) => x?.usable && x.code).map((x) => String(x.code));
+  return missingCodeBatches([...(codes || []), ...newest], [...(have || []), ...(targetNewest || [])], size);
 }
 
 // The codes still to add once the discount exists with `primary`, in

@@ -30,3 +30,16 @@ export function giftCardMark(note) {
   const m = GC_MARK.exec(String(note ?? ""));
   return m ? m[1] : null;
 }
+
+// Undo can't delete a copied gift card, only deactivate it. Its markers are
+// then changed to [zss-gc-undone-<id>], which giftCardMarks doesn't match, so
+// a later migrate copies the source card again instead of counting the
+// deactivated copy as copied. Only Undo does this, and only after the card
+// was deactivated: a copy still active (or one the merchant deactivated)
+// keeps its markers and is never issued twice. → the new note, or null when
+// the note holds no marker.
+export function undoneGiftCardNote(note) {
+  const s = String(note ?? "");
+  if (!giftCardMarks(s).length) return null;
+  return s.replace(GC_MARK_ALL, "[zss-gc-undone-$1]").slice(0, GIFT_CARD_NOTE_MAX);
+}

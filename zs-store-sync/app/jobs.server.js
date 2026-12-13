@@ -17,7 +17,7 @@ import { redactPII, redactCustomerFromLogs } from "./redact.server";
 import { notifyScheduledRun, shouldNotifyForJob } from "./notify.server";
 import { productSearchQuery } from "./lib/product-filter";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
-import { logChunksToWrite } from "./lib/log-chunks.js";
+import { logChunksToWrite, mergeLogTail, LOG_TRIMMED } from "./lib/log-chunks.js";
 import { createdStamp, isCreatedForPairing } from "./lib/undo-gids.js";
 
 // A "running" job whose row hasn't been touched in this long is considered
@@ -39,7 +39,7 @@ export function safeLogsJson(logs) {
   let json = JSON.stringify(arr);
   while (json.length > 100000 && arr.length > 1) {
     arr = arr.slice(Math.ceil(arr.length / 4)); // drop the oldest quarter
-    arr = ["… earlier log lines trimmed …", ...arr];
+    arr = [LOG_TRIMMED, ...arr];
     json = JSON.stringify(arr);
   }
   return json;
@@ -52,6 +52,8 @@ export function safeLogsJson(logs) {
 
 // Every line of a run, oldest first: the chunk rows when the run has them,
 // otherwise (older runs, undo/restore jobs) the possibly-trimmed logJson.
+// Chunks that stop short of the end (the last chunk write failed) get the
+// rest of the lines from logJson (lib/log-chunks.js mergeLogTail).
 export async function readFullJobLog(job) {
   try {
     const chunks = await db.jobLogChunk.findMany({
@@ -59,7 +61,12 @@ export async function readFullJobLog(job) {
       orderBy: { seq: "asc" },
       select: { linesJson: true },
     });
-    if (chunks.length) return chunks.flatMap((c) => parseLogsJson(c.linesJson));
+    if (chunks.length) {
+      return mergeLogTail(
+        chunks.flatMap((c) => parseLogsJson(c.linesJson)),
+        parseLogsJson(job.logJson),
+      );
+    }
   } catch {
     /* fall back to logJson */
   }
@@ -264,6 +271,21 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
       createdGids.push(...batch);
     }
   };
+  // At the end of a run there is no later flush to retry a failed write, so
+  // it is tried up to 2 more times; ids still unsaved can't be undone, and
+  // the log says so.
+  const flushCreatedFinal = async () => {
+    await flushCreated();
+    for (let attempt = 0; attempt < 2 && createdGids.length; attempt++) {
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      await flushCreated();
+    }
+    if (createdGids.length) {
+      const n = createdGids.length;
+      onLog(`⚠ ${n} item${n === 1 ? "" : "s"} created by this run couldn't be recorded for Undo (database write failed), so Undo can't remove ${n === 1 ? "it" : "them"} — delete ${n === 1 ? "it" : "them"} in Shopify admin if needed.`);
+      console.error(`[jobs] ${jobId}: ${n} created ids not saved for Undo`);
+    }
+  };
 
   // Full-log chunks (see readFullJobLog). Writes are chained so chunk rows
   // land in order and a failed write is retried by the next one.
@@ -410,8 +432,11 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
       },
     });
     await flushQuota();
-    await flushCreated();
+    await flushCreatedFinal();
     await flushChunks(true);
+    // one more try for a final chunk write that failed (readFullJobLog falls
+    // back to logJson for lines the chunks lack)
+    if (chunkedUpTo < logs.length) await flushChunks(true);
 
     const summary =
       mode === "dryrun"
@@ -445,7 +470,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
     clearInterval(flusher);
     // Bill whatever the run managed to create before it died.
     await flushQuota();
-    await flushCreated();
+    await flushCreatedFinal().catch(() => {});
     await flushChunks(true).catch(() => {});
     await db.migrationJob
       .update({

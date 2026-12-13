@@ -38,6 +38,9 @@ import {
   collectRedeemCodeNodes,
   usableCodes,
   missingCodeBatches,
+  topUpCodeBatches,
+  codeReadCapped,
+  MAX_CODES_READ,
   shippingDestinationInput,
   bxgyEffectInput,
 } from "./lib/discount-codes.js";
@@ -5539,7 +5542,9 @@ async function sourceUsableCodes(ctx, nodeId, d) {
   ctx._usableCodes ||= new Map();
   if (!ctx._usableCodes.has(nodeId)) {
     const nodes = await readRedeemCodes(ctx, ctx.source, nodeId);
-    ctx._usableCodes.set(nodeId, usableCodes(nodes, d.usageLimit));
+    // capped: the read stopped at MAX_CODES_READ, so codes past it are only
+    // seen through the newest page (copyMayLackCodes)
+    ctx._usableCodes.set(nodeId, { ...usableCodes(nodes, d.usageLimit), capped: codeReadCapped(nodes.length) });
   }
   return ctx._usableCodes.get(nodeId);
 }
@@ -5549,19 +5554,33 @@ async function sourceUsableCodes(ctx, nodeId, d) {
 // compared with one page of the copy's newest codes, so codes added on the
 // source since are found without paging every code (lib/discount-context.js).
 // A page that can't be read counts as "may lack".
+// → { mayLack, countShort, newest, targetNewest, missingNewest }
+//   countShort: the copy holds fewer codes than the source can redeem (or its
+//   count is unknown), so its codes must be read in full;
+//   newest: the source's newest page [{ code, usable }] (null if not read),
+//   which holds codes past the full read's cap on a huge discount;
+//   targetNewest: the copy's newest page [code] (null if not read);
+//   missingNewest: source newest usable codes not on that page.
 async function copyMayLackCodes(ctx, sourceNodeId, targetNodeId, d, targetCount) {
   const { codes } = await sourceUsableCodes(ctx, sourceNodeId, d);
-  if (codesNeedChecking(targetCount, codes.length)) return true;
+  const countShort = codesNeedChecking(targetCount, codes.length);
   try {
     // the source's newest page read directly (reverse: true), not the tail of
     // the full list, which stops at its page cap on huge code sets
     const s = await gql(ctx.source, Q_SOURCE_NEWEST_DISCOUNT_CODES, { id: sourceNodeId });
     const newest = newestFromReversedPage(s?.codeDiscountNode?.codeDiscount?.codes?.edges, d.usageLimit);
     const r = await gql(ctx.target, Q_NEWEST_DISCOUNT_CODES, { id: targetNodeId });
-    const have = (r?.codeDiscountNode?.codeDiscount?.codes?.edges || []).map((e) => e?.node?.code).filter(Boolean);
-    return codesNeedChecking(targetCount, codes.length, newCodesMissing(newest, have));
+    const targetNewest = (r?.codeDiscountNode?.codeDiscount?.codes?.edges || []).map((e) => e?.node?.code).filter(Boolean);
+    const missingNewest = newCodesMissing(newest, targetNewest);
+    return {
+      mayLack: codesNeedChecking(targetCount, codes.length, missingNewest),
+      countShort,
+      newest,
+      targetNewest,
+      missingNewest,
+    };
   } catch {
-    return true;
+    return { mayLack: true, countShort: true, newest: null, targetNewest: null, missingNewest: null };
   }
 }
 
@@ -5582,12 +5601,33 @@ function logAddedCodes(ctx, title, codes) {
 
 async function copyRedeemCodes(ctx, sourceNodeId, targetNodeId, d, primary, { existing = false, targetCount = null } = {}) {
   try {
-    const { codes, used } = await sourceUsableCodes(ctx, sourceNodeId, d);
-    if (existing && !(await copyMayLackCodes(ctx, sourceNodeId, targetNodeId, d, targetCount))) return 0;
-    const have = existing ? (await readRedeemCodes(ctx, ctx.target, targetNodeId)).map((n) => n.code) : [primary];
-    const batches = missingCodeBatches(codes, have);
+    const { codes, used, capped } = await sourceUsableCodes(ctx, sourceNodeId, d);
+    let batches;
+    let newestOnly = false;
+    if (existing) {
+      const check = await copyMayLackCodes(ctx, sourceNodeId, targetNodeId, d, targetCount);
+      if (!check.mayLack) return 0;
+      if (!check.countShort && check.missingNewest?.length) {
+        // the copy holds enough codes and only the source's newest codes are
+        // missing: add those, without paging every code of the copy
+        newestOnly = true;
+        batches = missingCodeBatches(check.missingNewest, check.targetNewest);
+      } else {
+        const have = (await readRedeemCodes(ctx, ctx.target, targetNodeId)).map((n) => n.code);
+        // the source's newest page too: on a discount past the read cap its
+        // newest codes aren't in `codes`
+        batches = topUpCodeBatches(codes, check.newest, have, check.targetNewest);
+      }
+    } else {
+      batches = missingCodeBatches(codes, [primary]);
+    }
     // (only reached in a sync — topUpAllowed — never in a dry run)
-    if (existing && !batches.length) return 0;
+    if (existing && !batches.length) {
+      if (capped) {
+        ctx.onLog(`  ↪︎ ${d.title}: more than ${MAX_CODES_READ.toLocaleString("en-US")} codes — the oldest ${MAX_CODES_READ.toLocaleString("en-US")} and the newest were compared, none missing`);
+      }
+      return 0;
+    }
     let added = 0;
     const addedCodes = [];
     for (const batch of batches) {
@@ -5602,7 +5642,12 @@ async function copyRedeemCodes(ctx, sourceNodeId, targetNodeId, d, primary, { ex
       await sleep(250);
     }
     if (existing) {
-      ctx.onLog(`  + ${added} missing code${added === 1 ? "" : "s"} added to ${d.title}, which was only partly copied before`);
+      const sent = batches.reduce((n, b) => n + b.length, 0);
+      const why = newestOnly ? "codes added on the source since the last copy" : "it was only partly copied before";
+      ctx.onLog(`  + ${added} of ${sent} missing code${sent === 1 ? "" : "s"} added to ${d.title} (${why})`);
+      if (capped) {
+        ctx.onLog(`  ↪︎ ${d.title}: more than ${MAX_CODES_READ.toLocaleString("en-US")} codes — only the oldest ${MAX_CODES_READ.toLocaleString("en-US")} and the newest 250 are compared, so codes between them may still be missing`);
+      }
       logAddedCodes(ctx, d.title, addedCodes);
     } else {
       ctx.onLog(`  + ${added} more code${added === 1 ? "" : "s"} added to ${d.title} (${added + 1} of ${d.codesCount.count}); usage counts start at zero`);
@@ -5703,7 +5748,7 @@ async function migrateDiscounts(ctx) {
               onLog(`  ↪︎ ${d.title}: the discount holding its code on this store${found.title ? ` ("${found.title}")` : ""} isn't StoreSync's copy, so no codes were added to it`);
             } else if (
               topUpAllowed({ mode: "sync", createdByUs: ours, existingTitle: found.title, sourceTitle: d.title }) &&
-              (await copyMayLackCodes(ctx, n.id, found.id, d, found.codesCount))
+              (await copyMayLackCodes(ctx, n.id, found.id, d, found.codesCount)).mayLack
             ) {
               // a copy or dry run never tops codes up; say what a sync would do
               onLog(`  ↪︎ ${d.title}: this store's copy (${found.codesCount ?? "?"} codes) may lack some of the source's ${usable.length} usable codes — codes are only topped up by a sync`);
@@ -5842,6 +5887,10 @@ async function migrateGiftCards(ctx) {
     for (const g of await fetchAll(target, Q_TARGET_GIFT_CARD_NOTES, "giftCards")) {
       // Every marker counts: old notes put ours after the text, and chained
       // copies (A -> B -> C) carry the earlier card's marker as well.
+      // Disabled cards are read too, so a copy the merchant deactivated is
+      // never issued again; a copy Undo deactivated had its markers changed
+      // (undo.server.js, lib/gift-card-note.js undoneGiftCardNote), so its
+      // source card is copied again.
       for (const m of giftCardMarks(g.note)) copied.add(m);
     }
   } catch (err) {

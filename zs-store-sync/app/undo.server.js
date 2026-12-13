@@ -14,6 +14,7 @@ import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { safeLogsJson } from "./jobs.server";
 import { zoneUndoVariables, metafieldUndoVariables, policyUndoVariables, undoOrder } from "./lib/undo-gids.js";
 import { OPTION_GID_TYPES, optionUndoVariables } from "./lib/market-shipping-core.js";
+import { undoneGiftCardNote } from "./lib/gift-card-note.js";
 
 export const UNDO_DAYS = 30;
 const UNDO_MS = UNDO_DAYS * 24 * 60 * 60 * 1000;
@@ -182,6 +183,40 @@ const M_DEACTIVATE_GIFT_CARD = `#graphql
       userErrors { field message }
     }
   }`;
+
+// After a copied card is deactivated, its [zss-gc-…] markers are changed
+// (lib/gift-card-note.js undoneGiftCardNote) so a later migrate copies the
+// source card again instead of counting the deactivated copy as copied.
+const Q_GIFT_CARD_NOTE = `#graphql
+  query UndoGiftCardNote($id: ID!) {
+    giftCard(id: $id) { id enabled note }
+  }`;
+
+const M_GIFT_CARD_NOTE = `#graphql
+  mutation UndoGiftCardMarker($id: ID!, $input: GiftCardUpdateInput!) {
+    giftCardUpdate(id: $id, input: $input) {
+      giftCard { id }
+      userErrors { field message }
+    }
+  }`;
+
+// → null when done (or nothing to change), else why the marker stayed
+async function unmarkUndoneGiftCard(admin, gid) {
+  try {
+    const d = await gql(admin, Q_GIFT_CARD_NOTE, { id: gid });
+    const card = d?.giftCard;
+    // only a card that is really deactivated loses its marker: an active copy
+    // must keep blocking a second copy of its source card
+    if (!card || card.enabled) return card ? "the card is still active" : null;
+    const note = undoneGiftCardNote(card.note);
+    if (note == null) return null;
+    const r = await gql(admin, M_GIFT_CARD_NOTE, { id: gid, input: { note } });
+    const errs = r?.giftCardUpdate?.userErrors || [];
+    return errs.length ? errs.map((e) => e.message).join("; ") : null;
+  } catch (err) {
+    return String(err?.message || err).slice(0, 160);
+  }
+}
 
 const M_DEL_THEME = `#graphql
   mutation UndoTheme($id: ID!) {
@@ -397,6 +432,12 @@ export async function deleteCreatedItem(admin, gid) {
     const data = await gql(admin, mutation, variables(gid));
     const errs = data?.[root]?.userErrors || [];
     const text = errs.map((e) => e.message).join("; ");
+    if (!errs.length && gidType(gid) === "GiftCard") {
+      const why = await unmarkUndoneGiftCard(admin, gid);
+      return why
+        ? { ok: true, warning: `its note still marks it as a copy (${why}), so a new migrate won't copy its source card again` }
+        : { ok: true };
+    }
     if (!errs.length || GONE.test(text)) return { ok: true };
     // Shopify deletes only some orders and documents no step that makes a
     // copied one deletable, so say what the merchant can do instead.
@@ -518,6 +559,7 @@ async function runUndo(undoJobId, targetJobId, shop) {
             .catch(() => {});
         }
         log(`✓ Removed ${label}`);
+        if (result.warning) log(`  ⚠ ${label}: ${result.warning}`);
       } else {
         failed++;
         log(`✕ Kept ${label} — ${result.error}`);
