@@ -30,6 +30,12 @@ import {
   metaobjectEntryCapabilities,
   metafieldDefinitionExtras,
 } from "./lib/definition-input.js";
+import {
+  collectRedeemCodes,
+  extraCodeBatches,
+  shippingDestinationInput,
+  bxgyEffectInput,
+} from "./lib/discount-codes.js";
 import { channelPlan } from "./lib/channel-mirror.js";
 import {
   isCustomizationFile,
@@ -4199,6 +4205,7 @@ const Q_DISCOUNTS = `#graphql
             ${DISCOUNT_MINIMUM}
             customerSelection { __typename }
             codes(first: 1) { edges { node { code } } }
+            codesCount { count }
             customerGets {
               items { ${DISCOUNT_ITEMS} }
               value {
@@ -4226,15 +4233,16 @@ const Q_DISCOUNTS = `#graphql
             ${DISCOUNT_COMBINES}
             ${DISCOUNT_MINIMUM}
             customerSelection { __typename }
-            destinationSelection { __typename }
+            destinationSelection { __typename ... on DiscountCountries { countries } }
             maximumShippingPrice { amount }
             codes(first: 1) { edges { node { code } } }
+            codesCount { count }
           }
           ... on DiscountAutomaticFreeShipping {
             title status startsAt endsAt
             ${DISCOUNT_COMBINES}
             ${DISCOUNT_MINIMUM}
-            destinationSelection { __typename }
+            destinationSelection { __typename ... on DiscountCountries { countries } }
             maximumShippingPrice { amount }
           }
           ... on DiscountCodeBxgy {
@@ -4242,6 +4250,7 @@ const Q_DISCOUNTS = `#graphql
             ${DISCOUNT_COMBINES}
             customerSelection { __typename }
             codes(first: 1) { edges { node { code } } }
+            codesCount { count }
             customerBuys {
               items { ${DISCOUNT_ITEMS} }
               value {
@@ -4259,6 +4268,7 @@ const Q_DISCOUNTS = `#graphql
                   effect {
                     __typename
                     ... on DiscountPercentage { percentage }
+                    ... on DiscountAmount { amount { amount } }
                   }
                 }
                 ... on DiscountPercentage { percentage }
@@ -4285,6 +4295,7 @@ const Q_DISCOUNTS = `#graphql
                   effect {
                     __typename
                     ... on DiscountPercentage { percentage }
+                    ... on DiscountAmount { amount { amount } }
                   }
                 }
                 ... on DiscountPercentage { percentage }
@@ -4398,7 +4409,7 @@ function restrictedToCustomers(d) {
 const ELIGIBILITY = `context {
   __typename
   ... on DiscountCustomers { customers { defaultEmailAddress { emailAddress } } }
-  ... on DiscountCustomerSegments { segments { name } }
+  ... on DiscountCustomerSegments { segments { name query } }
 }`;
 const Q_DISCOUNT_ELIGIBILITY = `#graphql
   query DiscountEligibility($id: ID!) {
@@ -4418,6 +4429,42 @@ const Q_TARGET_SEGMENTS = `#graphql
       edges { node { id name } }
     }
   }`;
+
+const M_SEGMENT_CREATE = `#graphql
+  mutation SegmentCreate($name: String!, $query: String!) {
+    segmentCreate(name: $name, query: $query) {
+      segment { id name }
+      userErrors { field message }
+    }
+  }`;
+
+// A segment a discount is limited to, made on this store from the source's
+// name and filter. A filter naming one store's own records by id (products
+// bought, a company…) would mean something else here, so it isn't copied.
+async function createSegmentLike(ctx, sg) {
+  const name = String(sg?.name || "").trim();
+  const query = String(sg?.query || "").trim();
+  if (!name || !query || ctx.dryRun) return null;
+  if (/\bid\s*:|gid:\/\/|\(\s*\d{6,}/i.test(query)) {
+    ctx.onLog(`  ⚠ Segment "${name}" points at the source store's own records — create it here by hand`);
+    return null;
+  }
+  try {
+    const r = await gql(ctx.target, M_SEGMENT_CREATE, { name, query });
+    const errs = r?.segmentCreate?.userErrors;
+    const id = r?.segmentCreate?.segment?.id || null;
+    if (errs?.length || !id) {
+      ctx.onLog(`  ⚠ Segment "${name}" not created — ${errText(errs) || "no id returned"}`);
+      return null;
+    }
+    ctx._targetSegments.set(name.toLowerCase(), id);
+    ctx.onLog(`  + Customer segment created: ${name}`);
+    return id;
+  } catch (err) {
+    ctx.onLog(`  ⚠ Segment "${name}" not created — ${String(err.message).slice(0, 100)}`);
+    return null;
+  }
+}
 
 // → { selection, warning } | { skip }
 async function customerSelectionFor(ctx, nodeId) {
@@ -4466,8 +4513,11 @@ async function customerSelectionFor(ctx, nodeId) {
     const names = (context.segments || []).map((sg) => sg.name);
     const ids = [];
     const missingNames = [];
-    for (const n of names) {
-      const id = ctx._targetSegments.get(String(n).trim().toLowerCase());
+    for (const sg of context.segments || []) {
+      const n = sg.name;
+      const id =
+        ctx._targetSegments.get(String(n).trim().toLowerCase()) ||
+        (await createSegmentLike(ctx, sg));
       if (id) ids.push(id);
       else missingNames.push(n);
     }
@@ -4547,18 +4597,19 @@ function bxgyCustomerBuysInput(customerBuys, items) {
   return null;
 }
 
-// "Get Y" half of a BxGy discount. Only percentage effects (incl. 100% = free)
-// are supported; fixed-amount effects are reported as unsupported.
+// "Get Y" half of a BxGy discount: a percentage (incl. 100% = free) or a
+// fixed amount off each item.
 function bxgyCustomerGetsInput(customerGets, items) {
   const v = customerGets?.value;
   if (!v) return null;
   if (v.__typename === "DiscountOnQuantity") {
-    if (v.effect?.__typename !== "DiscountPercentage") return null;
+    const effect = bxgyEffectInput(v.effect);
+    if (!effect) return null;
     return {
       value: {
         discountOnQuantity: {
           quantity: String(v.quantity?.quantity ?? "1"),
-          effect: { percentage: v.effect.percentage ?? 1 },
+          effect,
         },
       },
       items,
@@ -4646,10 +4697,11 @@ async function buildDiscountInput(ctx, d, nodeId) {
   }
 
   if (kind === "DiscountCodeFreeShipping" || kind === "DiscountAutomaticFreeShipping") {
-    if (d.destinationSelection?.__typename !== "DiscountCountryAll") {
-      return { skip: "limited to specific countries — recreate it by hand" };
+    const destination = shippingDestinationInput(d.destinationSelection);
+    if (!destination) {
+      return { skip: "its shipping countries can't be read — recreate it by hand" };
     }
-    input.destination = { all: true };
+    input.destination = destination;
     const min = minimumRequirementInput(d.minimumRequirement);
     if (min) input.minimumRequirement = min;
     if (d.maximumShippingPrice?.amount != null) {
@@ -4673,6 +4725,53 @@ async function buildDiscountInput(ctx, d, nodeId) {
   }
 
   return { skip: `unsupported type ${kind}` };
+}
+
+const Q_DISCOUNT_CODES_PAGE = `#graphql
+  query DiscountCodesPage($id: ID!, $cursor: String) {
+    codeDiscountNode(id: $id) {
+      codeDiscount {
+        __typename
+        ... on DiscountCodeBasic { codes(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } edges { node { code } } } }
+        ... on DiscountCodeBxgy { codes(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } edges { node { code } } } }
+        ... on DiscountCodeFreeShipping { codes(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } edges { node { code } } } }
+      }
+    }
+  }`;
+
+const M_DISCOUNT_CODES_ADD = `#graphql
+  mutation DiscountCodesAdd($discountId: ID!, $codes: [DiscountRedeemCodeInput!]!) {
+    discountRedeemCodeBulkAdd(discountId: $discountId, codes: $codes) {
+      bulkCreation { id }
+      userErrors { field message }
+    }
+  }`;
+
+// A code discount with many codes (bulk-generated single-use codes) is made
+// with its first code; the rest are added here, 250 per call. Shopify adds
+// them in the background, so the admin may take a moment to show them all.
+async function copyRedeemCodes(ctx, sourceNodeId, targetNodeId, d, primary) {
+  try {
+    const codes = await collectRedeemCodes(async (cursor) => {
+      const r = await gql(ctx.source, Q_DISCOUNT_CODES_PAGE, { id: sourceNodeId, cursor });
+      await sleep(150);
+      return r?.codeDiscountNode?.codeDiscount?.codes;
+    });
+    let added = 0;
+    for (const batch of extraCodeBatches(codes, primary)) {
+      const r = await gql(ctx.target, M_DISCOUNT_CODES_ADD, { discountId: targetNodeId, codes: batch });
+      const errs = r?.discountRedeemCodeBulkAdd?.userErrors;
+      if (errs?.length) {
+        ctx.onLog(`  ⚠ ${d.title}: some codes not added — ${errText(errs)}`);
+      } else {
+        added += batch.length;
+      }
+      await sleep(250);
+    }
+    ctx.onLog(`  + ${added} more code${added === 1 ? "" : "s"} added to ${d.title} (${added + 1} of ${d.codesCount.count}); usage counts start at zero`);
+  } catch (err) {
+    ctx.onLog(`  ⚠ ${d.title}: only its first code was copied — ${String(err.message).slice(0, 100)}`);
+  }
 }
 
 async function migrateDiscounts(ctx) {
@@ -4735,6 +4834,10 @@ async function migrateDiscounts(ctx) {
         if (kind.startsWith("DiscountAutomatic")) autoTitles.add(d.title);
         onLog(`✓ ${label}: ${d.title}`);
         if (built.warning) onLog(`  ⚠ ${d.title}: ${built.warning}`);
+        const newId = data?.[root]?.codeDiscountNode?.id;
+        if (newId && (d.codesCount?.count || 0) > 1) {
+          await copyRedeemCodes(ctx, n.id, newId, d, built.input.code);
+        }
       }
     } catch (err) {
       counters.failed++;
@@ -4807,6 +4910,11 @@ async function migrateGiftCards(ctx) {
     throw err;
   }
   onLog(`Total ${cards.length} active gift cards found. Copying the ones with a balance…`);
+  const cur = await currencyDiffers(ctx);
+  if (cur) {
+    onLog(`⚠ Gift card balances are copied as the same number in ${cur.target} (the source store uses ${cur.source}). Check the amounts after the run.`);
+  }
+  onLog("Each copy gets a NEW code: Shopify never lets an app read or reuse a gift card's code. Send customers their new codes.");
   const today = new Date().toISOString().slice(0, 10);
   let made = 0;
 
@@ -6356,6 +6464,15 @@ export async function runMigration({
   const statsByType = {};
   if (productQuery && types.includes("products")) {
     onLog(`Only copying products matching: ${productQuery}`);
+  }
+  // Prices, discounts, gift cards and orders are copied as the same numbers,
+  // so a store in another currency has to hear it before anything is written.
+  const MONEY_TYPES = ["products", "discounts", "giftCards", "orders", "shipping", "markets", "b2b"];
+  if (ordered.some((t) => MONEY_TYPES.includes(t))) {
+    const cur = await currencyDiffers(ctx);
+    if (cur) {
+      onLog(`⚠ The source store sells in ${cur.source} and this store in ${cur.target}. Prices, discount amounts, gift card balances and order totals are copied as the same numbers, not converted. Set this store's currency first (Settings › General) if it should match.`);
+    }
   }
   for (const t of ordered) {
     if (shouldStop()) break;
