@@ -9,14 +9,15 @@
 // updated as before. A field the input leaves out (undefined) isn't sent, so
 // it isn't compared.
 
+// null, undefined and "" are the same (an unset field); everything else
+// compares exactly: text and HTML are not trimmed or reformatted.
 const blank = (v) => v === undefined || v === null || v === "";
-const text = (v) => String(v).replace(/\r\n/g, "\n").trim();
 
 function sameScalar(a, b) {
   if (blank(a) && blank(b)) return true;
   if (blank(a) || blank(b)) return false;
   if (typeof a === "boolean" || typeof b === "boolean") return Boolean(a) === Boolean(b);
-  return text(a) === text(b);
+  return String(a) === String(b);
 }
 
 function sameBool(a, b) {
@@ -48,7 +49,12 @@ function sameSeo(want, have) {
   return true;
 }
 
-// JSON values (lists, rich text, money…) compared with keys in one order
+// JSON-valued metafield types: compared as JSON with keys in one order
+// (Shopify may store the same object with its keys reordered). Every other
+// type compares as the exact string.
+const JSON_TYPE = /^(json|rich_text_field|money|list\.)/;
+export const isJsonMetafieldType = (type) => JSON_TYPE.test(String(type || ""));
+
 function canonical(v) {
   if (Array.isArray(v)) return v.map(canonical);
   if (v && typeof v === "object") {
@@ -57,8 +63,9 @@ function canonical(v) {
   return v;
 }
 
-export function sameMetafieldValue(a, b) {
+export function sameMetafieldValue(a, b, type) {
   if (sameScalar(a, b)) return true;
+  if (!isJsonMetafieldType(type)) return false;
   try {
     return JSON.stringify(canonical(JSON.parse(a))) === JSON.stringify(canonical(JSON.parse(b)));
   } catch {
@@ -77,7 +84,7 @@ export function sameMetafields(want, have) {
     const h = byKey.get(`${m.namespace}.${m.key}`);
     if (!h) return false;
     if (m.type && h.type && m.type !== h.type) return false;
-    if (!sameMetafieldValue(m.value, h.value)) return false;
+    if (!sameMetafieldValue(m.value, h.value, m.type || h.type)) return false;
   }
   return true;
 }

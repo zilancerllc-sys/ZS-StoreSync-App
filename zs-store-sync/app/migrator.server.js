@@ -61,6 +61,7 @@ import { segmentStillUsed } from "./undo.server.js";
 import { giftCardNote, giftCardMarks } from "./lib/gift-card-note.js";
 import { pickUploadSource, mediaName, mediaToAdd, variantMediaLinks, pairAddedMedia } from "./lib/media-plan.js";
 import { makeDryRunPlan } from "./lib/dry-run-plan.js";
+import { makeWarnOnce } from "./lib/warn-once.js";
 import { inputUnchanged, metafieldsOf, PRODUCT_FIELDS, COLLECTION_FIELDS, ARTICLE_FIELDS, BLOG_FIELDS } from "./lib/sync-unchanged.js";
 import { mediaFailures, mediaTimeouts, mediaFailureKey } from "./lib/media-failures.js";
 import { isTimeoutTransferError, TIMEOUTS_BEFORE_FAILURE } from "./lib/transfer-slots.js";
@@ -369,9 +370,39 @@ async function syncUnchanged(ctx, kind, id, input) {
   }
 }
 
+// The publication ids a product or collection of this store is published on,
+// every page; null when they can't be read.
+const Q_TARGET_CHANNELS = `#graphql
+  query TargetChannels($id: ID!, $cursor: String) {
+    node(id: $id) {
+      ... on Product { resourcePublications(first: 250, after: $cursor, onlyPublished: true) { pageInfo { hasNextPage endCursor } nodes { publication { id } } } }
+      ... on Collection { resourcePublications(first: 250, after: $cursor, onlyPublished: true) { pageInfo { hasNextPage endCursor } nodes { publication { id } } } }
+    }
+  }`;
+
+async function targetPublishedIds(ctx, targetId) {
+  try {
+    const on = new Set();
+    let cursor = null;
+    for (let page = 0; page < 20; page++) {
+      const d = await gql(ctx.target, Q_TARGET_CHANNELS, { id: targetId, cursor });
+      const conn = d?.node?.resourcePublications;
+      if (!conn) return null;
+      for (const n of conn.nodes || []) if (n.publication?.id) on.add(n.publication.id);
+      cursor = conn.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+      if (!cursor) return on;
+    }
+    return null; // more pages than read: can't tell
+  } catch {
+    return null;
+  }
+}
+
 // Put a created/updated product or collection on the same sales channels as
 // the source item (by channel name), and take it off the others. If either
 // store won't tell us its channels, fall back to the Online Store rule.
+// → how many channel changes were sent (the fallback's publish isn't counted:
+// it changes nothing when the item is already on the Online Store)
 async function mirrorChannels(ctx, sourceId, targetId, label, publishedFallback) {
   let names = null;
   try {
@@ -384,23 +415,18 @@ async function mirrorChannels(ctx, sourceId, targetId, label, publishedFallback)
   const pubs = names ? await targetPublications(ctx) : null;
   if (!names || !pubs?.length) {
     if (publishedFallback) await publishToOnlineStore(ctx, targetId, label);
-    return;
+    return 0;
   }
   const plan = channelPlan(names, pubs);
-  // channels the item is already on here are not published again (nor ones
-  // it is already off unpublished); if that can't be read, all are sent
-  try {
-    const d = await gql(ctx.target, Q_SOURCE_CHANNELS, { id: targetId });
-    const nodes = d?.node?.resourcePublications?.nodes;
-    if (Array.isArray(nodes)) {
-      const on = new Set(nodes.map((n) => String(n.publication?.name || "").trim().toLowerCase()).filter(Boolean));
-      const nameOf = new Map(pubs.map((p) => [p.id, String(p.name || "").trim().toLowerCase()]));
-      plan.publish = plan.publish.filter((id) => !on.has(nameOf.get(id)));
-      plan.unpublish = plan.unpublish.filter((id) => on.has(nameOf.get(id)));
-    }
-  } catch {
-    /* this store's channels unreadable: send the whole plan */
+  // channels the item is already on here (by publication id) are not
+  // published again, nor ones it is already off unpublished; if that can't
+  // be read, the whole plan is sent
+  const on = await targetPublishedIds(ctx, targetId);
+  if (on) {
+    plan.publish = plan.publish.filter((id) => !on.has(id));
+    plan.unpublish = plan.unpublish.filter((id) => on.has(id));
   }
+  let sent = 0;
   for (const [mutation, key, ids] of [
     [M_PUBLISHABLE_PUBLISH, "publishablePublish", plan.publish],
     [M_PUBLISHABLE_UNPUBLISH, "publishableUnpublish", plan.unpublish],
@@ -413,10 +439,12 @@ async function mirrorChannels(ctx, sourceId, targetId, label, publishedFallback)
       });
       const errs = d?.[key]?.userErrors;
       if (errs?.length) ctx.onLog(`  ⚠ Sales channels not matched: ${label} — ${errText(errs)}`);
+      else sent += ids.length;
     } catch (err) {
       ctx.onLog(`  ⚠ Sales channels not matched: ${label} — ${String(err.message).slice(0, 100)}`);
     }
   }
+  return sent;
 }
 
 async function publishToOnlineStore(ctx, id, label) {
@@ -765,12 +793,15 @@ async function bulkUpdateVariants(ctx, productId, inputs) {
 //      create the ones the target is missing.
 // Variants that exist only on the target are left alone — a sync never deletes
 // merchant data beyond the implicit default placeholder in step 2.
+// → how many variants (and options) were sent to this store (a partly
+// refused batch still counts: some of it may have been written)
 async function syncVariants(ctx, targetProductId, sourceProduct) {
   const { target, onLog } = ctx;
+  let sent = 0;
   const sourceVariants = (sourceProduct.variants?.edges || []).map(
     (e) => e.node,
   );
-  if (!sourceVariants.length) return;
+  if (!sourceVariants.length) return 0;
 
   const label = sourceProduct.title;
   const sourceRealOptions = hasRealOptions(sourceProduct);
@@ -783,7 +814,7 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
 
   try {
     let tp = await readTargetVariants(ctx, targetProductId);
-    if (!tp) return;
+    if (!tp) return 0;
 
     // ── 1. create options the target is missing ──────────────────────────────
     if (sourceRealOptions) {
@@ -806,6 +837,7 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
           variantStrategy: "LEAVE_AS_IS",
         });
         const oerrs = odata?.productOptionsCreate?.userErrors;
+        sent += missing.length;
         if (oerrs?.length) {
           onLog(`  ⚠ Options not added for ${label} — ${errText(oerrs)}`);
         } else {
@@ -827,13 +859,14 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
         sourceVariants.map((sv) => variantBulkInput(sv, true, mfFor.get(sv), ctx)),
         "REMOVE_STANDALONE_VARIANT",
       );
+      sent += sourceVariants.length;
       if (verrs?.length) {
         onLog(`  ⚠ Variant rebuild partial for ${label} — ${errText(verrs)}`);
       } else {
         onLog(`  + ${sourceVariants.length} variant(s) created for ${label}`);
       }
       await sleep(200);
-      return;
+      return sent;
     }
 
     // ── 3. match, update, and create what's missing ───────────────────────────
@@ -873,6 +906,7 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
 
     if (updates.length) {
       const verrs = await bulkUpdateVariants(ctx, targetProductId, updates);
+      sent += updates.length;
       if (verrs?.length) {
         onLog(`  ⚠ Variant sync partial for ${label} — ${errText(verrs)}`);
       } else {
@@ -882,6 +916,7 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
 
     if (creates.length) {
       const cerrs = await bulkCreateVariants(ctx, targetProductId, creates, "DEFAULT");
+      sent += creates.length;
       if (cerrs?.length) {
         onLog(`  ⚠ New variants partial for ${label} — ${errText(cerrs)}`);
       } else {
@@ -894,6 +929,7 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
     );
   }
   await sleep(200);
+  return sent;
 }
 
 // Media past the first batch go through productUpdate(media:) in batches.
@@ -1054,12 +1090,17 @@ const M_VARIANT_APPEND_MEDIA = `#graphql
 // pairings; else the MediaLink rows of earlier runs), then by file name.
 // Shopify only attaches media that has finished processing, so a fresh copy
 // is waited for briefly. A variant image that can't be linked is logged.
+// "variant image could not be linked" is said once a day per product and
+// store pairing (a variant that never matches would repeat on every sync)
+const variantImageWarning = makeWarnOnce(24 * 60 * 60 * 1000);
+
+// → how many variant images it linked
 async function linkVariantMedia(ctx, productId, sourceProduct, pairs = null) {
   const sourceVariants = (sourceProduct.variants?.edges || []).map((e) => {
     const img = e.node.media?.edges?.[0]?.node;
     return { ...e.node, imageKey: mediaName(img), imageId: img?.id || null };
   });
-  if (!sourceVariants.some((v) => v.imageKey || v.imageId)) return;
+  if (!sourceVariants.some((v) => v.imageKey || v.imageId)) return 0;
   try {
     const links = new Map();
     const imageIds = [...new Set(sourceVariants.map((v) => v.imageId).filter(Boolean))];
@@ -1087,7 +1128,7 @@ async function linkVariantMedia(ctx, productId, sourceProduct, pairs = null) {
       if (res.plan.length >= wanted.plan.length) break;
       await sleep(2000);
     }
-    if (res.unlinked.length) {
+    if (res.unlinked.length && variantImageWarning(`${ctx.pairingKey || ""}|${productId}`)) {
       const missing = res.unlinked.filter((u) => u.reason === "no-image");
       const noVariant = res.unlinked.filter((u) => u.reason === "no-variant");
       const names = (list) => list.slice(0, 5).map((u) => u.label).join(", ") + (list.length > 5 ? ` +${list.length - 5} more` : "");
@@ -1103,16 +1144,18 @@ async function linkVariantMedia(ctx, productId, sourceProduct, pairs = null) {
       ctx.onLog(`  ⚠ ${sourceProduct.title}: variant image could not be linked: ${why.join("; ")}`);
     }
     const plan = res.plan;
-    if (!plan.length) return;
+    if (!plan.length) return 0;
     const r = await gql(ctx.target, M_VARIANT_APPEND_MEDIA, { productId, variantMedia: plan });
     const errs = r?.productVariantAppendMedia?.userErrors;
     if (errs?.length) {
       ctx.onLog(`  ⚠ ${sourceProduct.title}: variant images not linked — ${errText(errs)}`);
-    } else {
-      ctx.onLog(`  + ${plan.length} variant image${plan.length === 1 ? "" : "s"} linked`);
+      return 0;
     }
+    ctx.onLog(`  + ${plan.length} variant image${plan.length === 1 ? "" : "s"} linked`);
+    return plan.length;
   } catch (err) {
     ctx.onLog(`  ⚠ ${sourceProduct.title}: variant images not linked — ${String(err.message).slice(0, 100)}`);
+    return 0;
   }
 }
 
@@ -1123,6 +1166,7 @@ async function linkVariantMedia(ctx, productId, sourceProduct, pairs = null) {
 // these calls created are recorded, so Undo removes those and nothing the
 // merchant added meanwhile; which source media each one copies is remembered
 // for the next sync.
+// → how many media it added
 async function addMissingMedia(ctx, productId, p) {
   try {
     const d = await gql(ctx.target, Q_TARGET_PRODUCT_MEDIA, { id: productId });
@@ -1139,13 +1183,13 @@ async function addMissingMedia(ctx, productId, p) {
     const plan = mediaToAdd(sourceMedia, have, links);
     if (plan.wait) {
       ctx.onLog(`  ↪︎ ${p.title}: ${plan.wait} media still processing on this store — missing media are checked on the next sync`);
-      return;
+      return 0;
     }
     const missing = plan.add;
-    if (!missing.length) return;
+    if (!missing.length) return 0;
     if (ctx.dryRun) {
       ctx.onLog(`  • Would add ${missing.length} missing media to ${p.title}`);
-      return;
+      return 0;
     }
     const before = new Set(have.map((m) => m.id));
     const copies = [];
@@ -1177,8 +1221,10 @@ async function addMissingMedia(ctx, productId, p) {
     if (ctx.mediaLinks && known.length) {
       await ctx.mediaLinks.save(known).catch(() => {});
     }
+    return pairs.length;
   } catch (err) {
     ctx.onLog(`  ⚠ ${p.title}: media not checked — ${String(err.message).slice(0, 100)}`);
+    return 0;
   }
 }
 
@@ -1302,11 +1348,12 @@ async function migrateProducts(ctx) {
           })),
         );
       }
-      if (await syncUnchanged(ctx, "product", existing.id, input)) {
-        // the same here already: nothing sent
-        counters.skipped++;
-        onLog(`↪︎ Skipped (unchanged): ${p.title}`);
-        await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
+      // product fields the same here already: not sent; the product is
+      // counted below, once its variants, media and channels are done
+      const detailsUnchanged = await syncUnchanged(ctx, "product", existing.id, input);
+      let channelChanges = 0;
+      if (detailsUnchanged) {
+        channelChanges = await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
       } else {
         try {
           let upd = await gql(target, M_PRODUCT_UPDATE, { product: input });
@@ -1341,10 +1388,25 @@ async function migrateProducts(ctx) {
 
       // Variants are synced independently of the product update: a metafield or
       // core-field problem above must not silently skip them.
-      await syncVariants(ctx, existing.id, p);
+      const variantsSent = await syncVariants(ctx, existing.id, p);
       // media the source has and this product lacks, then variant images
-      await addMissingMedia(ctx, existing.id, p);
-      await linkVariantMedia(ctx, existing.id, p);
+      const mediaAdded = await addMissingMedia(ctx, existing.id, p);
+      const imagesLinked = await linkVariantMedia(ctx, existing.id, p);
+      if (detailsUnchanged) {
+        // unchanged only when nothing at all was sent for it
+        if (variantsSent || mediaAdded || imagesLinked || channelChanges) {
+          counters.updated++;
+          onLog(`↻ Updated: ${p.title} — product details unchanged; ${[
+            variantsSent && `${variantsSent} variant(s) synced`,
+            mediaAdded && `${mediaAdded} media added`,
+            imagesLinked && `${imagesLinked} variant image(s) linked`,
+            channelChanges && "sales channels matched",
+          ].filter(Boolean).join(", ")}`);
+        } else {
+          counters.skipped++;
+          onLog(`↪︎ Skipped (unchanged): ${p.title}`);
+        }
+      }
       await sleep(200);
       continue;
     }
@@ -7773,9 +7835,10 @@ const COUNT_QUERIES = {
   { locationsCount { count } }`,
   b2b: `#graphql
   { companiesCount { count } }`,
-  // cards with a balance left: the ones a copy would issue
+  // enabled cards with a balance left: the ones a copy would issue (expired
+  // ones are also skipped by the copy, so the source count can be a little high)
   giftCards: `#graphql
-  { giftCardsCount(query: "balance_status:full_or_partial") { count } }`,
+  { giftCardsCount(query: "status:enabled balance_status:full_or_partial") { count } }`,
 };
 
 // Types without a *Count field: counted by listing (they are small lists).

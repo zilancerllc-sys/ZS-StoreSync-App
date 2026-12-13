@@ -23,7 +23,7 @@
 import { Buffer } from "node:buffer";
 import { deflateSync, inflateSync } from "node:zlib";
 import { statusConditionsFromSources } from "./collection-sources.js";
-import { matchNames } from "./media-plan.js";
+import { sameFileName } from "./media-plan.js";
 
 export const BACKUP_DAYS = 30;
 export const BACKUP_MAX_ROWS_PER_SHOP = 20000;
@@ -197,14 +197,13 @@ const statusText = (conds) =>
 
 // Two CDN image urls point at the same file: compared by file name, as the
 // url's host, path prefix and query string differ between stores and runs.
-// a: the source's url, b: this store's. This store's copy may carry one
-// "_<uuid>" Shopify added on upload, also after a name already ending in a
-// uuid (lib/media-plan.js matchNames), so such a copy isn't sent again.
+// a: the source's url, b: this store's. This store's copy may carry exactly
+// one "_<uuid>" Shopify added on upload, also after a name already ending in
+// a uuid (lib/media-plan.js sameFileName), so such a copy isn't sent again;
+// any other name is a different image.
 export const imageFileName = (u) => norm(u).split("?")[0].split("/").pop();
 export function sameImageFile(a, b) {
-  const fa = imageFileName(a);
-  const fb = imageFileName(b);
-  return !!fa && !!fb && matchNames([fa], [fb]).size === 1;
+  return sameFileName(imageFileName(a), imageFileName(b));
 }
 
 // A sync sends a collection's image only when the file or its alt text

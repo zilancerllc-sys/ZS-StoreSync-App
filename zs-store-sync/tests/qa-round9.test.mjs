@@ -12,6 +12,8 @@ import {
 import { reportRows } from "../app/lib/job-report.js";
 import { inputUnchanged, sameMetafieldValue, PRODUCT_FIELDS, ARTICLE_FIELDS, COLLECTION_FIELDS } from "../app/lib/sync-unchanged.js";
 import { makeDryRunPlan } from "../app/lib/dry-run-plan.js";
+import { makeWarnOnce } from "../app/lib/warn-once.js";
+import { sameFileName } from "../app/lib/media-plan.js";
 
 const U1 = "25384771-d8f2-49bc-bc84-95438b19e219";
 const U2 = "0a1b2c3d-1111-2222-3333-444455556666";
@@ -135,7 +137,7 @@ test("an item whose sent fields all match is unchanged; any difference or unknow
   const have = {
     title: "Bag",
     handle: "bag",
-    descriptionHtml: "<p>Hi</p>\n",
+    descriptionHtml: "<p>Hi</p>",
     vendor: "V",
     productType: null,
     category: "gid://shopify/TaxonomyCategory/aa",
@@ -148,6 +150,9 @@ test("an item whose sent fields all match is unchanged; any difference or unknow
   };
   assert.equal(inputUnchanged(want, have, PRODUCT_FIELDS), true);
   assert.equal(inputUnchanged({ ...want, title: "Bag 2" }, have, PRODUCT_FIELDS), false);
+  // text and HTML compare exactly (not trimmed)
+  assert.equal(inputUnchanged(want, { ...have, descriptionHtml: "<p>Hi</p>\n" }, PRODUCT_FIELDS), false);
+  assert.equal(inputUnchanged(want, { ...have, vendor: "V " }, PRODUCT_FIELDS), false);
   assert.equal(inputUnchanged({ ...want, tags: ["a"] }, have, PRODUCT_FIELDS), false);
   assert.equal(inputUnchanged({ ...want, seo: { title: "y" } }, have, PRODUCT_FIELDS), false);
   // a metafield missing here, or another value: changed
@@ -160,8 +165,14 @@ test("an item whose sent fields all match is unchanged; any difference or unknow
   assert.equal(inputUnchanged({ title: "C", image: { src: "x" } }, { title: "C" }, COLLECTION_FIELDS), false);
   // nothing readable: changed
   assert.equal(inputUnchanged(want, null, PRODUCT_FIELDS), false);
-  assert.equal(sameMetafieldValue("5", "5"), true);
-  assert.equal(sameMetafieldValue("5", "6"), false);
+  assert.equal(sameMetafieldValue("5", "5", "number_integer"), true);
+  assert.equal(sameMetafieldValue("5", "6", "number_integer"), false);
+  // JSON comparison only for JSON-valued types
+  assert.equal(sameMetafieldValue('{"a":1,"b":2}', '{"b":2,"a":1}', "json"), true);
+  assert.equal(sameMetafieldValue('["x","y"]', '[ "x", "y" ]', "list.single_line_text_field"), true);
+  assert.equal(sameMetafieldValue('{"amount":"5.00","currency_code":"USD"}', '{"currency_code":"USD","amount":"5.00"}', "money"), true);
+  assert.equal(sameMetafieldValue('{"a":1,"b":2}', '{"b":2,"a":1}', "single_line_text_field"), false);
+  assert.equal(sameMetafieldValue("hello", "hello ", "multi_line_text_field"), false);
 });
 
 test("an article compares its publish date as a time and its author by name", () => {
@@ -232,5 +243,31 @@ test("a collection or article image copied with a Shopify suffix isn't sent agai
   const copy = `https://cdn.shopify.com/s/files/1/2/files/4_${U1}_${U2}.png?v=9`;
   assert.equal(sameImageFile(src, copy), true);
   assert.equal(sameImageFile(src, "https://cdn.shopify.com/s/files/1/2/files/5.png"), false);
+  // a replaced image with the same base name is a different image (no loose match)
+  const banner = `https://cdn.shopify.com/s/files/1/1/files/banner_${U1}.png`;
+  const plain = "https://cdn.shopify.com/s/files/1/2/files/banner.png";
+  assert.equal(sameImageFile(banner, plain), false);
+  assert.equal(collectionImageNeeded({ src: banner, altText: "" }, { url: plain, altText: "" }), true);
+  assert.equal(sameImageFile(`https://c/x/banner_${U1}.png`, `https://c/y/banner_${U3}.png`), false);
+  assert.equal(sameImageFile("https://c/x/banner.png", `https://c/y/banner_${U2}.png`), true);
+  assert.equal(sameImageFile("https://c/x/banner.png", `https://c/y/banner_${U2}_${U3}.png`), false);
   assert.equal(collectionImageNeeded({ src, altText: "" }, { url: copy, altText: "" }), false);
+});
+
+test("strict file names: the same name or one added suffix only", () => {
+  assert.equal(sameFileName(`4_${U1}.png`, `4_${U1}_${U2}.png`), true);
+  assert.equal(sameFileName("a.png", "a.png"), true);
+  assert.equal(sameFileName(`banner_${U1}.png`, "banner.png"), false);
+  assert.equal(sameFileName("", ""), false);
+});
+
+test("a repeating warning is said once a day per key", () => {
+  const warn = makeWarnOnce(1000, 2);
+  assert.equal(warn("p|1", 0), true);
+  assert.equal(warn("p|1", 500), false);
+  assert.equal(warn("p|2", 500), true);
+  assert.equal(warn("p|1", 1500), true);
+  // capped: the oldest key is forgotten
+  warn("p|3", 1600);
+  assert.equal(warn("p|2", 1700), true);
 });

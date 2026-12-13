@@ -86,6 +86,17 @@ export function matchNames(sourceNames, targetNames) {
   return out;
 }
 
+// Strict: the target file is the source file itself — the same name, or the
+// source's name plus exactly one "_<uuid>" Shopify added on upload. No
+// loose pass, so "banner_<uuid>.png" is not "banner.png" (a replaced image
+// with the same base name stays different). For single images (collection,
+// article), where a wrong match would keep an old picture.
+export function sameFileName(sourceName, targetName) {
+  const s = nameForms(sourceName);
+  const t = nameForms(targetName);
+  return !!s && !!t && (t.exact === s.exact || t.minusOne === s.exact);
+}
+
 // Source media nodes, one per name (the same file listed twice counts once).
 function distinctByName(sourceMedia) {
   const seen = new Set();
