@@ -68,7 +68,7 @@ export const action = async ({ request }) => {
     if (dryTypes.length === 0) {
       return {
         ok: false,
-        error: "Item-by-item check covers Products, Collections, Pages, Discounts, Redirects, Menus, Locations, Shipping, Markets, B2B companies and Selling plans.",
+        error: "Item-by-item check covers Products, Collections, Pages, Blog posts, Discounts, Redirects, Menus, Locations, Shipping, Markets, B2B companies, Selling plans and Gift cards.",
       };
     }
     const busy = "A migration or sync is already running for this store. Wait for it to finish (see History).";
@@ -80,7 +80,10 @@ export const action = async ({ request }) => {
       types: dryTypes,
       limits: {},
     });
-    return jobId ? { ok: true, started: true, jobId } : { ok: false, error: busy };
+    // selected types the item-by-item check can't preview are named, so
+    // the merchant doesn't read their absence as "nothing to copy"
+    const notChecked = types.filter((t) => !DRY_RUN_TYPES.includes(t));
+    return jobId ? { ok: true, started: true, jobId, notChecked } : { ok: false, error: busy };
   }
 
   const counts = await previewCounts({ source, target, types });
@@ -133,6 +136,7 @@ const TYPES = [
   { id: "markets", name: "Markets" },
   { id: "b2b", name: "B2B companies" },
   { id: "sellingPlans", name: "Selling plans" },
+  { id: "giftCards", name: "Gift cards" },
 ];
 
 export default function Preview() {
@@ -250,6 +254,14 @@ export default function Preview() {
                     {t("Check item by item")}
                   </button>
                 </fetcher.Form>
+              )}
+
+              {jobId && data?.notChecked?.length > 0 && (
+                <p style={{ fontSize: 12.5, color: "var(--zs-muted)", marginTop: 14, lineHeight: 1.55 }}>
+                  {t("Not checked item by item (a dry run can't preview them): {types}. They are counted with “Compare Counts” and copied in a real run.", {
+                    types: data.notChecked.map(typeName).join(", "),
+                  })}
+                </p>
               )}
 
               {jobId && (

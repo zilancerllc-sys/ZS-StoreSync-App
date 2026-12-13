@@ -59,7 +59,9 @@ import {
 } from "./lib/discount-context.js";
 import { segmentStillUsed } from "./undo.server.js";
 import { giftCardNote, giftCardMarks } from "./lib/gift-card-note.js";
-import { pickUploadSource, mediaKey, mediaToAdd, variantMediaPlan, pairAddedMedia } from "./lib/media-plan.js";
+import { pickUploadSource, mediaName, mediaToAdd, variantMediaLinks, pairAddedMedia } from "./lib/media-plan.js";
+import { makeDryRunPlan } from "./lib/dry-run-plan.js";
+import { inputUnchanged, metafieldsOf, PRODUCT_FIELDS, COLLECTION_FIELDS, ARTICLE_FIELDS, BLOG_FIELDS } from "./lib/sync-unchanged.js";
 import { mediaFailures, mediaTimeouts, mediaFailureKey } from "./lib/media-failures.js";
 import { isTimeoutTransferError, TIMEOUTS_BEFORE_FAILURE } from "./lib/transfer-slots.js";
 import { rehostMedia } from "./media-transfer.server.js";
@@ -312,6 +314,61 @@ async function targetPublications(ctx) {
   return ctx._targetPubs;
 }
 
+// ── sync of an item already here: unchanged? (lib/sync-unchanged.js) ──────
+const TARGET_MF_PAGE = "metafields(first: 250) { nodes { namespace key type value } }";
+const Q_TARGET_PRODUCT_FIELDS = `#graphql
+  query TargetProductFields($id: ID!) {
+    product(id: $id) {
+      title handle descriptionHtml vendor productType tags status templateSuffix requiresSellingPlan
+      category { id }
+      seo { title description }
+      ${TARGET_MF_PAGE}
+    }
+  }`;
+const Q_TARGET_COLLECTION_FIELDS = `#graphql
+  query TargetCollectionFields($id: ID!) {
+    collection(id: $id) {
+      title handle descriptionHtml templateSuffix sortOrder
+      seo { title description }
+      ${TARGET_MF_PAGE}
+    }
+  }`;
+const Q_TARGET_ARTICLE_FIELDS = `#graphql
+  query TargetArticleFields($id: ID!) {
+    article(id: $id) {
+      title handle body summary tags isPublished templateSuffix publishedAt
+      author { name }
+      ${TARGET_MF_PAGE}
+    }
+  }`;
+const Q_TARGET_BLOG_FIELDS = `#graphql
+  query TargetBlogFields($id: ID!) {
+    blog(id: $id) {
+      title commentPolicy templateSuffix
+      ${TARGET_MF_PAGE}
+    }
+  }`;
+const UNCHANGED_KINDS = {
+  product: [Q_TARGET_PRODUCT_FIELDS, PRODUCT_FIELDS, (n) => ({ ...n, category: n.category?.id ?? null })],
+  collection: [Q_TARGET_COLLECTION_FIELDS, COLLECTION_FIELDS, (n) => n],
+  article: [Q_TARGET_ARTICLE_FIELDS, ARTICLE_FIELDS, (n) => ({ ...n, publishDate: n.publishedAt })],
+  blog: [Q_TARGET_BLOG_FIELDS, BLOG_FIELDS, (n) => n],
+};
+
+// true when every field of `input` already has that value on the target item
+// (the update is skipped); false when anything differs or can't be read.
+async function syncUnchanged(ctx, kind, id, input) {
+  const [query, fields, shape] = UNCHANGED_KINDS[kind];
+  try {
+    const d = await gql(ctx.target, query, { id });
+    const node = d?.[kind];
+    if (!node) return false;
+    return inputUnchanged(input, { ...shape(node), metafields: metafieldsOf(node.metafields) }, fields);
+  } catch {
+    return false;
+  }
+}
+
 // Put a created/updated product or collection on the same sales channels as
 // the source item (by channel name), and take it off the others. If either
 // store won't tell us its channels, fall back to the Online Store rule.
@@ -330,6 +387,20 @@ async function mirrorChannels(ctx, sourceId, targetId, label, publishedFallback)
     return;
   }
   const plan = channelPlan(names, pubs);
+  // channels the item is already on here are not published again (nor ones
+  // it is already off unpublished); if that can't be read, all are sent
+  try {
+    const d = await gql(ctx.target, Q_SOURCE_CHANNELS, { id: targetId });
+    const nodes = d?.node?.resourcePublications?.nodes;
+    if (Array.isArray(nodes)) {
+      const on = new Set(nodes.map((n) => String(n.publication?.name || "").trim().toLowerCase()).filter(Boolean));
+      const nameOf = new Map(pubs.map((p) => [p.id, String(p.name || "").trim().toLowerCase()]));
+      plan.publish = plan.publish.filter((id) => !on.has(nameOf.get(id)));
+      plan.unpublish = plan.unpublish.filter((id) => on.has(nameOf.get(id)));
+    }
+  } catch {
+    /* this store's channels unreadable: send the whole plan */
+  }
   for (const [mutation, key, ids] of [
     [M_PUBLISHABLE_PUBLISH, "publishablePublish", plan.publish],
     [M_PUBLISHABLE_UNPUBLISH, "publishableUnpublish", plan.unpublish],
@@ -378,7 +449,7 @@ const VARIANT_FIELDS = `
   inventoryQuantity
   inventoryItem { tracked requiresShipping countryCodeOfOrigin harmonizedSystemCode unitCost { amount } measurement { weight { value unit } } }
   selectedOptions { name value }
-  media(first: 1) { edges { node { ... on MediaImage { image { url } } } } }
+  media(first: 1) { edges { node { id ... on MediaImage { image { url } } } } }
   metafields(first: 50) { pageInfo { hasNextPage } edges { node { namespace key value type } } }`;
 const MEDIA_FIELDS = `
   id mediaContentType alt
@@ -978,28 +1049,60 @@ const M_VARIANT_APPEND_MEDIA = `#graphql
   }`;
 
 // Each variant shows the same image as on the source store
-// (lib/media-plan.js variantMediaPlan). Shopify only attaches media that has
-// finished processing, so a fresh copy is waited for briefly.
-async function linkVariantMedia(ctx, productId, sourceProduct) {
-  const sourceVariants = (sourceProduct.variants?.edges || []).map((e) => ({
-    ...e.node,
-    imageKey: mediaKey(e.node.media?.edges?.[0]?.node),
-  }));
-  if (!sourceVariants.some((v) => v.imageKey)) return;
+// (lib/media-plan.js variantMediaLinks). Each source image is found through
+// its known copy first (pairs: this run's productCreate/productUpdate
+// pairings; else the MediaLink rows of earlier runs), then by file name.
+// Shopify only attaches media that has finished processing, so a fresh copy
+// is waited for briefly. A variant image that can't be linked is logged.
+async function linkVariantMedia(ctx, productId, sourceProduct, pairs = null) {
+  const sourceVariants = (sourceProduct.variants?.edges || []).map((e) => {
+    const img = e.node.media?.edges?.[0]?.node;
+    return { ...e.node, imageKey: mediaName(img), imageId: img?.id || null };
+  });
+  if (!sourceVariants.some((v) => v.imageKey || v.imageId)) return;
   try {
-    let plan = [];
+    const links = new Map();
+    const imageIds = [...new Set(sourceVariants.map((v) => v.imageId).filter(Boolean))];
+    if (ctx.mediaLinks && imageIds.length) {
+      try {
+        const saved = await ctx.mediaLinks.load(imageIds);
+        for (const [k, v] of saved || []) links.set(k, v);
+      } catch {
+        /* not readable: matched by file name only */
+      }
+    }
+    for (const pr of pairs || []) if (pr?.sourceId && pr?.targetId) links.set(pr.sourceId, pr.targetId);
+    let res = { plan: [], unlinked: [] };
+    let notReady = 0;
     const targetVariants = await targetVariantsWithMedia(ctx, productId);
     for (let attempt = 0; attempt < 8; attempt++) {
       const d = await gql(ctx.target, Q_TARGET_PRODUCT_MEDIA, { id: productId });
       const media = (d?.product?.media?.edges || []).map((e) => e.node);
-      const ready = media.filter((m) => m.status === "READY").map((m) => ({ id: m.id, key: mediaKey(m) }));
+      const ready = media.filter((m) => m.status === "READY").map((m) => ({ id: m.id, key: mediaName(m) }));
       // media that failed processing will never be ready: don't wait for it
-      const all = media.filter((m) => m.status !== "FAILED").map((m) => ({ id: m.id, key: mediaKey(m) }));
-      const wanted = variantMediaPlan(sourceVariants, targetVariants, all);
-      plan = variantMediaPlan(sourceVariants, targetVariants, ready);
-      if (plan.length >= wanted.length) break;
+      const all = media.filter((m) => m.status !== "FAILED").map((m) => ({ id: m.id, key: mediaName(m) }));
+      const wanted = variantMediaLinks(sourceVariants, targetVariants, all, links);
+      res = variantMediaLinks(sourceVariants, targetVariants, ready, links);
+      notReady = Math.max(0, wanted.plan.length - res.plan.length);
+      if (res.plan.length >= wanted.plan.length) break;
       await sleep(2000);
     }
+    if (res.unlinked.length) {
+      const missing = res.unlinked.filter((u) => u.reason === "no-image");
+      const noVariant = res.unlinked.filter((u) => u.reason === "no-variant");
+      const names = (list) => list.slice(0, 5).map((u) => u.label).join(", ") + (list.length > 5 ? ` +${list.length - 5} more` : "");
+      const why = [];
+      if (missing.length) {
+        why.push(
+          notReady
+            ? `${missing.length} still being processed by Shopify or not found on this product (${names(missing)}) — checked again on the next sync`
+            : `no matching image on this product for ${missing.length} (${names(missing)})`,
+        );
+      }
+      if (noVariant.length) why.push(`no matching variant for ${noVariant.length} (${names(noVariant)})`);
+      ctx.onLog(`  ⚠ ${sourceProduct.title}: variant image could not be linked: ${why.join("; ")}`);
+    }
+    const plan = res.plan;
     if (!plan.length) return;
     const r = await gql(ctx.target, M_VARIANT_APPEND_MEDIA, { productId, variantMedia: plan });
     const errs = r?.productVariantAppendMedia?.userErrors;
@@ -1184,7 +1287,8 @@ async function migrateProducts(ctx) {
         continue;
       }
       const input = productUpdateInput(product, existing.id);
-      // Keep what this store has before overwriting it (paid plans).
+      // Keep what this store has before overwriting it (paid plans): taken
+      // only when the product or its variants would change (productWouldChange).
       if (ctx.backup) {
         await ctx.backup.product(
           existing.id,
@@ -1198,34 +1302,41 @@ async function migrateProducts(ctx) {
           })),
         );
       }
-      try {
-        let upd = await gql(target, M_PRODUCT_UPDATE, { product: input });
-        let uerrs = upd?.productUpdate?.userErrors;
+      if (await syncUnchanged(ctx, "product", existing.id, input)) {
+        // the same here already: nothing sent
+        counters.skipped++;
+        onLog(`↪︎ Skipped (unchanged): ${p.title}`);
+        await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
+      } else {
+        try {
+          let upd = await gql(target, M_PRODUCT_UPDATE, { product: input });
+          let uerrs = upd?.productUpdate?.userErrors;
 
-        // A single bad metafield (type mismatch with an existing target
-        // definition, reserved key, …) rejects the whole mutation. Rather than
-        // lose the product's core fields too, retry once without metafields.
-        if (uerrs?.length && input.metafields?.length) {
-          onLog(`  ⚠ ${p.title}: metafields rejected — ${errText(uerrs)}`);
-          const { metafields, ...noMf } = input;
-          void metafields;
-          upd = await gql(target, M_PRODUCT_UPDATE, { product: noMf });
-          uerrs = upd?.productUpdate?.userErrors;
-        }
+          // A single bad metafield (type mismatch with an existing target
+          // definition, reserved key, …) rejects the whole mutation. Rather than
+          // lose the product's core fields too, retry once without metafields.
+          if (uerrs?.length && input.metafields?.length) {
+            onLog(`  ⚠ ${p.title}: metafields rejected — ${errText(uerrs)}`);
+            const { metafields, ...noMf } = input;
+            void metafields;
+            upd = await gql(target, M_PRODUCT_UPDATE, { product: noMf });
+            uerrs = upd?.productUpdate?.userErrors;
+          }
 
-        if (uerrs?.length) {
+          if (uerrs?.length) {
+            counters.failed++;
+            onLog(`✕ Update failed: ${p.title} — ${errText(uerrs)}`);
+          } else {
+            counters.updated++;
+            onLog(`↻ Updated: ${p.title}`);
+            await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
+          }
+        } catch (err) {
           counters.failed++;
-          onLog(`✕ Update failed: ${p.title} — ${errText(uerrs)}`);
-        } else {
-          counters.updated++;
-          onLog(`↻ Updated: ${p.title}`);
-          await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
+          onLog(
+            `✕ Update error: ${p.title} — ${String(err.message).slice(0, 160)}`,
+          );
         }
-      } catch (err) {
-        counters.failed++;
-        onLog(
-          `✕ Update error: ${p.title} — ${String(err.message).slice(0, 160)}`,
-        );
       }
 
       // Variants are synced independently of the product update: a metafield or
@@ -1240,6 +1351,9 @@ async function migrateProducts(ctx) {
 
     if (!ctx.canCreate()) {
       ctx.notCreated(`${p.title}${ctx.dryRun ? pricePreview(ctx, p, false) : ""}`);
+      // dry run: later steps (discounts) treat it as here
+      ctx.planned?.("product", p.handle);
+      for (const e of p.variants?.edges || []) ctx.planned?.("sku", e.node?.sku?.trim());
       continue;
     }
 
@@ -1347,7 +1461,7 @@ async function migrateProducts(ctx) {
       }
 
       // each variant gets its image, as on the source
-      if (newProduct?.id) await linkVariantMedia(ctx, newProduct.id, p);
+      if (newProduct?.id) await linkVariantMedia(ctx, newProduct.id, p, mediaPairs);
 
       // mirror the source: the same sales channels, nothing more
       if (newProduct?.id) {
@@ -1530,8 +1644,28 @@ async function linkCollectionProducts(ctx, collectionId, sourceCollection) {
     if (cur) await sleep(250);
   } while (cur);
 
+  // products already in this store's collection are not added again
+  const already = new Set();
+  try {
+    let tcur = null;
+    do {
+      const td = await gql(target, Q_COLLECTION_PRODUCTS, { id: collectionId, cursor: tcur });
+      const conn = td?.collection?.products;
+      for (const e of conn?.edges ?? []) already.add(e.node.handle);
+      tcur = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+      if (tcur) await sleep(250);
+    } while (tcur);
+  } catch {
+    already.clear(); // unreadable: every product is sent (adding is harmless)
+  }
+  const missing = handles.filter((h) => !already.has(h));
+  if (handles.length && !missing.length) {
+    onLog(`  → all ${handles.length} products already in ${sourceCollection.title}`);
+    return;
+  }
+
   const ids = [];
-  for (const h of handles) {
+  for (const h of missing) {
     try {
       const tp = await gql(target, Q_TARGET_PRODUCT_ID_BY_HANDLE, {
         handle: h,
@@ -1562,9 +1696,10 @@ async function linkCollectionProducts(ctx, collectionId, sourceCollection) {
     }
     await sleep(200);
   }
-  if (handles.length) {
+  if (missing.length) {
+    const had = handles.length - missing.length;
     onLog(
-      `  → linked ${linked}/${handles.length} products to ${sourceCollection.title}`,
+      `  → linked ${linked}/${missing.length} products to ${sourceCollection.title}${had ? ` (${had} already there)` : ""}`,
     );
   }
 }
@@ -1640,13 +1775,22 @@ async function migrateCollections(ctx) {
         onLog(`↪︎ Skipped (exists): ${c.title}`);
         continue;
       }
+      const collection = { ...input, id: existingCol.id };
+      // the same file (and alt text) as here already: not sent again
+      if (collection.image && !collectionImageNeeded(c.image, existingCol.image)) delete collection.image;
+      // smart collections' rules are always sent again (not compared here)
+      if (!sources && (await syncUnchanged(ctx, "collection", existingCol.id, collection))) {
+        counters.skipped++;
+        onLog(`↪︎ Skipped (unchanged): ${c.title}`);
+        await mirrorChannels(ctx, c.id, existingCol.id, c.title, true);
+        await linkCollectionProducts(ctx, existingCol.id, c);
+        await sleep(180);
+        continue;
+      }
       if (ctx.backup) {
         await ctx.backup.collection(existingCol.id, c.title, input, c.ruleSet || null, statusConditionsFromSources(c.sources));
       }
       try {
-        const collection = { ...input, id: existingCol.id };
-        // the same file (and alt text) as here already: not sent again
-        if (collection.image && !collectionImageNeeded(c.image, existingCol.image)) delete collection.image;
         if (sources) {
           collection.sourcesToDelete = await ruleSourceIds(ctx, existingCol.id);
           collection.sourcesToCreate = sources;
@@ -1684,6 +1828,7 @@ async function migrateCollections(ctx) {
 
     if (!ctx.canCreate()) {
       ctx.notCreated(c.title);
+      ctx.planned?.("collection", c.handle); // dry run: later steps treat it as here
       continue;
     }
 
@@ -4321,7 +4466,13 @@ async function migrateBlogPosts(ctx) {
       /* metafields unreadable: the blog is still copied */
     }
 
-    if (!targetBlogId) {
+    // dry run: a blog this store lacks would be created, and every article
+    // in it with it (nothing is written)
+    let blogWouldBeCreated = false;
+    if (!targetBlogId && ctx.dryRun) {
+      blogWouldBeCreated = true;
+      onLog(`• Would create blog: ${blog.title}`);
+    } else if (!targetBlogId) {
       try {
         const { id: createdId, errs: berrs } = await writeBlog(
           ctx,
@@ -4347,15 +4498,19 @@ async function migrateBlogPosts(ctx) {
       try {
         const { handle, ...update } = blogFields;
         void handle;
-        const { errs } = await writeBlog(ctx, M_BLOG_UPDATE, "blogUpdate", { id: targetBlogId, blog: update }, blog.title);
-        onLog(errs?.length ? `⚠ Blog settings not updated: ${blog.title} — ${errText(errs)}` : `↻ Blog updated: ${blog.title}`);
+        if (await syncUnchanged(ctx, "blog", targetBlogId, update)) {
+          onLog(`↪︎ Blog unchanged: ${blog.title}`);
+        } else {
+          const { errs } = await writeBlog(ctx, M_BLOG_UPDATE, "blogUpdate", { id: targetBlogId, blog: update }, blog.title);
+          onLog(errs?.length ? `⚠ Blog settings not updated: ${blog.title} — ${errText(errs)}` : `↻ Blog updated: ${blog.title}`);
+        }
       } catch (err) {
         onLog(`⚠ Blog settings not updated: ${blog.title} — ${String(err.message).slice(0, 100)}`);
       }
     } else {
       onLog(`↪︎ Blog exists: ${blog.title}`);
     }
-    if (!targetBlogId) continue;
+    if (!targetBlogId && !blogWouldBeCreated) continue;
 
     // a failure reading one blog's articles must not abort the whole module
     let articles = [];
@@ -4374,19 +4529,21 @@ async function migrateBlogPosts(ctx) {
     const targetArticleImages = {}; // handle → { url, altText } | null
     try {
       let acur = null;
-      do {
-        const ad = await gql(target, Q_TARGET_ARTICLE, {
-          id: targetBlogId,
-          cursor: acur,
-        });
-        const aconn = ad?.blog?.articles;
-        for (const e of aconn?.edges ?? []) {
-          targetArticles[e.node.handle] = e.node.id;
-          targetArticleImages[e.node.handle] = e.node.image || null;
-        }
-        acur = aconn?.pageInfo?.hasNextPage ? aconn.pageInfo.endCursor : null;
-        if (acur) await sleep(200);
-      } while (acur);
+      if (targetBlogId) {
+        do {
+          const ad = await gql(target, Q_TARGET_ARTICLE, {
+            id: targetBlogId,
+            cursor: acur,
+          });
+          const aconn = ad?.blog?.articles;
+          for (const e of aconn?.edges ?? []) {
+            targetArticles[e.node.handle] = e.node.id;
+            targetArticleImages[e.node.handle] = e.node.image || null;
+          }
+          acur = aconn?.pageInfo?.hasNextPage ? aconn.pageInfo.endCursor : null;
+          if (acur) await sleep(200);
+        } while (acur);
+      }
     } catch {
       /* ignore */
     }
@@ -4431,6 +4588,13 @@ async function migrateBlogPosts(ctx) {
             !collectionImageNeeded({ src: a.image?.url, altText: a.image?.altText }, targetArticleImages[a.handle])
           ) {
             delete articleNoBlog.image;
+          }
+          if (await syncUnchanged(ctx, "article", existingArticleId, articleNoBlog)) {
+            // the same here already: nothing sent, nothing to back up
+            counters.skipped++;
+            onLog(`↪︎ Skipped (unchanged): ${a.title}`);
+            await sleep(160);
+            continue;
           }
           if (ctx.backup) await ctx.backup.article(existingArticleId, a.title, articleNoBlog);
           let upd = await gql(target, M_ARTICLE_UPDATE, {
@@ -4963,7 +5127,7 @@ async function discountItemsInput(ctx, items) {
       const d = await gql(ctx.target, Q_TARGET_COLLECTION_BY_HANDLE, {
         handle: c.handle,
       });
-      const id = d?.collectionByHandle?.id;
+      const id = d?.collectionByHandle?.id || ctx.placeholder?.("collection", c.handle);
       if (!id) return { error: `collection "${c.handle}" isn't on this store yet` };
       ids.push(id);
     }
@@ -4977,7 +5141,7 @@ async function discountItemsInput(ctx, items) {
       const d = await gql(ctx.target, Q_TARGET_PRODUCT_ID_BY_HANDLE, {
         handle: p.handle,
       });
-      const id = d?.productByHandle?.id;
+      const id = d?.productByHandle?.id || ctx.placeholder?.("product", p.handle);
       if (!id) return { error: `product "${p.handle}" isn't on this store yet` };
       productsToAdd.push(id);
     }
@@ -4986,7 +5150,7 @@ async function discountItemsInput(ctx, items) {
       const d = await gql(ctx.target, Q_TARGET_VARIANT_BY_SKU, {
         q: `sku:${qv(v.sku)}`,
       });
-      const id = exactSkuHit(d?.productVariants?.edges, v.sku)?.id;
+      const id = exactSkuHit(d?.productVariants?.edges, v.sku)?.id || ctx.placeholder?.("sku", v.sku.trim());
       if (!id) return { error: `variant SKU "${v.sku}" isn't on this store yet` };
       productVariantsToAdd.push(id);
     }
@@ -7302,10 +7466,14 @@ async function migrateTranslations(ctx) {
 }
 
 // Modules that only create behind canCreate(), so they can report item by item.
+// (blog posts: a missing blog is reported, not created, in a dry run; gift
+// cards only read before canCreate). Metaobjects, files and metafields write
+// without that guard, so the preview lists them as not checked.
 export const DRY_RUN_TYPES = [
   "products",
   "collections",
   "pages",
+  "blogPosts",
   "discounts",
   "redirects",
   "menus",
@@ -7314,6 +7482,7 @@ export const DRY_RUN_TYPES = [
   "markets",
   "b2b",
   "sellingPlans",
+  "giftCards",
 ];
 
 const RUN_ORDER = [
@@ -7477,6 +7646,8 @@ export async function runMigration({
     },
     // what this run created, so the reference pass only edits those (migrate)
     _createdSet: new Set(),
+    // dry run: "Would create" items count as here for later steps' checks
+    ...makeDryRunPlan(dryRun),
     shouldStop,
     setType: (t) => {
       currentType = t;
@@ -7602,6 +7773,9 @@ const COUNT_QUERIES = {
   { locationsCount { count } }`,
   b2b: `#graphql
   { companiesCount { count } }`,
+  // cards with a balance left: the ones a copy would issue
+  giftCards: `#graphql
+  { giftCardsCount(query: "balance_status:full_or_partial") { count } }`,
 };
 
 // Types without a *Count field: counted by listing (they are small lists).

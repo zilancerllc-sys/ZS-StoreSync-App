@@ -878,5 +878,7 @@
   "Campaigns, templates and automations in Shopify Email are not open to apps. Create them again here; customers' email consent is copied.": "Shopify Email のキャンペーン、テンプレート、自動化はアプリから利用できません。このストアで作り直してください。お客様のメール配信の同意はコピーされます。",
   "Inbox chats": "Inbox のチャット",
   "Customer chats in Shopify Inbox stay on the original store.": "Shopify Inbox のお客様とのチャットは元のストアに残ります。",
-  "Instant sync can't be turned on: through your other stores' instant sync, changes would come back to this store and be copied around forever. Turn instant sync off on one store in that loop first.": "インスタント同期をオンにできません。他のストアのインスタント同期を経由して変更がこのストアに戻り、際限なくコピーされてしまいます。先にそのループ内のいずれかのストアでオフにしてください。"
+  "Instant sync can't be turned on: through your other stores' instant sync, changes would come back to this store and be copied around forever. Turn instant sync off on one store in that loop first.": "インスタント同期をオンにできません。他のストアのインスタント同期を経由して変更がこのストアに戻り、際限なくコピーされてしまいます。先にそのループ内のいずれかのストアでオフにしてください。",
+  "Item-by-item check covers Products, Collections, Pages, Blog posts, Discounts, Redirects, Menus, Locations, Shipping, Markets, B2B companies, Selling plans and Gift cards.": "項目ごとのチェックの対象は、商品、コレクション、ページ、ブログ記事、ディスカウント、リダイレクト、メニュー、ロケーション、配送、マーケット、B2B企業、販売プラン、ギフトカードです。",
+  "Not checked item by item (a dry run can't preview them): {types}. They are counted with “Compare Counts” and copied in a real run.": "項目ごとにはチェックされません（テスト実行ではプレビューできません）: {types}。これらは「件数を比較」で数えられ、本番の実行でコピーされます。"
 }
