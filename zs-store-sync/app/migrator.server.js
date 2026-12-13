@@ -3661,9 +3661,35 @@ const Q_BLOGS = `#graphql
   query Blogs($cursor: String) {
     blogs(first: 25, after: $cursor) {
       pageInfo { hasNextPage endCursor }
-      edges { node { id title handle } }
+      edges { node {
+        id title handle commentPolicy templateSuffix
+        metafields(first: 50) { edges { node { namespace key value type } } }
+      } }
     }
   }`;
+
+const M_BLOG_UPDATE = `#graphql
+  mutation UpdateBlog($id: ID!, $blog: BlogUpdateInput!) {
+    blogUpdate(id: $id, blog: $blog) {
+      blog { id handle }
+      userErrors { field message }
+    }
+  }`;
+
+// blogCreate / blogUpdate, retried without metafields if those are refused,
+// so one bad metafield doesn't cost the blog (and every article in it).
+async function writeBlog(ctx, mutation, root, variables, title) {
+  let d = await gql(ctx.target, mutation, variables);
+  let errs = d?.[root]?.userErrors;
+  if (errs?.length && variables.blog.metafields?.length) {
+    ctx.onLog(`  ⚠ ${title}: blog metafields rejected — ${errText(errs)}`);
+    const { metafields, ...noMf } = variables.blog;
+    void metafields;
+    d = await gql(ctx.target, mutation, { ...variables, blog: noMf });
+    errs = d?.[root]?.userErrors;
+  }
+  return { id: d?.[root]?.blog?.id ?? null, errs };
+}
 
 // articles are paginated separately so blogs with 100+ posts migrate fully
 const Q_BLOG_ARTICLES = `#graphql
@@ -3773,13 +3799,30 @@ async function migrateBlogPosts(ctx) {
     // ensure a blog with this handle exists on the target (exact match)
     let targetBlogId = targetBlogs.get(blog.handle) ?? null;
 
+    // comment policy, template and metafields travel with the blog
+    const blogFields = {
+      title: blog.title,
+      handle: blog.handle,
+      commentPolicy: blog.commentPolicy || undefined,
+      templateSuffix: blog.templateSuffix || null,
+    };
+    try {
+      const mf = await metafieldsInput(ctx, blog);
+      if (mf.length) blogFields.metafields = mf;
+    } catch {
+      /* metafields unreadable: the blog is still copied */
+    }
+
     if (!targetBlogId) {
       try {
-        const created = await gql(target, M_BLOG_CREATE, {
-          blog: { title: blog.title, handle: blog.handle },
-        });
-        const berrs = created?.blogCreate?.userErrors;
-        targetBlogId = created?.blogCreate?.blog?.id ?? null;
+        const { id: createdId, errs: berrs } = await writeBlog(
+          ctx,
+          M_BLOG_CREATE,
+          "blogCreate",
+          { blog: blogFields },
+          blog.title,
+        );
+        targetBlogId = createdId;
         if (targetBlogId) {
           targetBlogs.set(blog.handle, targetBlogId);
           ctx.record(targetBlogId); // for Undo (no quota)
@@ -3791,6 +3834,15 @@ async function migrateBlogPosts(ctx) {
         onLog(
           `✕ Blog failed: ${blog.title} — ${String(err.message).slice(0, 100)}`,
         );
+      }
+    } else if (ctx.mode === "sync" && !ctx.dryRun) {
+      try {
+        const { handle, ...update } = blogFields;
+        void handle;
+        const { errs } = await writeBlog(ctx, M_BLOG_UPDATE, "blogUpdate", { id: targetBlogId, blog: update }, blog.title);
+        onLog(errs?.length ? `⚠ Blog settings not updated: ${blog.title} — ${errText(errs)}` : `↻ Blog updated: ${blog.title}`);
+      } catch (err) {
+        onLog(`⚠ Blog settings not updated: ${blog.title} — ${String(err.message).slice(0, 100)}`);
       }
     } else {
       onLog(`↪︎ Blog exists: ${blog.title}`);
