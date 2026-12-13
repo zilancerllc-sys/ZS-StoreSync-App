@@ -471,7 +471,7 @@ const faqs = [
   },
   {
     q: "How much order history can be migrated?",
-    a: "All of it. ZS StoreSync has Shopify's approval to read a store's full order history, so orders are copied oldest first with their original dates; your plan's order allowance caps how many are migrated each month, not how far back they go. The source store has to accept the app's latest permissions once — until it does, Shopify shows only the last 60 days and the run log says so. Orders are recreated with their line items, addresses, note and tags; payment, fulfilment and refund records stay on the original store.",
+    a: "All of it. ZS StoreSync has Shopify's approval to read a store's full order history, so orders are copied oldest first with their original dates; your plan's order allowance caps how many are migrated each month, not how far back they go. The source store has to accept the app's latest permissions once — until it does, Shopify shows only the last 60 days and the run log says so. Orders are copied as fulfilled, with their items, customer, taxes, shipping, discounts, payments and refunds; no emails are sent and stock is not changed.",
   },
   {
     q: "Does ZS StoreSync copy shipping, markets, B2B and subscriptions?",

@@ -889,7 +889,7 @@ export default function Migrate() {
                 <div className="zs-note" style={{ marginTop: 14 }}>
                   <AlertCircle size={16} />
                   <span>
-                    {t("The {history} is copied, oldest first, with each order's original date — your plan's order allowance caps how many are migrated. The source store must have accepted ZS StoreSync's latest permissions; until then Shopify shows only the last 60 days and the log says so. Orders are recreated with line items, addresses, note and tags; payment, fulfilment and refund records stay on the original store.", {
+                    {t("The {history} is copied, oldest first, with each order's original date — your plan's order allowance caps how many are migrated. The source store must have accepted ZS StoreSync's latest permissions; until then Shopify shows only the last 60 days and the log says so. Orders are copied as fulfilled, with their items, customer, taxes, shipping, discounts, payments and refunds; no emails are sent and stock is not changed.", {
                       history: <b>{t("full order history")}</b>,
                     })}
                   </span>
