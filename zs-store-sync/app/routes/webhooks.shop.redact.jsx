@@ -48,6 +48,9 @@ export const action = async ({ request }) => {
     where: { sourceShop: shop },
     data: { logJson: null },
   });
+  // The early log lines kept in chunks (lib/log-chunks.js) describe the same
+  // data, and these jobs aren't deleted, so the cascade never reaches them.
+  await db.jobLogChunk.deleteMany({ where: { job: { sourceShop: shop } } });
 
   return new Response();
 };

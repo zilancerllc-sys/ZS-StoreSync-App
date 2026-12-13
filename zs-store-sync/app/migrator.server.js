@@ -47,13 +47,15 @@ import {
   contextGuard,
   topUpAllowed,
   codesNeedChecking,
-  newestSourceCodes,
+  newestFromReversedPage,
   newCodesMissing,
   existingCodeCandidates,
   subscriptionGets,
   subscriptionRetryInputs,
+  segmentFate,
 } from "./lib/discount-context.js";
-import { giftCardNote, giftCardMark } from "./lib/gift-card-note.js";
+import { segmentStillUsed } from "./undo.server.js";
+import { giftCardNote, giftCardMarks } from "./lib/gift-card-note.js";
 import { pickUploadSource, mediaKey, mediaToAdd, variantMediaPlan, pairAddedMedia } from "./lib/media-plan.js";
 import { mediaFailures, mediaTimeouts, mediaFailureKey } from "./lib/media-failures.js";
 import { isTimeoutTransferError, TIMEOUTS_BEFORE_FAILURE } from "./lib/transfer-slots.js";
@@ -5091,8 +5093,14 @@ async function dropUnusedSegments(ctx) {
   ctx._discountSegments = null;
   for (const { id, name } of made) {
     if (id === "dry-run-segment") continue;
-    ctx._targetSegments?.delete(String(name).trim().toLowerCase());
     try {
+      // never remove a segment a discount on this store is limited to
+      const users = await segmentStillUsed(ctx.target, id);
+      if (users > 0) {
+        ctx.onLog(`  ⚠ Segment "${name}" kept: ${users} discount${users === 1 ? " uses" : "s use"} it on this store — Undo removes it once none do`);
+        continue;
+      }
+      ctx._targetSegments?.delete(String(name).trim().toLowerCase());
       const r = await gql(ctx.target, M_SEGMENT_DELETE, { id });
       const errs = r?.segmentDelete?.userErrors;
       if (errs?.length) throw new Error(errText(errs));
@@ -5456,6 +5464,19 @@ const Q_NEWEST_DISCOUNT_CODES = `#graphql
     }
   }`;
 
+// The source's newest codes with their usage (one page, newest first).
+const Q_SOURCE_NEWEST_DISCOUNT_CODES = `#graphql
+  query SourceNewestDiscountCodes($id: ID!) {
+    codeDiscountNode(id: $id) {
+      codeDiscount {
+        __typename
+        ... on DiscountCodeBasic { codes(first: 250, reverse: true) { edges { node { code asyncUsageCount } } } }
+        ... on DiscountCodeBxgy { codes(first: 250, reverse: true) { edges { node { code asyncUsageCount } } } }
+        ... on DiscountCodeFreeShipping { codes(first: 250, reverse: true) { edges { node { code asyncUsageCount } } } }
+      }
+    }
+  }`;
+
 const Q_TARGET_DISCOUNT_BY_CODE = `#graphql
   query TargetDiscountByCode($code: String!) {
     codeDiscountNodeByCode(code: $code) {
@@ -5518,10 +5539,7 @@ async function sourceUsableCodes(ctx, nodeId, d) {
   ctx._usableCodes ||= new Map();
   if (!ctx._usableCodes.has(nodeId)) {
     const nodes = await readRedeemCodes(ctx, ctx.source, nodeId);
-    ctx._usableCodes.set(nodeId, {
-      ...usableCodes(nodes, d.usageLimit),
-      newest: newestSourceCodes(nodes, d.usageLimit),
-    });
+    ctx._usableCodes.set(nodeId, usableCodes(nodes, d.usageLimit));
   }
   return ctx._usableCodes.get(nodeId);
 }
@@ -5532,9 +5550,13 @@ async function sourceUsableCodes(ctx, nodeId, d) {
 // source since are found without paging every code (lib/discount-context.js).
 // A page that can't be read counts as "may lack".
 async function copyMayLackCodes(ctx, sourceNodeId, targetNodeId, d, targetCount) {
-  const { codes, newest } = await sourceUsableCodes(ctx, sourceNodeId, d);
+  const { codes } = await sourceUsableCodes(ctx, sourceNodeId, d);
   if (codesNeedChecking(targetCount, codes.length)) return true;
   try {
+    // the source's newest page read directly (reverse: true), not the tail of
+    // the full list, which stops at its page cap on huge code sets
+    const s = await gql(ctx.source, Q_SOURCE_NEWEST_DISCOUNT_CODES, { id: sourceNodeId });
+    const newest = newestFromReversedPage(s?.codeDiscountNode?.codeDiscount?.codes?.edges, d.usageLimit);
     const r = await gql(ctx.target, Q_NEWEST_DISCOUNT_CODES, { id: targetNodeId });
     const have = (r?.codeDiscountNode?.codeDiscount?.codes?.edges || []).map((e) => e?.node?.code).filter(Boolean);
     return codesNeedChecking(targetCount, codes.length, newCodesMissing(newest, have));
@@ -5637,6 +5659,11 @@ async function migrateDiscounts(ctx) {
     // again below when the discount isn't created
     ctx._discountSegments = [];
     let made = false;
+    // set right before the first create call goes out: a throw after it
+    // (timeout, lost connection, a retry loop giving up) may hide a discount
+    // that was made, so its segments are kept rather than removed
+    let createSent = false;
+    let threw = false;
     try {
       // "used up" and "already here" are checked first, so a discount that is
       // skipped anyway never creates a segment; then the input is built, so a
@@ -5703,6 +5730,7 @@ async function migrateDiscounts(ctx) {
         ctx.notCreated(d.title);
         continue;
       }
+      createSent = true;
       let data = await gql(target, mutation, { [argName]: built.input });
       let errs = data?.[root]?.userErrors;
       // a store without subscriptions may refuse the subscription settings:
@@ -5744,12 +5772,19 @@ async function migrateDiscounts(ctx) {
         }
       }
     } catch (err) {
+      threw = true;
       counters.failed++;
       onLog(
         `✕ Discount error: ${d?.title || "?"} — ${String(err.message).slice(0, 120)}`,
       );
     } finally {
-      if (!made && ctx._discountSegments?.length) await dropUnusedSegments(ctx);
+      const fate = segmentFate({ made, createSent, threw, segments: ctx._discountSegments?.length || 0 });
+      if (fate === "drop") await dropUnusedSegments(ctx);
+      else if (fate === "keep") {
+        for (const { name } of ctx._discountSegments) {
+          onLog(`  ⚠ Segment "${name}" kept: no answer came back for ${d?.title || "its discount"}, which may have been created — check Discounts; Undo removes the segment once no discount uses it`);
+        }
+      }
       ctx._discountSegments = null;
     }
     await sleep(220);
@@ -5805,8 +5840,9 @@ async function migrateGiftCards(ctx) {
     cards = await fetchAll(source, Q_GIFT_CARDS, "giftCards", {}, (n) => onLog(`Fetched ${n} gift cards…`));
     copied = new Set();
     for (const g of await fetchAll(target, Q_TARGET_GIFT_CARD_NOTES, "giftCards")) {
-      const m = giftCardMark(g.note);
-      if (m) copied.add(m);
+      // Every marker counts: old notes put ours after the text, and chained
+      // copies (A -> B -> C) carry the earlier card's marker as well.
+      for (const m of giftCardMarks(g.note)) copied.add(m);
     }
   } catch (err) {
     if (NEEDS_PERMISSION.test(err.message)) {
@@ -6563,9 +6599,14 @@ const Q_SOURCE_MORE_LEVELS = `#graphql
     }
   }`;
 
+// every location (paged with fetchAll): a store past one page would
+// otherwise have its later locations' stock silently left out
 const Q_LOCATIONS = `#graphql
-  query Locations {
-    locations(first: 50) { edges { node { id name } } }
+  query Locations($cursor: String) {
+    locations(first: 250, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      edges { node { id name } }
+    }
   }`;
 
 const Q_TARGET_VARIANT_STOCK = `#graphql
@@ -6640,10 +6681,26 @@ const Q_SOURCE_PRODUCT_STOCK = `#graphql
         nodes {
           title sku
           inventoryItem {
+            id
             tracked
-            inventoryLevels(first: 20) { nodes { location { name } quantities(names: ["available"]) { name quantity } } }
+            inventoryLevels(first: 20) {
+              pageInfo { hasNextPage endCursor }
+              nodes { location { name } quantities(names: ["available"]) { name quantity } }
+            }
           }
         }
+      }
+    }
+  }`;
+
+// The rest of a variant's stock levels when it is stocked at more than the
+// 20 locations read with the product.
+const Q_SOURCE_ITEM_LEVELS = `#graphql
+  query SourceItemLevels($id: ID!, $cursor: String) {
+    inventoryItem(id: $id) {
+      inventoryLevels(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { location { name } quantities(names: ["available"]) { name quantity } }
       }
     }
   }`;
@@ -6651,9 +6708,8 @@ const Q_SOURCE_PRODUCT_STOCK = `#graphql
 async function copyStockForNewProduct(ctx, sourceProductId, targetHandle, title) {
   try {
     if (!ctx._stockLocations) {
-      const names = (d) => (d?.locations?.edges || []).map((e) => e.node);
-      const src = names(await gql(ctx.source, Q_LOCATIONS));
-      const tgt = names(await gql(ctx.target, Q_LOCATIONS));
+      const src = await fetchAll(ctx.source, Q_LOCATIONS, "locations");
+      const tgt = await fetchAll(ctx.target, Q_LOCATIONS, "locations");
       ctx._stockLocations = { src, tgt, byName: new Map(tgt.map((l) => [l.name.toLowerCase(), l])) };
     }
     const { src, tgt, byName } = ctx._stockLocations;
@@ -6668,6 +6724,19 @@ async function copyStockForNewProduct(ctx, sourceProductId, targetHandle, title)
       sourceVariants.push(...(conn?.nodes || []));
       cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
     } while (cursor);
+    for (const sv of sourceVariants) {
+      const item = sv.inventoryItem;
+      let page = item?.inventoryLevels?.pageInfo;
+      if (!item?.tracked || !item.id || !page?.hasNextPage) continue;
+      const levels = item.inventoryLevels.nodes || [];
+      while (page?.hasNextPage) {
+        const d = await gql(ctx.source, Q_SOURCE_ITEM_LEVELS, { id: item.id, cursor: page.endCursor });
+        const conn = d?.inventoryItem?.inventoryLevels;
+        levels.push(...(conn?.nodes || []));
+        page = conn?.pageInfo;
+      }
+      item.inventoryLevels.nodes = levels;
+    }
 
     const targetVariants = [];
     cursor = null;
@@ -6715,9 +6784,8 @@ async function migrateInventory(ctx) {
 
   let items, sourceLocations, targetLocations;
   try {
-    const names = (d) => (d?.locations?.edges || []).map((e) => e.node);
-    sourceLocations = names(await gql(source, Q_LOCATIONS));
-    targetLocations = names(await gql(target, Q_LOCATIONS));
+    sourceLocations = await fetchAll(source, Q_LOCATIONS, "locations");
+    targetLocations = await fetchAll(target, Q_LOCATIONS, "locations");
     items = await fetchAll(source, Q_SOURCE_INVENTORY, "inventoryItems", {}, (n) =>
       onLog(`Fetched ${n} stock items…`),
     );
@@ -6809,10 +6877,13 @@ async function migrateInventory(ctx) {
       }
 
       if (!match.inventoryItem.tracked) {
-        await gql(target, M_INVENTORY_TRACK, {
+        const t = await gql(target, M_INVENTORY_TRACK, {
           id: match.inventoryItem.id,
           input: { tracked: true },
         });
+        const tErrs = t?.inventoryItemUpdate?.userErrors;
+        // the stock is still set below; untracked, Shopify doesn't count it
+        if (tErrs?.length) onLog(`  ⚠ Stock tracking couldn't be turned on for ${name} — ${errText(tErrs)}`);
       }
       const errs = await setStock(ctx, quantities);
       if (errs.length) {

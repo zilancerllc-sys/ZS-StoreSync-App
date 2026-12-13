@@ -2,10 +2,15 @@
 // The note a copied gift card gets (migrator.server.js gift cards). The
 // marker [zss-gc-<source id>] tells a later run the card was already copied,
 // so it comes first: a long source note is cut at Shopify's 5,000 characters
-// after it, never through it. Cards copied before carry the marker after the
-// note; GC_MARK finds it anywhere.
+// after it, never through it. Cards copied by older versions carry the marker
+// AFTER the note, and a card that is itself a copy (A -> B -> C) carries its
+// source's marker inside the copied note too. So a note can hold several
+// markers and the first one is not always this card's own: giftCardMarks
+// returns every marker id and the migrator treats all of them as copied (a
+// gift card id never belongs to two cards, so an extra id skips nothing real).
 
 export const GC_MARK = /\[zss-gc-(\d+)\]/;
+const GC_MARK_ALL = /\[zss-gc-(\d+)\]/g;
 export const GIFT_CARD_NOTE_MAX = 5000;
 
 export function giftCardNote(sourceId, lastCharacters, sourceNote) {
@@ -14,7 +19,13 @@ export function giftCardNote(sourceId, lastCharacters, sourceNote) {
   return (note ? `${head} — ${note}` : head).slice(0, GIFT_CARD_NOTE_MAX);
 }
 
-// The source card id a note marks as copied, or null.
+// Every source card id a note marks, in order (empty when there is none).
+export function giftCardMarks(note) {
+  return [...String(note ?? "").matchAll(GC_MARK_ALL)].map((m) => m[1]);
+}
+
+// The FIRST marker id in a note, or null. Not enough to decide whether a card
+// was copied (see above) — use giftCardMarks for that.
 export function giftCardMark(note) {
   const m = GC_MARK.exec(String(note ?? ""));
   return m ? m[1] : null;

@@ -1390,9 +1390,15 @@ export async function migrateMarkets(ctx) {
       tMarkets.push({ id, name: m.name, handle: m.handle });
       const countries = input.conditions?.regionsCondition?.regions?.length || 0;
       onLog(`✓ Market ${m.name}: ${countries} countr${countries === 1 ? "y" : "ies"}${input.currencySettings ? `, ${input.currencySettings.baseCurrency}` : ""}${data?.market?.status === "DRAFT" && sm.status === "ACTIVE" ? " — saved as draft (another market here already covers one of its countries)" : ""}`);
-      await copyMetafieldsTo(ctx, sm, id, `market ${m.name}`);
-      for (const cat of nodes(sm.catalogs)) {
-        await copyCatalog(ctx, cat, { marketIds: [id] }, m.name);
+      // the market exists now: a problem with its metafields or catalogs
+      // (fixed prices, publication) is a warning, never a failed market too
+      try {
+        await copyMetafieldsTo(ctx, sm, id, `market ${m.name}`);
+        for (const cat of nodes(sm.catalogs)) {
+          await copyCatalog(ctx, cat, { marketIds: [id] }, m.name);
+        }
+      } catch (err) {
+        onLog(`  ⚠ ${m.name}: created, but its catalogs/prices weren't all copied — ${short(err)}`);
       }
     } catch (err) {
       counters.failed++;

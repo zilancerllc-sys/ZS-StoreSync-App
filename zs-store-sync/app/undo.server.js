@@ -134,7 +134,7 @@ const Q_DISCOUNT_STILL_THERE = `#graphql
   query UndoDiscountStillThere($id: ID!) {
     discountNode(id: $id) { id }
   }`;
-async function segmentStillUsed(admin, gid) {
+export async function segmentStillUsed(admin, gid) {
   const num = String(gid).split("?")[0].split("/").pop();
   const d = await gql(admin, Q_SEGMENT_DISCOUNTS, { query: `segment_ids:${num}` });
   let n = 0;

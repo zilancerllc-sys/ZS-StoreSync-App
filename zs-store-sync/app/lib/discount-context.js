@@ -195,3 +195,26 @@ export function withoutSubscriptionFields(input) {
   }
   return out;
 }
+
+// The source's newest codes read straight from one page fetched with
+// reverse: true (newest first), so codes added on the source are found even
+// when the full code list was cut at its page cap. edges: the connection's
+// edges [{ node: { code, asyncUsageCount } }]. → [{ code, usable }]
+export function newestFromReversedPage(edges, usageLimit, n = NEWEST_CODES) {
+  const nodes = (edges || []).map((e) => e?.node).filter((x) => x?.code).slice(0, n);
+  return newestSourceCodes(nodes.reverse(), usageLimit, n);
+}
+
+// What happens to the segments made for a discount once its create step is
+// over (migrator.server.js discounts):
+//  - "none": the discount was made (the segments are in use) or none were made;
+//  - "drop": the create was never sent, or Shopify answered and refused it, so
+//    the discount surely doesn't exist and its segments are removed again;
+//  - "keep": the create was sent but no answer came back (timeout, lost
+//    connection, a retry loop that gave up): the discount may exist and use
+//    them, so they stay (recorded for Undo, which keeps a segment still used).
+export function segmentFate({ made, createSent, threw, segments }) {
+  if (made || !segments) return "none";
+  if (createSent && threw) return "keep";
+  return "drop";
+}

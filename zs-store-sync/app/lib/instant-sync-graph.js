@@ -36,3 +36,20 @@ export function instantSyncCycle(edges, ownerShop, sourceShop) {
   }
   return null;
 }
+
+// Every loop already in the graph (two stores enabling at the same moment, or
+// pairings made before loops were refused). Each loop is reported once, as
+// the list of shops along it. → [[shop, …, shop]]
+export function instantSyncLoops(edges) {
+  const loops = [];
+  const seen = new Set();
+  for (const e of edges || []) {
+    const loop = instantSyncCycle(edges, e?.ownerShop, e?.sourceShop);
+    if (!loop) continue;
+    const key = [...new Set(loop)].sort().join("|");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    loops.push(loop);
+  }
+  return loops;
+}

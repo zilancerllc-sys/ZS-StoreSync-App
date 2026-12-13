@@ -10,7 +10,7 @@ import db from "./db.server";
 import { getUsage, filterAllowedTypes } from "./credits.server";
 import { planAllowsSchedule } from "./schedule-config";
 import { getActiveJob, startMigrationJob } from "./jobs.server";
-import { instantSyncCycle } from "./lib/instant-sync-graph.js";
+import { instantSyncCycle, instantSyncLoops } from "./lib/instant-sync-graph.js";
 
 const SETTLE_MS = 45 * 1000;
 const BATCH = 50;
@@ -32,6 +32,10 @@ export async function queueProductChange(sourceShop, productId) {
   });
 }
 
+// pg_advisory_xact_lock key held while instant sync is switched on (any
+// constant no other code uses; released when the transaction ends).
+const INSTANT_SYNC_LOCK = 720260001;
+
 export const LOOP_ERROR =
   "Instant sync can't be turned on: through your other stores' instant sync, changes would come back to this store and be copied around forever. Turn instant sync off on one store in that loop first.";
 
@@ -42,27 +46,38 @@ export async function setInstantSync(ownerShop, sourceShop, enabled) {
     if (!planAllowsSchedule(usage.plan)) {
       return { error: "Instant sync isn't included on the Free plan. Upgrade to turn it on." };
     }
-    // Each store's sync would count as a change on the other, forever.
-    const reverse = await db.storeConnection.findFirst({
-      where: { ownerShop: sourceShop, sourceShop: ownerShop, instantSync: true },
+    // Check and switch-on happen in one transaction holding one app-wide
+    // lock, so two stores turning it on at the same moment can't both pass
+    // the loop check (A→B and B→A at once) and close a loop between them.
+    return db.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(${INSTANT_SYNC_LOCK})`);
+      // Each store's sync would count as a change on the other, forever.
+      const reverse = await tx.storeConnection.findFirst({
+        where: { ownerShop: sourceShop, sourceShop: ownerShop, instantSync: true },
+      });
+      if (reverse) {
+        return { error: "Instant sync is already on in the other direction. Turn it off on that store first." };
+      }
+      // a longer loop through other stores (A→B→C→A) would do the same
+      const edges = await tx.storeConnection.findMany({
+        where: { instantSync: true },
+        select: { ownerShop: true, sourceShop: true },
+      });
+      if (instantSyncCycle(edges, ownerShop, sourceShop)) {
+        return { error: LOOP_ERROR };
+      }
+      await tx.storeConnection.updateMany({
+        where: { ownerShop, sourceShop },
+        data: { instantSync: true },
+      });
+      return null;
     });
-    if (reverse) {
-      return { error: "Instant sync is already on in the other direction. Turn it off on that store first." };
-    }
-    // a longer loop through other stores (A→B→C→A) would do the same
-    const edges = await db.storeConnection.findMany({
-      where: { instantSync: true },
-      select: { ownerShop: true, sourceShop: true },
-    });
-    if (instantSyncCycle(edges, ownerShop, sourceShop)) {
-      return { error: LOOP_ERROR };
-    }
   }
   await db.storeConnection.updateMany({
     where: { ownerShop, sourceShop },
-    data: { instantSync: enabled },
+    data: { instantSync: false },
   });
-  if (!enabled) await db.pendingProductSync.deleteMany({ where: { ownerShop, sourceShop } });
+  await db.pendingProductSync.deleteMany({ where: { ownerShop, sourceShop } });
   return null;
 }
 
@@ -106,7 +121,25 @@ async function drainPair(ownerShop, sourceShop, settledBefore) {
   return "started";
 }
 
+// Loops already on (switched on before loops were refused, or by a path that
+// skipped the check) are looked for at boot and then hourly, and logged so
+// they can be looked into. Merchants' settings are not changed here.
+const LOOP_CHECK_MS = 60 * 60 * 1000;
+let lastLoopCheck = 0;
+async function warnExistingLoops() {
+  if (Date.now() - lastLoopCheck < LOOP_CHECK_MS) return;
+  lastLoopCheck = Date.now();
+  const edges = await db.storeConnection.findMany({
+    where: { instantSync: true },
+    select: { ownerShop: true, sourceShop: true },
+  });
+  for (const loop of instantSyncLoops(edges)) {
+    console.warn(`[instant-sync] loop of instant sync pairings: ${loop.join(" → ")} — changes may be copied around it; ask a store owner to turn one off`);
+  }
+}
+
 export async function runDueInstantSyncs() {
+  await warnExistingLoops().catch((err) => console.error("[instant-sync] loop check failed:", err));
   const settledBefore = new Date(Date.now() - SETTLE_MS);
   const pairs = await db.pendingProductSync.findMany({
     where: { createdAt: { lt: settledBefore } },
