@@ -14,7 +14,13 @@ import { randomUUID } from "node:crypto";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { MEDIA_LIMITS } from "./lib/media-plan.js";
-import { slotLimiter, diskHasRoom, isTransientTransferError, DISK_FULL_ERROR } from "./lib/transfer-slots.js";
+import {
+  slotLimiter,
+  diskHasRoom,
+  diskReservations,
+  isTransientTransferError,
+  DISK_FULL_ERROR,
+} from "./lib/transfer-slots.js";
 
 const M_STAGED_MEDIA = `#graphql
   mutation StageMedia($input: [StagedUploadInput!]!) {
@@ -38,10 +44,12 @@ const withTransferSlot = (fn) => slots.run(fn);
 // upload streams from that same file, so no second copy is made). When the
 // size isn't known up front, the limit is used.
 const DISK_MARGIN = 256 * 1024 * 1024;
-async function enoughDisk(bytes) {
+// bytes other transfers in flight are still to write count as taken
+const reservations = diskReservations();
+async function enoughDisk(bytes, reservation) {
   try {
     const st = await fs.promises.statfs(os.tmpdir());
-    return diskHasRoom(Number(st.bavail) * Number(st.bsize), bytes, DISK_MARGIN);
+    return diskHasRoom(Number(st.bavail) * Number(st.bsize), Number(bytes || 0) + (reservation?.others() || 0), DISK_MARGIN);
   } catch {
     return true; // can't tell: the size cap and stream errors still apply
   }
@@ -61,8 +69,9 @@ async function sweepStaleTempFiles() {
 }
 const swept = sweepStaleTempFiles();
 
-// url → { file, size } (temp file) or { error }
-async function downloadCapped(url, limit, knownSize = 0) {
+// url → { file, size } (temp file) or { error }; reservation: this
+// transfer's share of the disk (diskReservations), released by the caller
+async function downloadCapped(url, limit, knownSize = 0, reservation = null) {
   const file = path.join(os.tmpdir(), `${TMP_PREFIX}${randomUUID()}`);
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
@@ -75,7 +84,9 @@ async function downloadCapped(url, limit, knownSize = 0) {
       await res.body.cancel().catch(() => {});
       return { error: `larger than Shopify's ${Math.round(limit / 1048576)} MB limit` };
     }
-    if (!(await enoughDisk(declared || knownSize || limit))) {
+    const expected = declared || knownSize || limit;
+    reservation?.plan(expected);
+    if (!(await enoughDisk(expected, reservation))) {
       await res.body.cancel().catch(() => {});
       return { error: DISK_FULL_ERROR };
     }
@@ -83,6 +94,7 @@ async function downloadCapped(url, limit, knownSize = 0) {
     const cap = new Transform({
       transform(chunk, _enc, cb) {
         size += chunk.length;
+        reservation?.wrote(chunk.length);
         if (size > limit) cb(new Error(`larger than Shopify's ${Math.round(limit / 1048576)} MB limit`));
         else cb(null, chunk);
       },
@@ -106,8 +118,14 @@ export async function rehostMedia(gql, admin, src) {
 
 async function transfer(gql, admin, src) {
   const limit = MEDIA_LIMITS[src.resource] || MEDIA_LIMITS.VIDEO;
-  const dl = await downloadCapped(src.url, limit, Number(src.fileSize) || 0);
-  if (dl.error) return { error: dl.error };
+  const reservation = reservations.reserve(0);
+  const dl = await downloadCapped(src.url, limit, Number(src.fileSize) || 0, reservation);
+  if (dl.error) {
+    reservation.release();
+    return { error: dl.error };
+  }
+  // the whole file is on disk now (and in the free space): nothing more to hold
+  reservation.plan(dl.size);
   try {
     const st = await gql(admin, M_STAGED_MEDIA, {
       input: [
@@ -140,5 +158,6 @@ async function transfer(gql, admin, src) {
     return { error: String(err?.message || err).slice(0, 120) };
   } finally {
     await fs.promises.rm(dl.file, { force: true }).catch(() => {});
+    reservation.release();
   }
 }

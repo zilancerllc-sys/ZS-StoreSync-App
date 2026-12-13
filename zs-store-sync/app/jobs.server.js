@@ -18,7 +18,7 @@ import { notifyScheduledRun, shouldNotifyForJob } from "./notify.server";
 import { productSearchQuery } from "./lib/product-filter";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { logChunksToWrite } from "./lib/log-chunks.js";
-import { createdStamp } from "./lib/undo-gids.js";
+import { createdStamp, isCreatedForPairing } from "./lib/undo-gids.js";
 
 // A "running" job whose row hasn't been touched in this long is considered
 // dead (machine stopped, deploy, crash). This keys off updatedAt, not
@@ -364,8 +364,16 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
       onBackup: keepBackups ? backupWriter(jobId, shop) : null,
       options,
       pairingKey: `${sourceShop}>${shop}`,
-      isCreatedItem: async (gid) =>
-        !!(await db.jobCreatedItem.findFirst({ where: { shop, gid }, select: { id: true } })),
+      isCreatedItem: (gid) => isCreatedForPairing(db, { shop, sourceShop, gid }),
+      recentCreatedItems: async (type, withinMs) =>
+        (
+          await db.jobCreatedItem.findMany({
+            where: { shop, gid: { startsWith: `gid://shopify/${type}/` }, createdAt: { gte: new Date(Date.now() - withinMs) } },
+            select: { gid: true },
+            orderBy: { createdAt: "desc" },
+            take: 2500,
+          })
+        ).map((r) => r.gid.split("?")[0]),
       mediaLinks: {
         load: async (sourceIds) => {
           const rows = await db.mediaLink.findMany({

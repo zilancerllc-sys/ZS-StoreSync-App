@@ -69,9 +69,13 @@ export function topUpAllowed({ mode, createdByUs = false, existingTitle, sourceT
   return !!a && a === String(sourceTitle ?? "").trim().toLowerCase();
 }
 
-// Codes are only paged (thousands of reads) when the counts differ.
+// Codes are only paged (thousands of reads) when the copy may lack some: it
+// holds fewer codes than the source can still redeem. A copy with as many or
+// more (codes used up on the source since it was made stay on the copy) is
+// not paged again on every sync. An unknown target count is checked.
 export function codesNeedChecking(targetCount, sourceUsableCount) {
-  return Number(targetCount ?? -1) !== Number(sourceUsableCount);
+  if (targetCount == null || !Number.isFinite(Number(targetCount))) return true;
+  return Number(targetCount) < Number(sourceUsableCount || 0);
 }
 
 // The source's codes to look up on this store before making a second copy:
@@ -94,6 +98,41 @@ export function subscriptionGets(gets) {
   if (typeof gets?.appliesOnSubscription === "boolean") out.appliesOnSubscription = gets.appliesOnSubscription;
   if (typeof gets?.appliesOnOneTimePurchase === "boolean") out.appliesOnOneTimePurchase = gets.appliesOnOneTimePurchase;
   return out;
+}
+
+// A store that refuses a discount's subscription settings gets it again
+// without them only when that can't widen who it applies to:
+//  - one that is for subscriptions only (appliesOnOneTimePurchase false) is
+//    skipped — without the setting it would apply to one-time purchases too;
+//  - first retry: without recurringCycleLimit only;
+//  - then without the two booleans, only when they are already Shopify's
+//    defaults (one-time true, subscription false), so dropping them changes
+//    nothing about who gets the discount.
+// → { skip: reason } | { inputs: [input, ...] } (in order; may be empty)
+export function subscriptionRetryInputs(input) {
+  const gets = input?.customerGets || {};
+  const pick = (k) => (typeof gets[k] === "boolean" ? gets[k] : typeof input?.[k] === "boolean" ? input[k] : undefined);
+  const oneTime = pick("appliesOnOneTimePurchase");
+  const subscription = pick("appliesOnSubscription");
+  if (oneTime === false) {
+    return { skip: "it applies only to subscriptions and this store didn't accept its subscription settings — recreate it by hand" };
+  }
+  const inputs = [];
+  const hasCycle = (o) => o && "recurringCycleLimit" in o;
+  if (hasCycle(input) || hasCycle(input?.customerGets)) {
+    const out = { ...input };
+    delete out.recurringCycleLimit;
+    if (out.customerGets) {
+      out.customerGets = { ...out.customerGets };
+      delete out.customerGets.recurringCycleLimit;
+    }
+    inputs.push(out);
+  }
+  if ((oneTime !== undefined || subscription !== undefined) && subscription !== true) {
+    const plain = withoutSubscriptionFields(input);
+    if (plain) inputs.push(plain);
+  }
+  return { inputs };
 }
 
 // The same input without its subscription settings, or null when it has none.

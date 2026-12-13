@@ -194,6 +194,24 @@ const statusText = (conds) =>
       .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
   );
 
+// Two CDN image urls point at the same file: compared by file name, as the
+// url's host, path prefix and query string differ between stores and runs.
+export const imageFileName = (u) => norm(u).split("?")[0].split("/").pop();
+export function sameImageFile(a, b) {
+  const fa = imageFileName(a);
+  return !!fa && fa === imageFileName(b);
+}
+
+// A sync sends a collection's image only when the file or its alt text
+// differs from this store's current one (re-sending the same file makes
+// Shopify store a new copy each time). target: { url, altText } | null
+export function collectionImageNeeded(sourceImage, targetImage) {
+  if (!sourceImage?.src) return false;
+  if (!targetImage?.url) return true;
+  if (!sameImageFile(sourceImage.src, targetImage.url)) return true;
+  return norm(sourceImage.altText) !== norm(targetImage.altText);
+}
+
 // newStatusConditions: the source's product-status conditions
 // (statusConditionsFromSources), or undefined when not known.
 // opts.metaobjectIds: Map(source metaobject gid → this store's gid) for rules.
@@ -208,8 +226,7 @@ export function collectionWouldChange(snap, input, newRuleSet, newStatusConditio
   }
   // an image is re-sent on every sync; compare by file name, the CDN url's
   // query string changes
-  const file = (u) => norm(u).split("?")[0].split("/").pop();
-  if (input.image && file(input.image.src) !== file(snap.image?.src)) return true;
+  if (input.image && !sameImageFile(input.image.src, snap.image?.src)) return true;
   if (metafieldsDiffer(input.metafields, snap.metafields)) return true;
   if (input.sortOrder !== undefined && "sortOrder" in snap && norm(input.sortOrder) !== norm(snap.sortOrder)) return true;
   if (newRuleSet && ruleText(newRuleSet, metaobjectIds) !== ruleText(snap.ruleSet)) return true;

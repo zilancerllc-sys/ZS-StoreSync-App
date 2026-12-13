@@ -34,5 +34,8 @@ export function failureMemory({ ttlMs = 24 * 60 * 60 * 1000, maxFailures = 2, ma
 
 // one per process: pairing "source>target" + source media id
 export const mediaFailures = failureMemory();
+// timeouts / aborts of the same file, counted apart (same 24 h): a file that
+// never finishes is left alone after 3 (lib/transfer-slots.js)
+export const mediaTimeouts = failureMemory({ maxFailures: 3 });
 export const mediaFailureKey = (pairingKey, sourceMediaId) =>
   pairingKey && sourceMediaId ? `${pairingKey}|${sourceMediaId}` : null;

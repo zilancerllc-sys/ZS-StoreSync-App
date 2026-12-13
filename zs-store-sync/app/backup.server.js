@@ -63,7 +63,11 @@ export async function purgeAllOldBackups() {
   if (Date.now() - lastGlobalPurge < 60 * 60 * 1000) return;
   lastGlobalPurge = Date.now();
   await db.syncBackup.deleteMany({ where: { createdAt: { lt: new Date(Date.now() - BACKUP_MS) } } });
+  // sync's media pairings (MediaLink) a year old are dropped with it: the
+  // product media is compared by file name again after that
+  await db.mediaLink.deleteMany({ where: { createdAt: { lt: new Date(Date.now() - MEDIA_LINK_MS) } } });
 }
+const MEDIA_LINK_MS = 365 * 24 * 60 * 60 * 1000;
 
 // { jobId: backups not yet restored }
 export async function restorableCounts(shop, jobIds) {

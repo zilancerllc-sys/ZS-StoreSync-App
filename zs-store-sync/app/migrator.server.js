@@ -49,10 +49,11 @@ import {
   codesNeedChecking,
   existingCodeCandidates,
   subscriptionGets,
-  withoutSubscriptionFields,
+  subscriptionRetryInputs,
 } from "./lib/discount-context.js";
 import { pickUploadSource, mediaKey, mediaToAdd, variantMediaPlan, pairAddedMedia } from "./lib/media-plan.js";
-import { mediaFailures, mediaFailureKey } from "./lib/media-failures.js";
+import { mediaFailures, mediaTimeouts, mediaFailureKey } from "./lib/media-failures.js";
+import { isTimeoutTransferError, TIMEOUTS_BEFORE_FAILURE } from "./lib/transfer-slots.js";
 import { rehostMedia } from "./media-transfer.server.js";
 import { channelPlan } from "./lib/channel-mirror.js";
 import {
@@ -77,6 +78,7 @@ import {
   articleWouldChange,
   menuSnapshot,
   metafieldBefore,
+  collectionImageNeeded,
 } from "./lib/backup-core.js";
 import {
   migrateLocations,
@@ -480,6 +482,13 @@ const M_PRODUCT_CREATE = `#graphql
       product {
         id handle
         variants(first: 1) { edges { node { id } } }
+        media(first: 250) { nodes {
+          id mediaContentType
+          ... on MediaImage { image { url } }
+          ... on ExternalVideo { originUrl }
+          ... on Video { filename }
+          ... on Model3d { filename }
+        } }
       }
       userErrors { field message }
     }
@@ -836,7 +845,9 @@ async function addProductMedia(ctx, productId, inputs, sources, before) {
   const nodes = md?.productUpdate?.product?.media?.nodes || [];
   const fresh = before ? nodes.filter((n) => n?.id && !before.has(n.id)) : [];
   if (before) for (const n of nodes) if (n?.id) before.add(n.id);
-  return { errs, added: errs?.length ? [] : pairAddedMedia(sources, fresh) };
+  // media nodes new in the response are paired and recorded even when some
+  // inputs were refused (userErrors), so nothing this call made is forgotten
+  return { errs, added: pairAddedMedia(sources, fresh) };
 }
 
 // Shopify-hosted videos and 3D models: downloaded from the source and uploaded
@@ -862,12 +873,23 @@ async function uploadProductMedia(ctx, productId, title, uploads, { before = nul
       ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not copied — it failed twice already, so it isn't tried again today. Upload it on this store's product page.`);
       continue;
     }
+    if (mediaTimeouts.blocked(failKey)) {
+      ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not copied — it timed out ${TIMEOUTS_BEFORE_FAILURE} times, so it isn't tried again today. Upload it on this store's product page.`);
+      continue;
+    }
     const up = await rehostMedia(gql, ctx.target, src);
     if (up.error) {
-      // our own disk space or a timeout says nothing about the file: it is
-      // tried again next time without counting as one of its failures
-      if (!up.transient) mediaFailures.fail(failKey);
-      ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not copied — ${up.error}.${up.transient ? " It is tried again on the next run." : " Upload it again on this store's product page."}`);
+      // our own disk space says nothing about the file: tried again next time
+      // without counting. A timeout may be the file (one that never
+      // finishes), so those are counted apart and stop it after 3.
+      let retry = up.transient;
+      if (up.transient && isTimeoutTransferError(up.error)) {
+        mediaTimeouts.fail(failKey);
+        retry = !mediaTimeouts.blocked(failKey);
+      } else if (!up.transient) {
+        mediaFailures.fail(failKey);
+      }
+      ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not copied — ${up.error}.${retry ? " It is tried again on the next run." : " Upload it again on this store's product page."}`);
       continue;
     }
     try {
@@ -884,6 +906,7 @@ async function uploadProductMedia(ctx, productId, title, uploads, { before = nul
         ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not added — ${errText(errs)}`);
       } else {
         mediaFailures.clear(failKey);
+        mediaTimeouts.clear(failKey);
         added++;
       }
     } catch (err) {
@@ -1142,7 +1165,7 @@ async function migrateProducts(ctx) {
       }));
     }
 
-    const { copy: media, upload } = mediaInputs(p);
+    const { copy: media, copySources: mediaSources, upload } = mediaInputs(p);
 
     // EXISTING item: sync mode updates it (overwrite), migrate mode skips it.
     if (existing) {
@@ -1236,15 +1259,27 @@ async function migrateProducts(ctx) {
       const newProduct = data?.productCreate?.product;
       const sourceVariants = (p.variants?.edges || []).map((e) => e.node);
 
+      // which target media copies which source media (MediaLink), so a later
+      // sync knows them: first batch from productCreate's own response
+      const mediaPairs = [];
+      const created = (newProduct?.media?.nodes || []).filter((n) => n?.id);
+      const before = new Set(created.map((n) => n.id));
+      mediaPairs.push(...pairAddedMedia(mediaSources.slice(0, MEDIA_BATCH), created));
+
       // the rest of the media, 50 at a time
       if (newProduct?.id && media.length > MEDIA_BATCH) {
-        for (const batch of chunk(media.slice(MEDIA_BATCH), MEDIA_BATCH)) {
+        const rest = media.slice(MEDIA_BATCH);
+        const restSources = mediaSources.slice(MEDIA_BATCH);
+        for (let i = 0; i < rest.length; i += MEDIA_BATCH) {
           try {
-            const md = await gql(target, M_PRODUCT_ADD_MEDIA, {
-              product: { id: newProduct.id },
-              media: batch,
-            });
-            const merrs = md?.productUpdate?.userErrors;
+            const { errs: merrs, added } = await addProductMedia(
+              ctx,
+              newProduct.id,
+              rest.slice(i, i + MEDIA_BATCH),
+              restSources.slice(i, i + MEDIA_BATCH),
+              before,
+            );
+            mediaPairs.push(...added);
             if (merrs?.length) onLog(`  ⚠ Some images not added to ${p.title} — ${errText(merrs)}`);
           } catch (merr) {
             onLog(`  ⚠ Some images not added to ${p.title} — ${String(merr.message).slice(0, 100)}`);
@@ -1253,7 +1288,11 @@ async function migrateProducts(ctx) {
         }
         onLog(`  + all ${media.length} images and video links added to ${p.title}`);
       }
-      if (newProduct?.id) await uploadProductMedia(ctx, newProduct.id, p.title, upload);
+      if (newProduct?.id) mediaPairs.push(...(await uploadProductMedia(ctx, newProduct.id, p.title, upload, { before })));
+      const knownMedia = mediaPairs.filter((pr) => pr.sourceId);
+      if (ctx.mediaLinks && knownMedia.length) {
+        await ctx.mediaLinks.save(knownMedia).catch(() => {});
+      }
 
       // recreate variants with price / SKU / barcode
       if (newProduct?.id && sourceVariants.length) {
@@ -1352,7 +1391,10 @@ const Q_COLLECTIONS = `#graphql
 
 const Q_TARGET_COLLECTION_BY_HANDLE = `#graphql
   query ColByHandle($handle: String!) {
-    collectionByHandle: collectionByIdentifier(identifier: { handle: $handle }) { id }
+    collectionByHandle: collectionByIdentifier(identifier: { handle: $handle }) {
+      id
+      image { url altText }
+    }
   }`;
 
 const M_COLLECTION_CREATE = `#graphql
@@ -1594,6 +1636,8 @@ async function migrateCollections(ctx) {
       }
       try {
         const collection = { ...input, id: existingCol.id };
+        // the same file (and alt text) as here already: not sent again
+        if (collection.image && !collectionImageNeeded(c.image, existingCol.image)) delete collection.image;
         if (sources) {
           collection.sourcesToDelete = await ruleSourceIds(ctx, existingCol.id);
           collection.sourcesToCreate = sources;
@@ -3414,8 +3458,38 @@ function sourceTag(prefix, gid) {
   return `${prefix}-${String(gid).split("/").pop()}`;
 }
 
+// Tags (source ids) of the orders / drafts StoreSync created on this store in
+// the last day, read by id (no search index), once per run and kind. The
+// search above can lag behind a fresh order by minutes, so a run straight
+// after another could otherwise copy the same source order twice.
+const RECENT_CREATED_MS = 24 * 60 * 60 * 1000;
+const Q_CREATED_TAGS = `#graphql
+  query CreatedTags($ids: [ID!]!) {
+    nodes(ids: $ids) {
+      ... on Order { id tags }
+      ... on DraftOrder { id tags }
+    }
+  }`;
+async function recentCreatedTags(ctx, type) {
+  ctx._recentTags ??= new Map();
+  if (ctx._recentTags.has(type)) return ctx._recentTags.get(type);
+  const tags = new Set();
+  ctx._recentTags.set(type, tags);
+  const gids = (await ctx.recentCreatedItems?.(type, RECENT_CREATED_MS)) || [];
+  for (const ids of chunk(gids, 250)) {
+    const d = await gql(ctx.target, Q_CREATED_TAGS, { ids });
+    for (const n of d?.nodes || []) for (const t of n?.tags || []) tags.add(t);
+  }
+  return tags;
+}
+
 async function alreadyCopied(ctx, o, { tagPrefix, query, root }) {
   const tag = sourceTag(tagPrefix, o.id);
+  // made by this run, or by a recent one the search doesn't show yet
+  ctx._copiedTags ??= new Set();
+  if (ctx._copiedTags.has(tag)) return true;
+  const type = tagPrefix === "zss-draft" ? "DraftOrder" : "Order";
+  if ((await recentCreatedTags(ctx, type)).has(tag)) return true;
   const r = await gql(ctx.target, query, { q: `tag:${qv(tag)}` });
   if ((r?.[root]?.edges || []).some((e) => (e.node.tags || []).includes(tag))) return true;
   // Copies made before tagging existed carry no zss marker at all. Only such
@@ -3740,6 +3814,7 @@ async function migrateOrders(ctx) {
       } else {
         counters.created++;
         consume(data?.orderCreate?.order?.id);
+        (ctx._copiedTags ??= new Set()).add(sourceTag("zss-order", o.id));
         const linked = variantIds.filter(Boolean).length;
         const extra = [
           linked ? `${linked}/${lines.length} item${lines.length === 1 ? "" : "s"} linked to products` : "",
@@ -3930,6 +4005,7 @@ async function migrateDraftOrders(ctx) {
       } else {
         counters.created++;
         consume(data?.draftOrderCreate?.draftOrder?.id);
+        (ctx._copiedTags ??= new Set()).add(sourceTag("zss-draft", o.id));
         onLog(`✓ Draft order: ${o.name}${note ? ` (${note})` : ""}`);
       }
     } catch (err) {
@@ -5398,14 +5474,8 @@ async function copyRedeemCodes(ctx, sourceNodeId, targetNodeId, d, primary, { ex
     if (existing && !codesNeedChecking(targetCount, codes.length)) return 0;
     const have = existing ? (await readRedeemCodes(ctx, ctx.target, targetNodeId)).map((n) => n.code) : [primary];
     const batches = missingCodeBatches(codes, have);
-    if (existing) {
-      const n = batches.reduce((a, b) => a + b.length, 0);
-      if (!n) return 0;
-      if (ctx.dryRun) {
-        ctx.onLog(`  • Would add ${n} missing code${n === 1 ? "" : "s"} to ${d.title}`);
-        return 0;
-      }
-    }
+    // (only reached in a sync — topUpAllowed — never in a dry run)
+    if (existing && !batches.length) return 0;
     let added = 0;
     const addedCodes = [];
     for (const batch of batches) {
@@ -5510,6 +5580,12 @@ async function migrateDiscounts(ctx) {
               added = await copyRedeemCodes(ctx, n.id, found.id, d, code, { existing: true, targetCount: found.codesCount });
             } else if (ctx.mode === "sync") {
               onLog(`  ↪︎ ${d.title}: the discount holding its code on this store${found.title ? ` ("${found.title}")` : ""} isn't StoreSync's copy, so no codes were added to it`);
+            } else if (
+              topUpAllowed({ mode: "sync", createdByUs: ours, existingTitle: found.title, sourceTitle: d.title }) &&
+              codesNeedChecking(found.codesCount, usable.length)
+            ) {
+              // a copy or dry run never tops codes up; say what a sync would do
+              onLog(`  ↪︎ ${d.title}: this store's copy has ${found.codesCount ?? "fewer"} of ${usable.length} usable codes — codes are only topped up by a sync`);
             }
           }
           if (added) counters.updated++;
@@ -5536,13 +5612,29 @@ async function migrateDiscounts(ctx) {
       let data = await gql(target, mutation, { [argName]: built.input });
       let errs = data?.[root]?.userErrors;
       // a store without subscriptions may refuse the subscription settings:
-      // made without them, and the log says so
-      const plain = withoutSubscriptionFields(built.input);
-      if (errs?.length && plain && /subscription|recurring|selling plan/i.test(errText(errs))) {
-        data = await gql(target, mutation, { [argName]: plain });
-        errs = data?.[root]?.userErrors;
-        if (!errs?.length) {
-          built.warning = [built.warning, "its subscription settings weren't accepted by this store, so it applies with this store's defaults"].filter(Boolean).join("; ");
+      // retried only in ways that can't widen who the discount applies to
+      // (lib/discount-context.js subscriptionRetryInputs), and the log says so
+      if (errs?.length && /subscription|recurring|selling plan/i.test(errText(errs))) {
+        const retry = subscriptionRetryInputs(built.input);
+        if (retry.skip) {
+          counters.skipped++;
+          onLog(`↪︎ Skipped: ${d.title} — ${retry.skip}`);
+          continue;
+        }
+        const hadCycle = "recurringCycleLimit" in built.input || "recurringCycleLimit" in (built.input.customerGets || {});
+        for (const [i, input] of retry.inputs.entries()) {
+          data = await gql(target, mutation, { [argName]: input });
+          errs = data?.[root]?.userErrors;
+          if (!errs?.length) {
+            built.warning = [
+              built.warning,
+              i === 0 && hadCycle
+                ? "this store didn't accept its limit on recurring payments, so it applies to every recurring payment"
+                : "this store didn't accept its subscription settings; they were Shopify's defaults (one-time purchases only), so it applies the same way",
+            ].filter(Boolean).join("; ");
+            break;
+          }
+          if (!/subscription|recurring|selling plan/i.test(errText(errs))) break;
         }
       }
       if (errs?.length && /taken|already|unique/i.test(errText(errs))) {
@@ -7090,6 +7182,9 @@ export async function runMigration({
   // per-pairing memory of which source media a sync added as which product
   // media here: { load(sourceIds) → Promise<Map>, save([{ sourceId, targetId }]) }
   mediaLinks = null,
+  // (type, withinMs) => Promise<[gid]>: items of that kind ("Order",
+  // "DraftOrder") StoreSync created on this store lately (JobCreatedItem)
+  recentCreatedItems = null,
 }) {
   const dryRun = mode === "dryrun";
   // A dry run must never write, whatever a module tries: mutations are refused
@@ -7180,6 +7275,7 @@ export async function runMigration({
     pairingKey,
     isCreatedItem,
     mediaLinks,
+    recentCreatedItems,
     options: options || {},
     priceRule: ruleIsActive(priceRule) ? priceRule : null,
     priceDecimals: 2,

@@ -353,6 +353,8 @@ const DELETERS = {
   ShopPolicy: [M_EMPTY_POLICY, "shopPolicyUpdate", policyUndoVariables],
 };
 
+const MEDIA_GID_TYPES = new Set(["MediaImage", "Video", "Model3d", "ExternalVideo"]);
+
 export const gidType = (gid) => /^gid:\/\/shopify\/([^/]+)\//.exec(String(gid))?.[1] || "";
 
 // The merchant or another app may already have removed the item, which is the
@@ -507,6 +509,14 @@ async function runUndo(undoJobId, targetJobId, shop) {
       if (result.ok) {
         removed++;
         await db.jobCreatedItem.delete({ where: { id: item.id } }).catch(() => {});
+        // a removed product media is no longer the copy of its source media
+        // (MediaLink, kept for sync), so the next sync may add it again
+        if (MEDIA_GID_TYPES.has(gidType(item.gid))) {
+          const bare = item.gid.split("?")[0];
+          await db.mediaLink
+            .deleteMany({ where: { shop, targetMediaId: { in: [...new Set([item.gid, bare])] } } })
+            .catch(() => {});
+        }
         log(`✓ Removed ${label}`);
       } else {
         failed++;

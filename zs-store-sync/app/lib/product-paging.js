@@ -49,8 +49,11 @@ export async function completeProduct(product, fetchPage) {
 //  - Shopify-hosted videos and 3D models: Shopify refuses another store's CDN
 //    URL for them, so they are downloaded and re-uploaded (`upload`, see
 //    app/media-transfer.server.js); `manual` counts them for the log
+//  - copySources: the source media node of each `copy` input, same order
+//    (to remember which target media copies which: MediaLink)
 export function mediaInputs(product) {
   const copy = [];
+  const copySources = [];
   const upload = [];
   const manual = { videos: 0, models: 0 };
   for (const e of product.media?.edges || []) {
@@ -58,9 +61,15 @@ export function mediaInputs(product) {
     const alt = m.alt || "";
     if (m.mediaContentType === "IMAGE") {
       const url = m.image?.url;
-      if (url) copy.push({ originalSource: url, alt, mediaContentType: "IMAGE" });
+      if (url) {
+        copy.push({ originalSource: url, alt, mediaContentType: "IMAGE" });
+        copySources.push(m);
+      }
     } else if (m.mediaContentType === "EXTERNAL_VIDEO") {
-      if (m.originUrl) copy.push({ originalSource: m.originUrl, alt, mediaContentType: "EXTERNAL_VIDEO" });
+      if (m.originUrl) {
+        copy.push({ originalSource: m.originUrl, alt, mediaContentType: "EXTERNAL_VIDEO" });
+        copySources.push(m);
+      }
     } else if (m.mediaContentType === "VIDEO") {
       manual.videos++;
       upload.push(m);
@@ -69,7 +78,7 @@ export function mediaInputs(product) {
       upload.push(m);
     }
   }
-  return { copy, manual, upload };
+  return { copy, copySources, manual, upload };
 }
 
 export function chunk(list, size) {

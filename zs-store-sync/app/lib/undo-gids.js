@@ -75,3 +75,16 @@ export function createdStamp(now = () => Date.now()) {
     return new Date(last);
   };
 }
+
+// Was `gid` created by StoreSync on `shop` in a run copying from `sourceShop`?
+// (JobCreatedItem has no relation to MigrationJob, so its jobIds are checked
+// against the store pairing's jobs.) A discount another pairing created on
+// this store doesn't count as this pairing's copy. db: the Prisma client.
+export async function isCreatedForPairing(db, { shop, sourceShop, gid }) {
+  if (!gid) return false;
+  const rows = await db.jobCreatedItem.findMany({ where: { shop, gid }, select: { jobId: true }, take: 50 });
+  const jobIds = [...new Set(rows.map((r) => r.jobId).filter(Boolean))];
+  if (!jobIds.length) return false;
+  if (!sourceShop) return true;
+  return (await db.migrationJob.count({ where: { id: { in: jobIds }, shop, sourceShop } })) > 0;
+}
