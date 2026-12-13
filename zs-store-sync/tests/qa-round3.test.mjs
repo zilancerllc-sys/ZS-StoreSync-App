@@ -48,17 +48,15 @@ test("media are not compared while any on the product is still processing", () =
   assert.deepEqual(uploaded, { wait: 1 });
 });
 
-test("additions are capped at how many media the source has over the product", () => {
-  // the target has a renamed copy (can't be matched) plus a.jpg: nothing more to add
+test("missing media are added without a count cap (round 4: replaced photos, extra media)", () => {
+  // the target has an extra photo of its own: the missing one is still added
   const plan = mediaToAdd([img("a.jpg"), img("b.jpg")], [img("a.jpg"), img("renamed.jpg")]);
-  assert.deepEqual(plan.add, []);
+  assert.equal(plan.add.length, 1);
   const room = mediaToAdd([img("a.jpg"), img("b.jpg"), img("c.jpg")], [img("a.jpg")]);
   assert.equal(room.add.length, 2);
-  const capped = mediaToAdd([img("a.jpg"), img("b.jpg"), img("c.jpg")], [img("x.jpg"), img("y.jpg")]);
-  assert.equal(capped.add.length, 1);
-  // a failed media counts toward the product's media but doesn't block
+  // a failed media on the product doesn't block the others
   const failed = mediaToAdd([img("a.jpg"), img("b.jpg")], [{ mediaContentType: "IMAGE", status: "FAILED" }]);
-  assert.equal(failed.add.length, 1);
+  assert.equal(failed.add.length, 2);
 });
 
 // ── failed media memory ──────────────────────────────────────────────────────

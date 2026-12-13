@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { MEDIA_LIMITS } from "./lib/media-plan.js";
+import { slotLimiter, diskHasRoom, isTransientTransferError, DISK_FULL_ERROR } from "./lib/transfer-slots.js";
 
 const M_STAGED_MEDIA = `#graphql
   mutation StageMedia($input: [StagedUploadInput!]!) {
@@ -27,28 +28,20 @@ const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 const TMP_PREFIX = "zss-media-";
 
 // One machine serves every store, so transfers share a process-wide limit:
-// two at a time, the rest wait their turn.
+// two at a time, the rest wait their turn (a finished transfer hands its slot
+// straight to the next one waiting: lib/transfer-slots.js).
 const MAX_TRANSFERS = 2;
-let running = 0;
-const queue = [];
-async function withTransferSlot(fn) {
-  if (running >= MAX_TRANSFERS) await new Promise((resolve) => queue.push(resolve));
-  running++;
-  try {
-    return await fn();
-  } finally {
-    running--;
-    queue.shift()?.();
-  }
-}
+const slots = slotLimiter(MAX_TRANSFERS);
+const withTransferSlot = (fn) => slots.run(fn);
 
-// The temp file plus the upload copy must fit, with room to spare for the
-// rest of the machine. When the size isn't known up front, the limit is used.
+// The temp file must fit, with room to spare for the rest of the machine (the
+// upload streams from that same file, so no second copy is made). When the
+// size isn't known up front, the limit is used.
 const DISK_MARGIN = 256 * 1024 * 1024;
 async function enoughDisk(bytes) {
   try {
     const st = await fs.promises.statfs(os.tmpdir());
-    return Number(st.bavail) * Number(st.bsize) >= 2 * bytes + DISK_MARGIN;
+    return diskHasRoom(Number(st.bavail) * Number(st.bsize), bytes, DISK_MARGIN);
   } catch {
     return true; // can't tell: the size cap and stream errors still apply
   }
@@ -84,7 +77,7 @@ async function downloadCapped(url, limit, knownSize = 0) {
     }
     if (!(await enoughDisk(declared || knownSize || limit))) {
       await res.body.cancel().catch(() => {});
-      return { error: "not enough temporary disk space on our server right now — try again later" };
+      return { error: DISK_FULL_ERROR };
     }
     let size = 0;
     const cap = new Transform({
@@ -103,10 +96,12 @@ async function downloadCapped(url, limit, knownSize = 0) {
 }
 
 // gql: the migrator's gql(admin, query, variables); admin: TARGET client;
-// src: pickUploadSource() result → { resourceUrl } or { error }
+// src: pickUploadSource() result → { resourceUrl } or { error, transient }
+// (transient: our disk was full or the network timed out — not the file's fault)
 export async function rehostMedia(gql, admin, src) {
   await swept;
-  return withTransferSlot(() => transfer(gql, admin, src));
+  const r = await withTransferSlot(() => transfer(gql, admin, src));
+  return r?.error ? { ...r, transient: isTransientTransferError(r.error) } : r;
 }
 
 async function transfer(gql, admin, src) {

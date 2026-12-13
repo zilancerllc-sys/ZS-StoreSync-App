@@ -127,16 +127,64 @@ export function variantMediaPlan(sourceVariants, targetVariants, targetMedia) {
 }
 
 // Sync of an existing product: which missing source media to add now.
-// → { add: [source media] } or { wait: n } when n of the product's media are
-// still being processed by Shopify (their file name isn't known yet, so a
-// comparison now could add a second copy; the next sync checks again).
-// Never more is added than the source has over this product, so media that
-// can't be matched by name (renamed, or failed here) can't pile up copies
-// run after run.
-export function mediaToAdd(sourceMedia, targetMedia) {
-  const target = targetMedia || [];
-  const pending = target.filter((m) => m?.status && m.status !== "READY" && m.status !== "FAILED").length;
+// → { add: [source media], linked: n } or { wait: n } when n of the
+// product's media are still being processed by Shopify (their file name
+// isn't known yet, so a comparison now could add a second copy; the next sync
+// checks again).
+// links: Map(source media id → product media id) of what earlier syncs added
+// for this store pairing. A source media whose added copy is still on the
+// product isn't added again even when its name no longer matches (renamed on
+// upload), so copies can't pile up run after run — without a cap that would
+// also hold back a replaced photo or a product with one extra media item.
+// A media that failed processing here still counts as there (adding it again
+// would fail the same way and pile up failed copies).
+export function mediaToAdd(sourceMedia, targetMedia, links = null) {
+  const target = (targetMedia || []).filter(Boolean);
+  const pending = target.filter((m) => m.status && m.status !== "READY" && m.status !== "FAILED").length;
   if (pending) return { wait: pending };
-  const room = Math.max(0, (sourceMedia || []).length - target.length);
-  return { add: missingMedia(sourceMedia, target).slice(0, room) };
+  const onProduct = new Set(target.map((m) => m.id).filter(Boolean));
+  const have = new Set(target.map(mediaKey).filter(Boolean));
+  const add = [];
+  let linked = 0;
+  for (const m of sourceMedia || []) {
+    const k = mediaKey(m);
+    if (!k || have.has(k)) continue;
+    const t = m.id && links?.get?.(m.id);
+    if (t && onProduct.has(t)) {
+      linked++;
+      continue;
+    }
+    have.add(k);
+    add.push(m);
+  }
+  return { add, linked };
+}
+
+// Which product media one productUpdate(media:) call added, paired with the
+// source media it was given. fresh: media nodes in the response that weren't
+// on the product before, in order. When their number matches what was sent,
+// they pair in order (Shopify appends them as given); otherwise only those
+// whose name matches pair, and the rest are not claimed as ours.
+// → [{ sourceId, targetId }]
+export function pairAddedMedia(sent, fresh) {
+  const src = (sent || []).filter(Boolean);
+  const got = (fresh || []).filter((n) => n?.id);
+  if (src.length && got.length === src.length) {
+    return src.map((m, i) => ({ sourceId: m.id || null, targetId: got[i].id }));
+  }
+  const byKey = new Map();
+  for (const n of got) {
+    const k = mediaKey(n);
+    if (k && !byKey.has(k)) byKey.set(k, n.id);
+  }
+  const out = [];
+  for (const m of src) {
+    const k = mediaKey(m);
+    const id = k && byKey.get(k);
+    if (id) {
+      out.push({ sourceId: m.id || null, targetId: id });
+      byKey.delete(k);
+    }
+  }
+  return out;
 }

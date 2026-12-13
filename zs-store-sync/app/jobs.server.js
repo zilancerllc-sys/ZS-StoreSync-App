@@ -364,6 +364,26 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
       onBackup: keepBackups ? backupWriter(jobId, shop) : null,
       options,
       pairingKey: `${sourceShop}>${shop}`,
+      isCreatedItem: async (gid) =>
+        !!(await db.jobCreatedItem.findFirst({ where: { shop, gid }, select: { id: true } })),
+      mediaLinks: {
+        load: async (sourceIds) => {
+          const rows = await db.mediaLink.findMany({
+            where: { shop, sourceShop, sourceMediaId: { in: sourceIds } },
+            select: { sourceMediaId: true, targetMediaId: true },
+          });
+          return new Map(rows.map((r) => [r.sourceMediaId, r.targetMediaId]));
+        },
+        save: async (pairs) => {
+          for (const { sourceId, targetId } of pairs) {
+            await db.mediaLink.upsert({
+              where: { shop_sourceShop_sourceMediaId: { shop, sourceShop, sourceMediaId: sourceId } },
+              create: { shop, sourceShop, sourceMediaId: sourceId, targetMediaId: targetId },
+              update: { targetMediaId: targetId },
+            });
+          }
+        },
+      },
     });
     await flushQuota();
     await flushCreated();

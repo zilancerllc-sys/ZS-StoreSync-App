@@ -123,6 +123,28 @@ const M_DEL_SEGMENT = `#graphql
       userErrors { field message }
     }
   }`;
+// Discounts still limited to a segment: such a segment is kept. Search
+// results can lag behind a discount Undo just removed, so each hit is
+// checked again by id.
+const Q_SEGMENT_DISCOUNTS = `#graphql
+  query UndoSegmentDiscounts($query: String!) {
+    discountNodes(first: 5, query: $query) { nodes { id } }
+  }`;
+const Q_DISCOUNT_STILL_THERE = `#graphql
+  query UndoDiscountStillThere($id: ID!) {
+    discountNode(id: $id) { id }
+  }`;
+async function segmentStillUsed(admin, gid) {
+  const num = String(gid).split("?")[0].split("/").pop();
+  const d = await gql(admin, Q_SEGMENT_DISCOUNTS, { query: `segment_ids:${num}` });
+  let n = 0;
+  for (const node of d?.discountNodes?.nodes || []) {
+    const still = await gql(admin, Q_DISCOUNT_STILL_THERE, { id: node.id });
+    if (still?.discountNode?.id) n++;
+  }
+  return n;
+}
+
 const M_DEL_REDIRECT = `#graphql
   mutation UndoRedirect($id: ID!) {
     urlRedirectDelete(id: $id) {
@@ -348,6 +370,10 @@ export async function deleteCreatedItem(admin, gid) {
       if (!d?.metaobjectDefinition) return { ok: true }; // already gone
       const n = d.metaobjectDefinition.metaobjectsCount || 0;
       if (n > 0) return { ok: false, error: `it still has ${n} entr${n === 1 ? "y" : "ies"}, so it was kept` };
+    }
+    if (gidType(gid) === "Segment") {
+      const n = await segmentStillUsed(admin, gid);
+      if (n > 0) return { ok: false, error: `still used by ${n} discount${n === 1 ? "" : "s"}` };
     }
     if (gidType(gid) === "Blog") {
       const d = await gql(admin, Q_BLOG_ARTICLES_COUNT, { id: gid });

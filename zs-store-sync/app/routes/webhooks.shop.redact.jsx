@@ -22,6 +22,7 @@ export const action = async ({ request }) => {
     where: { OR: [{ ownerShop: shop }, { sourceShop: shop }] },
   });
   await db.syncBackup.deleteMany({ where: { shop } });
+  await db.mediaLink.deleteMany({ where: { OR: [{ shop }, { sourceShop: shop }] } });
   await db.liveInventorySync.deleteMany({
     where: { OR: [{ ownerShop: shop }, { sourceShop: shop }] },
   });

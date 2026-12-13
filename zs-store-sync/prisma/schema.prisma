@@ -63,6 +63,20 @@ model JobCreatedItem {
   @@index([shop, gid])
 }
 
+// Which source product media a sync added as which product media on this
+// store (per store pairing), so a copy whose file name changed on upload
+// isn't added again on the next sync. Ids only; rows go on shop/redact.
+model MediaLink {
+  id            String   @id @default(cuid())
+  shop          String
+  sourceShop    String
+  sourceMediaId String
+  targetMediaId String
+  createdAt     DateTime @default(now())
+
+  @@unique([shop, sourceShop, sourceMediaId])
+}
+
 model StoreConnection {
   id            String   @id @default(cuid())
   // the store that owns this connection (the merchant's main / target store)

@@ -174,10 +174,15 @@ export function collectionSnapshot(tc, writtenMetafields) {
 
 // Rules compared by column / relation / value only: a metafield rule points
 // at each store's own definition (conditionObject), which always differs
-// between the source and this store.
-const ruleText = (ruleSet) =>
+// between the source and this store. A value naming a source metaobject is
+// compared as this store's copy of it (metaobjectIds: source gid → this
+// store's gid, as the collections step maps it).
+const ruleText = (ruleSet, metaobjectIds = null) =>
   JSON.stringify(
-    (ruleSet?.rules || []).map((r) => [r.column, r.relation, String(r.condition ?? "")]),
+    (ruleSet?.rules || []).map((r) => {
+      const v = String(r.condition ?? "");
+      return [r.column, r.relation, metaobjectIds?.get?.(v) || v];
+    }),
   ) + (ruleSet?.rules?.length ? `|${!!ruleSet.appliedDisjunctively}` : "");
 const statusText = (conds) =>
   JSON.stringify(
@@ -191,7 +196,8 @@ const statusText = (conds) =>
 
 // newStatusConditions: the source's product-status conditions
 // (statusConditionsFromSources), or undefined when not known.
-export function collectionWouldChange(snap, input, newRuleSet, newStatusConditions) {
+// opts.metaobjectIds: Map(source metaobject gid → this store's gid) for rules.
+export function collectionWouldChange(snap, input, newRuleSet, newStatusConditions, { metaobjectIds = null } = {}) {
   for (const f of ["title", "handle", "descriptionHtml"]) {
     if (input[f] !== undefined && norm(input[f]) !== norm(snap[f])) return true;
   }
@@ -206,7 +212,7 @@ export function collectionWouldChange(snap, input, newRuleSet, newStatusConditio
   if (input.image && file(input.image.src) !== file(snap.image?.src)) return true;
   if (metafieldsDiffer(input.metafields, snap.metafields)) return true;
   if (input.sortOrder !== undefined && "sortOrder" in snap && norm(input.sortOrder) !== norm(snap.sortOrder)) return true;
-  if (newRuleSet && ruleText(newRuleSet) !== ruleText(snap.ruleSet)) return true;
+  if (newRuleSet && ruleText(newRuleSet, metaobjectIds) !== ruleText(snap.ruleSet)) return true;
   if (newRuleSet && newStatusConditions && "statusConditions" in snap && statusText(newStatusConditions) !== statusText(snap.statusConditions)) {
     return true;
   }
