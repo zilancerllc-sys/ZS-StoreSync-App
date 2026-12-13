@@ -1264,6 +1264,35 @@ const M_MARKET_CREATE = `#graphql
     }
   }`;
 
+const Q_MARKET_CATALOG_TITLES = `#graphql
+  query MoreMarketCatalogTitles($id: ID!) {
+    market(id: $id) { catalogs(first: 50) { nodes { title } } }
+  }`;
+
+// A market that is already here (or the home market) still gets the source
+// market's catalogs it lacks, matched by title; nothing here is changed.
+async function fillMarketCatalogs(ctx, sourceMarket, targetMarket) {
+  if (!targetMarket?.id) return;
+  try {
+    const sm = (await gql(ctx.source, Q_MARKET_DETAIL, { id: sourceMarket.id }))?.market;
+    const cats = nodes(sm?.catalogs);
+    if (!cats.length) return;
+    const tm = (await gql(ctx.target, Q_MARKET_CATALOG_TITLES, { id: targetMarket.id }))?.market;
+    const have = new Set(nodes(tm?.catalogs).map((c) => String(c.title).toLowerCase()));
+    const label = targetMarket.name || sourceMarket.name;
+    for (const cat of cats) {
+      if (have.has(String(cat.title).toLowerCase())) continue;
+      if (!ctx.canCreate()) {
+        ctx.notCreated(`catalog ${cat.title} for ${label}`);
+        continue;
+      }
+      await copyCatalog(ctx, cat, { marketIds: [targetMarket.id] }, label);
+    }
+  } catch (err) {
+    ctx.onLog(`  ⚠ ${sourceMarket.name}: catalogs not checked — ${short(err)}`);
+  }
+}
+
 export async function migrateMarkets(ctx) {
   const { source, target, onLog, counters } = ctx;
   let list;
@@ -1289,6 +1318,7 @@ export async function migrateMarkets(ctx) {
     if (m.primary) {
       counters.skipped++;
       onLog(`↪︎ Skipped ${m.name} — the source's home market; this store keeps its own`);
+      await fillMarketCatalogs(ctx, m, tMarkets.find((t) => t.primary));
       continue;
     }
     if (!COPYABLE_MARKET_TYPES.has(m.type)) {
@@ -1296,9 +1326,11 @@ export async function migrateMarkets(ctx) {
       onLog(`↪︎ Skipped ${m.name} — ${m.type === "COMPANY_LOCATION" ? "B2B market (copied with B2B)" : "point-of-sale / channel market, set it up here by hand"}`);
       continue;
     }
-    if (findExistingMarket(m, tMarkets)) {
+    const existingMarket = findExistingMarket(m, tMarkets);
+    if (existingMarket) {
       counters.skipped++;
       onLog(`↪︎ Exists: ${m.name}`);
+      await fillMarketCatalogs(ctx, m, existingMarket);
       continue;
     }
     if (!ctx.canCreate()) {
