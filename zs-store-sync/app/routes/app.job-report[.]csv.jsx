@@ -62,17 +62,20 @@ export const loader = async ({ request }) => {
 
   const job = await db.migrationJob.findFirst({
     where: { id, shop: session.shop },
-    select: { id: true, createdAt: true, logJson: true },
+    select: { id: true, createdAt: true, startedAt: true, logJson: true },
   });
   if (!job) throw new Response("Not found", { status: 404 });
 
-  const rows = [["time_utc", "data_type", "result", "message"], ...reportRows(await readFullJobLog(job), job.createdAt)];
+  // log times are counted from when the run actually started (a scheduled or
+  // queued run can start well after its row was created)
+  const startedAt = job.startedAt ?? job.createdAt;
+  const rows = [["time_utc", "data_type", "result", "message"], ...reportRows(await readFullJobLog(job), startedAt)];
   const csv = rows.map((r) => r.map(csvCell).join(",")).join("\n");
 
   return new Response(`${BOM}${csv}\n`, {
     headers: {
       "Content-Type": "text/csv; charset=utf-8",
-      "Content-Disposition": `attachment; filename="zs-storesync-report-${job.createdAt.toISOString().slice(0, 10)}.csv"`,
+      "Content-Disposition": `attachment; filename="zs-storesync-report-${startedAt.toISOString().slice(0, 10)}.csv"`,
       "Cache-Control": "no-store",
     },
   });

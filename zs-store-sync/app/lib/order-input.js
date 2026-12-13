@@ -65,19 +65,23 @@ export function copiedFulfillmentStatus(displayStatus) {
 
 // Kinds recorded on a copy. Recording a transaction on orderCreate moves no
 // money; the gateway is marked "(copied)" so nobody mistakes it for a live
-// payment on this store.
-const TX_KINDS = new Set(["SALE", "CAPTURE", "AUTHORIZATION", "REFUND", "VOID"]);
+// payment on this store. OrderCreateOrderTransactionInput (2026-10) has no
+// parent link, so a CAPTURE (which needs its AUTHORIZATION as parent) is
+// recorded as the SALE it amounted to. AUTHORIZATION and VOID are never
+// recorded: an authorization on the copy would look like money still to be
+// captured, and a void has nothing to point at.
+const TX_KIND_ON_COPY = { SALE: "SALE", CAPTURE: "SALE", REFUND: "REFUND" };
 
 // The source's successful payments and refunds, so the copy shows the same
 // paid / refunded amounts instead of a bare status.
 export function orderTransactionsInput(txs, currency) {
   return (txs || [])
-    .filter((t) => t && t.status === "SUCCESS" && TX_KINDS.has(t.kind))
+    .filter((t) => t && t.status === "SUCCESS" && TX_KIND_ON_COPY[t.kind])
     .map((t) => {
       const amountSet = money(t.amountSet, currency);
       if (!amountSet) return null;
       const name = t.formattedGateway || t.gateway || "manual";
-      const out = { kind: t.kind, status: "SUCCESS", amountSet, gateway: `${name} (copied)` };
+      const out = { kind: TX_KIND_ON_COPY[t.kind], status: "SUCCESS", amountSet, gateway: `${name} (copied)` };
       if (t.processedAt) out.processedAt = t.processedAt;
       return out;
     })

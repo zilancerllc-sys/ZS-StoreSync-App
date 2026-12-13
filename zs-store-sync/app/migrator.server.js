@@ -35,12 +35,14 @@ import {
   metafieldDefinitionExtras,
 } from "./lib/definition-input.js";
 import {
-  collectRedeemCodes,
-  extraCodeBatches,
+  collectRedeemCodeNodes,
+  usableCodes,
+  missingCodeBatches,
   shippingDestinationInput,
   bxgyEffectInput,
 } from "./lib/discount-codes.js";
-import { pickUploadSource, mediaKey, missingMedia, variantMediaPlan } from "./lib/media-plan.js";
+import { pickUploadSource, mediaKey, mediaToAdd, variantMediaPlan } from "./lib/media-plan.js";
+import { mediaFailures, mediaFailureKey } from "./lib/media-failures.js";
 import { rehostMedia } from "./media-transfer.server.js";
 import { channelPlan } from "./lib/channel-mirror.js";
 import {
@@ -358,7 +360,7 @@ const VARIANT_FIELDS = `
   media(first: 1) { edges { node { ... on MediaImage { image { url } } } } }
   metafields(first: 50) { pageInfo { hasNextPage } edges { node { namespace key value type } } }`;
 const MEDIA_FIELDS = `
-  mediaContentType alt
+  id mediaContentType alt
   ... on MediaImage { image { url } }
   ... on ExternalVideo { originUrl }
   ... on Video {
@@ -808,6 +810,8 @@ const MEDIA_BATCH = 50;
 // Shopify-hosted videos and 3D models: downloaded from the source and uploaded
 // to this store (app/media-transfer.server.js), then added to the product.
 // One that can't be copied is skipped with the reason; the product stays.
+// A file that failed twice for this store pairing is left alone for a day
+// (lib/media-failures.js), so a sync doesn't download it again every run.
 async function uploadProductMedia(ctx, productId, title, uploads) {
   let added = 0;
   for (const m of uploads || []) {
@@ -818,8 +822,14 @@ async function uploadProductMedia(ctx, productId, title, uploads) {
       ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not copied — ${src.skip}. Upload it again on this store's product page.`);
       continue;
     }
+    const failKey = mediaFailureKey(ctx.pairingKey, m.id);
+    if (mediaFailures.blocked(failKey)) {
+      ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not copied — it failed twice already, so it isn't tried again today. Upload it on this store's product page.`);
+      continue;
+    }
     const up = await rehostMedia(gql, ctx.target, src);
     if (up.error) {
+      mediaFailures.fail(failKey);
       ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not copied — ${up.error}. Upload it again on this store's product page.`);
       continue;
     }
@@ -830,11 +840,14 @@ async function uploadProductMedia(ctx, productId, title, uploads) {
       });
       const errs = md?.productUpdate?.userErrors;
       if (errs?.length) {
+        mediaFailures.fail(failKey);
         ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not added — ${errText(errs)}`);
       } else {
+        mediaFailures.clear(failKey);
         added++;
       }
     } catch (err) {
+      mediaFailures.fail(failKey);
       ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not added — ${String(err.message).slice(0, 100)}`);
     }
     await sleep(250);
@@ -842,6 +855,7 @@ async function uploadProductMedia(ctx, productId, title, uploads) {
   if (added) ctx.onLog(`  + ${added} video/3D file${added === 1 ? "" : "s"} uploaded to ${title} (Shopify finishes processing them in the background)`);
 }
 
+// A product holds at most 250 media, so one page is all of them.
 const Q_TARGET_PRODUCT_MEDIA = `#graphql
   query TargetProductMedia($id: ID!) {
     product(id: $id) {
@@ -852,13 +866,36 @@ const Q_TARGET_PRODUCT_MEDIA = `#graphql
         ... on Video { filename }
         ... on Model3d { filename }
       } } }
-      variants(first: 250) { edges { node {
-        id sku title
-        selectedOptions { name value }
-        media(first: 1) { edges { node { id } } }
-      } } }
     }
   }`;
+
+// Variants can number up to 2,048, so they are paged.
+const Q_TARGET_PRODUCT_VARIANT_MEDIA = `#graphql
+  query TargetProductVariantMedia($id: ID!, $cursor: String) {
+    product(id: $id) {
+      variants(first: 250, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        edges { node {
+          id sku title
+          selectedOptions { name value }
+          media(first: 1) { edges { node { id } } }
+        } }
+      }
+    }
+  }`;
+
+async function targetVariantsWithMedia(ctx, productId) {
+  const out = [];
+  let cursor = null;
+  for (let page = 0; page < 20; page++) {
+    const d = await gql(ctx.target, Q_TARGET_PRODUCT_VARIANT_MEDIA, { id: productId, cursor });
+    const conn = d?.product?.variants;
+    for (const e of conn?.edges || []) out.push({ ...e.node, hasMedia: !!e.node.media?.edges?.length });
+    cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+    if (!cursor) break;
+  }
+  return out;
+}
 
 const M_VARIANT_APPEND_MEDIA = `#graphql
   mutation VariantAppendMedia($productId: ID!, $variantMedia: [ProductVariantAppendMediaInput!]!) {
@@ -878,15 +915,13 @@ async function linkVariantMedia(ctx, productId, sourceProduct) {
   if (!sourceVariants.some((v) => v.imageKey)) return;
   try {
     let plan = [];
+    const targetVariants = await targetVariantsWithMedia(ctx, productId);
     for (let attempt = 0; attempt < 8; attempt++) {
       const d = await gql(ctx.target, Q_TARGET_PRODUCT_MEDIA, { id: productId });
       const media = (d?.product?.media?.edges || []).map((e) => e.node);
       const ready = media.filter((m) => m.status === "READY").map((m) => ({ id: m.id, key: mediaKey(m) }));
-      const targetVariants = (d?.product?.variants?.edges || []).map((e) => ({
-        ...e.node,
-        hasMedia: !!e.node.media?.edges?.length,
-      }));
-      const all = media.map((m) => ({ id: m.id, key: mediaKey(m) }));
+      // media that failed processing will never be ready: don't wait for it
+      const all = media.filter((m) => m.status !== "FAILED").map((m) => ({ id: m.id, key: mediaKey(m) }));
       const wanted = variantMediaPlan(sourceVariants, targetVariants, all);
       plan = variantMediaPlan(sourceVariants, targetVariants, ready);
       if (plan.length >= wanted.length) break;
@@ -906,13 +941,22 @@ async function linkVariantMedia(ctx, productId, sourceProduct) {
 }
 
 // Sync of an existing product: add the source media this product lacks
-// (compared by file name), never removing or reordering what is there.
+// (compared by file name), never removing or reordering what is there
+// (lib/media-plan.js mediaToAdd: waits while media are processing, never adds
+// more than the source has over this product). What was added is recorded
+// so Undo can remove it.
 async function addMissingMedia(ctx, productId, p) {
   try {
     const d = await gql(ctx.target, Q_TARGET_PRODUCT_MEDIA, { id: productId });
     const have = (d?.product?.media?.edges || []).map((e) => e.node);
-    const missing = missingMedia((p.media?.edges || []).map((e) => e.node), have);
+    const plan = mediaToAdd((p.media?.edges || []).map((e) => e.node), have);
+    if (plan.wait) {
+      ctx.onLog(`  ↪︎ ${p.title}: ${plan.wait} media still processing on this store — missing media are checked on the next sync`);
+      return;
+    }
+    const missing = plan.add;
     if (!missing.length) return;
+    const before = new Set(have.map((m) => m.id));
     const { copy, upload } = mediaInputs({ media: { edges: missing.map((node) => ({ node })) } });
     for (const batch of chunk(copy, MEDIA_BATCH)) {
       const md = await gql(ctx.target, M_PRODUCT_ADD_MEDIA, { product: { id: productId }, media: batch });
@@ -922,6 +966,12 @@ async function addMissingMedia(ctx, productId, p) {
     }
     if (copy.length) ctx.onLog(`  + ${copy.length} missing image${copy.length === 1 ? "" : "s"}/video link${copy.length === 1 ? "" : "s"} added to ${p.title}`);
     await uploadProductMedia(ctx, productId, p.title, upload);
+    if (!ctx.dryRun) {
+      const after = await gql(ctx.target, Q_TARGET_PRODUCT_MEDIA, { id: productId });
+      for (const e of after?.product?.media?.edges || []) {
+        if (e.node?.id && !before.has(e.node.id)) ctx.record(e.node.id); // Undo: fileDelete
+      }
+    }
   } catch (err) {
     ctx.onLog(`  ⚠ ${p.title}: media not checked — ${String(err.message).slice(0, 100)}`);
   }
@@ -1469,7 +1519,9 @@ async function migrateCollections(ctx) {
         onLog(`↪︎ Skipped (exists): ${c.title}`);
         continue;
       }
-      if (ctx.backup) await ctx.backup.collection(existingCol.id, c.title, input, c.ruleSet || null);
+      if (ctx.backup) {
+        await ctx.backup.collection(existingCol.id, c.title, input, c.ruleSet || null, statusConditionsFromSources(c.sources));
+      }
       try {
         const collection = { ...input, id: existingCol.id };
         if (sources) {
@@ -1869,6 +1921,45 @@ const M_PENDING_METAOBJECT_UPDATE = `#graphql
 // Second pass. Only items this run created (or, in sync mode, items it keeps
 // up to date) are written to — a migrate run never edits an item that was
 // already on this store.
+// The values a sync's late reference pass is about to overwrite, for the
+// backup: one row per owner (kind "referenceMetafields", restored like the
+// store-metafields backup), taken before any of them is written.
+const Q_PENDING_METAFIELDS_BEFORE = `#graphql
+  query PendingMetafieldsBefore($id: ID!, $keys: [String!]) {
+    node(id: $id) {
+      ... on HasMetafields {
+        metafields(first: 250, keys: $keys) { edges { node { namespace key value type } } }
+      }
+    }
+  }`;
+
+async function backupPendingMetafields(ctx, sets) {
+  if (!ctx.backup || ctx.mode !== "sync") return;
+  const byOwner = new Map();
+  for (const m of sets) {
+    if (ctx._createdSet?.has(m.ownerId)) continue; // made by this run: nothing to put back
+    if (!byOwner.has(m.ownerId)) byOwner.set(m.ownerId, []);
+    byOwner.get(m.ownerId).push(m);
+  }
+  for (const [ownerId, list] of byOwner) {
+    try {
+      const d = await gql(ctx.target, Q_PENDING_METAFIELDS_BEFORE, {
+        id: ownerId,
+        keys: list.slice(0, 250).map((m) => `${m.namespace}.${m.key}`),
+      });
+      const current = (d?.node?.metafields?.edges || []).map((e) => e.node);
+      const cur = new Map(current.map((c) => [`${c.namespace}.${c.key}`, c.value]));
+      const changing = list.filter((m) => cur.get(`${m.namespace}.${m.key}`) !== m.value);
+      if (!changing.length) continue;
+      await ctx.backup.raw("referenceMetafields", ownerId, list[0].label || "references", {
+        metafields: metafieldBefore(changing, current),
+      });
+    } catch (err) {
+      ctx.onLog(`  ⚠ Backup of ${list[0].label || ownerId} not kept — ${String(err.message).slice(0, 100)}`);
+    }
+  }
+}
+
 async function retryPendingReferences(ctx) {
   const pending = ctx._pendingRefs || [];
   if (!pending.length || ctx.dryRun) return;
@@ -1897,6 +1988,7 @@ async function retryPendingReferences(ctx) {
     }
     sets.push({ ownerId, namespace: r.namespace, key: r.key, type: r.type, value, label: r.label });
   }
+  await backupPendingMetafields(ctx, sets);
   for (const batch of chunk(sets, 25)) {
     try {
       const d = await gql(ctx.target, M_PENDING_METAFIELDS_SET, {
@@ -4550,8 +4642,8 @@ const Q_DISCOUNTS = `#graphql
             title status startsAt endsAt appliesOncePerCustomer usageLimit
             ${DISCOUNT_COMBINES}
             ${DISCOUNT_MINIMUM}
-            customerSelection { __typename }
-            codes(first: 1) { edges { node { code } } }
+            context { __typename }
+            codes(first: 1) { edges { node { code asyncUsageCount } } }
             codesCount { count }
             customerGets {
               items { ${DISCOUNT_ITEMS} }
@@ -4579,10 +4671,10 @@ const Q_DISCOUNTS = `#graphql
             title status startsAt endsAt appliesOncePerCustomer usageLimit
             ${DISCOUNT_COMBINES}
             ${DISCOUNT_MINIMUM}
-            customerSelection { __typename }
+            context { __typename }
             destinationSelection { __typename ... on DiscountCountries { countries } }
             maximumShippingPrice { amount }
-            codes(first: 1) { edges { node { code } } }
+            codes(first: 1) { edges { node { code asyncUsageCount } } }
             codesCount { count }
           }
           ... on DiscountAutomaticFreeShipping {
@@ -4595,8 +4687,8 @@ const Q_DISCOUNTS = `#graphql
           ... on DiscountCodeBxgy {
             title status startsAt endsAt usesPerOrderLimit appliesOncePerCustomer usageLimit
             ${DISCOUNT_COMBINES}
-            customerSelection { __typename }
-            codes(first: 1) { edges { node { code } } }
+            context { __typename }
+            codes(first: 1) { edges { node { code asyncUsageCount } } }
             codesCount { count }
             customerBuys {
               items { ${DISCOUNT_ITEMS} }
@@ -4748,9 +4840,12 @@ function commonDiscountFields(d) {
 // the SAME customers (matched by email) or segments (matched by name) on this
 // store. It is never opened up to everyone (that would hand a private code to
 // the public): anyone who can't be matched isn't included, and the log says so.
+// Read from `context` (customerSelection is deprecated in 2026-10). A
+// discount limited to markets is copied for all buyers, as before, with a
+// warning (markets are matched separately).
 function restrictedToCustomers(d) {
-  const k = d.customerSelection?.__typename;
-  return !!k && k !== "DiscountCustomerAll";
+  const k = d.context?.__typename;
+  return !!k && k !== "DiscountBuyerSelectionAll" && k !== "DiscountMarkets";
 }
 
 const ELIGIBILITY = `context {
@@ -4810,6 +4905,7 @@ async function createSegmentLike(ctx, sg) {
       return null;
     }
     ctx._targetSegments.set(name.toLowerCase(), id);
+    ctx.record(id); // for Undo (no quota); removed after the discount that uses it
     ctx.onLog(`  + Customer segment created: ${name}`);
     return id;
   } catch (err) {
@@ -5024,17 +5120,25 @@ async function buildDiscountInput(ctx, d, nodeId) {
   const input = commonDiscountFields(d);
 
   if (isCode) {
-    let selection = { all: true };
+    // DiscountContextInput: exactly one of all / customers / customerSegments
+    let selection = { all: "ALL" };
     if (restrictedToCustomers(d)) {
       const sel = await customerSelectionFor(ctx, nodeId);
       if (sel.skip) return { skip: sel.skip };
       selection = sel.selection;
       warning = sel.warning;
+    } else if (d.context?.__typename === "DiscountMarkets") {
+      warning = "limited to some markets on the source store; here it is open in every market — limit it in Discounts if needed";
     }
-    input.code = d.codes?.edges?.[0]?.node?.code || d.title;
+    const first = d.codes?.edges?.[0]?.node;
+    input.code = first?.code || d.title;
     input.appliesOncePerCustomer = !!d.appliesOncePerCustomer;
-    input.customerSelection = selection;
+    input.context = selection;
     if (d.usageLimit != null) input.usageLimit = d.usageLimit;
+    // a single code already used up on the source must not become usable here
+    if ((d.codesCount?.count || 0) <= 1 && first && usableCodes([first], d.usageLimit).used) {
+      return { skip: `its code has been used ${first.asyncUsageCount} of ${d.usageLimit} time(s) on the source store` };
+    }
   }
 
   if (kind === "DiscountCodeBasic" || kind === "DiscountAutomaticBasic") {
@@ -5084,9 +5188,9 @@ const Q_DISCOUNT_CODES_PAGE = `#graphql
     codeDiscountNode(id: $id) {
       codeDiscount {
         __typename
-        ... on DiscountCodeBasic { codes(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } edges { node { code } } } }
-        ... on DiscountCodeBxgy { codes(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } edges { node { code } } } }
-        ... on DiscountCodeFreeShipping { codes(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } edges { node { code } } } }
+        ... on DiscountCodeBasic { codes(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } edges { node { code asyncUsageCount } } } }
+        ... on DiscountCodeBxgy { codes(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } edges { node { code asyncUsageCount } } } }
+        ... on DiscountCodeFreeShipping { codes(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } edges { node { code asyncUsageCount } } } }
       }
     }
   }`;
@@ -5104,18 +5208,46 @@ const M_DISCOUNT_CODES_ADD = `#graphql
     }
   }`;
 
+// Every code of a discount (source or target) with its usage.
+async function readRedeemCodes(ctx, admin, nodeId) {
+  return collectRedeemCodeNodes(async (cursor) => {
+    const r = await gql(admin, Q_DISCOUNT_CODES_PAGE, { id: nodeId, cursor });
+    await sleep(150);
+    return r?.codeDiscountNode?.codeDiscount?.codes;
+  });
+}
+
+// The source's codes that can still be redeemed (lib/discount-codes.js
+// usableCodes), read once per discount and kept for the create and the
+// redeem-code copy.
+async function sourceUsableCodes(ctx, nodeId, d) {
+  ctx._usableCodes ||= new Map();
+  if (!ctx._usableCodes.has(nodeId)) {
+    ctx._usableCodes.set(nodeId, usableCodes(await readRedeemCodes(ctx, ctx.source, nodeId), d.usageLimit));
+  }
+  return ctx._usableCodes.get(nodeId);
+}
+
 // A code discount with many codes (bulk-generated single-use codes) is made
-// with its first code; the rest are added here, 250 per call. Shopify adds
-// them in the background, so the admin may take a moment to show them all.
-async function copyRedeemCodes(ctx, sourceNodeId, targetNodeId, d, primary) {
+// with its first usable code; the rest are added here, 250 per call. Codes
+// already used up on the source are left out. Shopify adds them in the
+// background, so the admin may take a moment to show them all. On a later
+// run (the discount already here) only the codes it lacks are added.
+async function copyRedeemCodes(ctx, sourceNodeId, targetNodeId, d, primary, { existing = false } = {}) {
   try {
-    const codes = await collectRedeemCodes(async (cursor) => {
-      const r = await gql(ctx.source, Q_DISCOUNT_CODES_PAGE, { id: sourceNodeId, cursor });
-      await sleep(150);
-      return r?.codeDiscountNode?.codeDiscount?.codes;
-    });
+    const { codes, used } = await sourceUsableCodes(ctx, sourceNodeId, d);
+    const have = existing ? (await readRedeemCodes(ctx, ctx.target, targetNodeId)).map((n) => n.code) : [primary];
+    const batches = missingCodeBatches(codes, have);
+    if (existing) {
+      const n = batches.reduce((a, b) => a + b.length, 0);
+      if (!n) return 0;
+      if (ctx.dryRun) {
+        ctx.onLog(`  • Would add ${n} missing code${n === 1 ? "" : "s"} to ${d.title}`);
+        return 0;
+      }
+    }
     let added = 0;
-    for (const batch of extraCodeBatches(codes, primary)) {
+    for (const batch of batches) {
       const r = await gql(ctx.target, M_DISCOUNT_CODES_ADD, { discountId: targetNodeId, codes: batch });
       const errs = r?.discountRedeemCodeBulkAdd?.userErrors;
       if (errs?.length) {
@@ -5125,9 +5257,22 @@ async function copyRedeemCodes(ctx, sourceNodeId, targetNodeId, d, primary) {
       }
       await sleep(250);
     }
-    ctx.onLog(`  + ${added} more code${added === 1 ? "" : "s"} added to ${d.title} (${added + 1} of ${d.codesCount.count}); usage counts start at zero`);
+    if (existing) {
+      ctx.onLog(`  + ${added} missing code${added === 1 ? "" : "s"} added to ${d.title}, which was only partly copied before`);
+    } else {
+      ctx.onLog(`  + ${added} more code${added === 1 ? "" : "s"} added to ${d.title} (${added + 1} of ${d.codesCount.count}); usage counts start at zero`);
+    }
+    if (used) {
+      ctx.onLog(`  ↪︎ ${d.title}: ${used} code${used === 1 ? "" : "s"} already used up on the source store (${d.usageLimit} use${d.usageLimit === 1 ? "" : "s"} each) left out`);
+    }
+    return added;
   } catch (err) {
-    ctx.onLog(`  ⚠ ${d.title}: only its first code was copied — ${String(err.message).slice(0, 100)}`);
+    ctx.onLog(
+      existing
+        ? `  ⚠ ${d.title}: missing codes not checked — ${String(err.message).slice(0, 100)}`
+        : `  ⚠ ${d.title}: only its first code was copied — ${String(err.message).slice(0, 100)}`,
+    );
+    return 0;
   }
 }
 
@@ -5174,10 +5319,31 @@ async function migrateDiscounts(ctx) {
         onLog(`↪︎ Skipped: ${d.title} — ${built.skip}`);
         continue;
       }
-      if (built.input.code) {
-        const ex = await gql(target, Q_TARGET_DISCOUNT_BY_CODE, { code: built.input.code });
-        if (ex?.codeDiscountNodeByCode?.id) {
+      const multiCode = !!built.input.code && (d.codesCount?.count || 0) > 1;
+      const firstCode = built.input.code;
+      if (multiCode) {
+        // made with its first code that can still be redeemed
+        const { codes, used } = await sourceUsableCodes(ctx, n.id, d);
+        if (!codes.length) {
           counters.skipped++;
+          onLog(`↪︎ Skipped: ${d.title} — all ${used} of its codes are used up on the source store`);
+          continue;
+        }
+        built.input.code = codes[0];
+      }
+      if (built.input.code) {
+        let existingId = (await gql(target, Q_TARGET_DISCOUNT_BY_CODE, { code: built.input.code }))?.codeDiscountNodeByCode?.id;
+        if (!existingId && multiCode && firstCode !== built.input.code) {
+          // an earlier run made it with the source's first code
+          existingId = (await gql(target, Q_TARGET_DISCOUNT_BY_CODE, { code: firstCode }))?.codeDiscountNodeByCode?.id;
+        }
+        if (existingId) {
+          // a discount whose codes were only partly copied gets the rest
+          const added = multiCode
+            ? await copyRedeemCodes(ctx, n.id, existingId, d, built.input.code, { existing: true })
+            : 0;
+          if (added) counters.updated++;
+          else counters.skipped++;
           onLog(`↪︎ Skipped (exists): ${d.title}`);
           continue;
         }
@@ -5201,7 +5367,7 @@ async function migrateDiscounts(ctx) {
         onLog(`✓ ${label}: ${d.title}`);
         if (built.warning) onLog(`  ⚠ ${d.title}: ${built.warning}`);
         const newId = data?.[root]?.codeDiscountNode?.id;
-        if (newId && (d.codesCount?.count || 0) > 1) {
+        if (newId && multiCode) {
           await copyRedeemCodes(ctx, n.id, newId, d, built.input.code);
         }
       }
@@ -5791,7 +5957,17 @@ const Q_BACKUP_COLLECTION = `#graphql
       title handle descriptionHtml templateSuffix
       seo { title description }
       image { url altText }
-      ruleSet { appliedDisjunctively rules { column relation condition } }
+      sortOrder
+      ruleSet { appliedDisjunctively rules {
+        column relation condition
+        conditionObject { ... on CollectionRuleMetafieldCondition {
+          metafieldDefinition { id namespace key ownerType type { name } }
+        } }
+      } }
+      sources { ... on CollectionConditionsSource { inclusion { conditions {
+        __typename
+        ... on CollectionSourceInclusionConditionProductStatus { relation values matchType }
+      } } } }
       metafields(first: 250, keys: $keys) { edges { node { namespace key value type } } }
     }
   }`;
@@ -5882,12 +6058,12 @@ function makeBackupRecorder(ctx, onBackup) {
         failed(label, err);
       }
     },
-    async collection(gid, label, input, newRuleSet) {
+    async collection(gid, label, input, newRuleSet, newStatusConditions) {
       try {
         const d = await gql(ctx.target, Q_BACKUP_COLLECTION, { id: gid, keys: mfKeys(input.metafields) });
         if (!d?.collection) return;
         const snap = collectionSnapshot(d.collection, input.metafields);
-        if (collectionWouldChange(snap, input, newRuleSet)) await onBackup("collection", gid, label, snap);
+        if (collectionWouldChange(snap, input, newRuleSet, newStatusConditions)) await onBackup("collection", gid, label, snap);
       } catch (err) {
         failed(label, err);
       }
@@ -6713,6 +6889,8 @@ export async function runMigration({
   onBackup = null,
   // per-run choices, e.g. { themeLicence: true }
   options = {},
+  // "source>target" shop domains, for per-pairing memory (lib/media-failures.js)
+  pairingKey = null,
 }) {
   const dryRun = mode === "dryrun";
   // A dry run must never write, whatever a module tries: mutations are refused
@@ -6800,6 +6978,7 @@ export async function runMigration({
     },
     dryRun,
     types,
+    pairingKey,
     options: options || {},
     priceRule: ruleIsActive(priceRule) ? priceRule : null,
     priceDecimals: 2,

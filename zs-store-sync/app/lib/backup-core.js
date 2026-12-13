@@ -13,13 +13,16 @@
 //               barcode, weight, taxable, oversell policy, stock tracking,
 //               requires-shipping, country of origin, HS code, cost and the
 //               variant metafields the sync writes
-//    collection title, handle, description, template, SEO, image, the
-//               metafields the sync writes, smart-collection rules
+//    collection title, handle, description, template, SEO, image, sort
+//               order, the metafields the sync writes, smart-collection
+//               rules (with the metafield definition a rule is on) and
+//               product-status conditions
 //    page       title, handle, body, published, template, the metafields the
 //               sync writes
 // ═════════════════════════════════════════════════════════════════════════════
 import { Buffer } from "node:buffer";
 import { deflateSync, inflateSync } from "node:zlib";
+import { statusConditionsFromSources } from "./collection-sources.js";
 
 export const BACKUP_DAYS = 30;
 export const BACKUP_MAX_ROWS_PER_SHOP = 20000;
@@ -162,12 +165,33 @@ export function collectionSnapshot(tc, writtenMetafields) {
     templateSuffix: tc.templateSuffix || null,
     seo: { title: tc.seo?.title || null, description: tc.seo?.description || null },
     image: tc.image?.url ? { src: tc.image.url, altText: tc.image.altText || "" } : null,
+    sortOrder: tc.sortOrder || null,
     ruleSet: tc.ruleSet || null,
+    statusConditions: statusConditionsFromSources(tc.sources),
     metafields: metafieldBefore(writtenMetafields, (tc.metafields?.edges || []).map((e) => e.node)),
   };
 }
 
-export function collectionWouldChange(snap, input, newRuleSet) {
+// Rules compared by column / relation / value only: a metafield rule points
+// at each store's own definition (conditionObject), which always differs
+// between the source and this store.
+const ruleText = (ruleSet) =>
+  JSON.stringify(
+    (ruleSet?.rules || []).map((r) => [r.column, r.relation, String(r.condition ?? "")]),
+  ) + (ruleSet?.rules?.length ? `|${!!ruleSet.appliedDisjunctively}` : "");
+const statusText = (conds) =>
+  JSON.stringify(
+    (conds || [])
+      .map((c) => {
+        const s = c.productStatus || c;
+        return [s.relation, [...(s.values || [])].sort(), s.matchType || "ANY"];
+      })
+      .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+  );
+
+// newStatusConditions: the source's product-status conditions
+// (statusConditionsFromSources), or undefined when not known.
+export function collectionWouldChange(snap, input, newRuleSet, newStatusConditions) {
   for (const f of ["title", "handle", "descriptionHtml"]) {
     if (input[f] !== undefined && norm(input[f]) !== norm(snap[f])) return true;
   }
@@ -181,7 +205,11 @@ export function collectionWouldChange(snap, input, newRuleSet) {
   const file = (u) => norm(u).split("?")[0].split("/").pop();
   if (input.image && file(input.image.src) !== file(snap.image?.src)) return true;
   if (metafieldsDiffer(input.metafields, snap.metafields)) return true;
-  if (newRuleSet && JSON.stringify(newRuleSet.rules || []) !== JSON.stringify(snap.ruleSet?.rules || [])) return true;
+  if (input.sortOrder !== undefined && "sortOrder" in snap && norm(input.sortOrder) !== norm(snap.sortOrder)) return true;
+  if (newRuleSet && ruleText(newRuleSet) !== ruleText(snap.ruleSet)) return true;
+  if (newRuleSet && newStatusConditions && "statusConditions" in snap && statusText(newStatusConditions) !== statusText(snap.statusConditions)) {
+    return true;
+  }
   return false;
 }
 
@@ -276,6 +304,7 @@ export function collectionRestoreInput(gid, snap) {
     seo: { title: snap.seo?.title || "", description: snap.seo?.description || "" },
   };
   if (snap.image?.src) collection.image = { src: snap.image.src, altText: snap.image.altText || "" };
+  if (snap.sortOrder) collection.sortOrder = snap.sortOrder;
   return { collection, metafields: metafieldRestore(gid, snap.metafields) };
 }
 

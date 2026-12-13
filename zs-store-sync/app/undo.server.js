@@ -12,7 +12,7 @@ import { gql, sleep } from "./migrator.server";
 import { redactPII } from "./redact.server";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { safeLogsJson } from "./jobs.server";
-import { zoneUndoVariables, metafieldUndoVariables, policyUndoVariables } from "./lib/undo-gids.js";
+import { zoneUndoVariables, metafieldUndoVariables, policyUndoVariables, undoOrder } from "./lib/undo-gids.js";
 import { OPTION_GID_TYPES, optionUndoVariables } from "./lib/market-shipping-core.js";
 
 export const UNDO_DAYS = 30;
@@ -111,6 +111,15 @@ const M_DEL_DRAFT = `#graphql
   mutation UndoDraft($input: DraftOrderDeleteInput!) {
     draftOrderDelete(input: $input) {
       deletedId
+      userErrors { field message }
+    }
+  }`;
+// A customer segment a discount copy created (removed after the discount,
+// which is newer).
+const M_DEL_SEGMENT = `#graphql
+  mutation UndoSegment($id: ID!) {
+    segmentDelete(id: $id) {
+      deletedSegmentId
       userErrors { field message }
     }
   }`;
@@ -289,6 +298,11 @@ const DELETERS = {
   MediaImage: fileDelete,
   GenericFile: fileDelete,
   Video: fileDelete,
+  // fileDelete also takes 3D models and YouTube/Vimeo links, and removes a
+  // file from any product it is on (media a sync added to a product)
+  Model3d: fileDelete,
+  ExternalVideo: fileDelete,
+  Segment: [M_DEL_SEGMENT, "segmentDelete", byId],
   Metaobject: [M_DEL_METAOBJECT, "metaobjectDelete", byId],
   Customer: [M_DEL_CUSTOMER, "customerDelete", byInputId],
   Order: [M_DEL_ORDER, "orderDelete", (orderId) => ({ orderId })],
@@ -355,18 +369,22 @@ export async function deleteCreatedItem(admin, gid) {
     const data = await gql(admin, mutation, variables(gid));
     const errs = data?.[root]?.userErrors || [];
     const text = errs.map((e) => e.message).join("; ");
-    return !errs.length || GONE.test(text) ? { ok: true } : { ok: false, error: text };
+    if (!errs.length || GONE.test(text)) return { ok: true };
+    // Shopify deletes only some orders and documents no step that makes a
+    // copied one deletable, so say what the merchant can do instead.
+    if (gidType(gid) === "Order") {
+      return { ok: false, error: `${text} — Shopify doesn't let apps delete this order; archive or cancel it in Orders` };
+    }
+    return { ok: false, error: text };
   } catch (err) {
     const text = String(err?.message || err).slice(0, 160);
     return GONE.test(text) ? { ok: true } : { ok: false, error: text };
   }
 }
 
-// Newest first: a menu or order created late in a run can point at an item
-// created earlier, so it goes before what it points at.
-function undoOrder(items) {
-  return [...items].sort((a, b) => b.createdAt - a.createdAt);
-}
+// Newest first (lib/undo-gids.js undoOrder): a menu or order created late in
+// a run can point at an item created earlier, so it goes before what it
+// points at.
 
 // Ids are only useful while undo is offered.
 export async function purgeExpiredItems(shop) {

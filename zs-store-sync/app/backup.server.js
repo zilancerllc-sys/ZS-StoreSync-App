@@ -11,7 +11,7 @@ import { gql, sleep } from "./migrator.server";
 import { redactPII } from "./redact.server";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { safeLogsJson } from "./jobs.server";
-import { sourcesFromRuleSet } from "./lib/collection-sources";
+import { sourcesFromRuleSet, metafieldDefinitionKey } from "./lib/collection-sources";
 import {
   BACKUP_DAYS,
   BACKUP_MAX_ROWS_PER_SHOP,
@@ -102,6 +102,10 @@ const Q_COLLECTION_SOURCES = `#graphql
       sources { id ... on CollectionConditionsSource { inclusion { conditions { __typename } } } }
     }
   }`;
+const Q_MF_DEF_ID = `#graphql
+  query RestoreMfDefId($identifier: MetafieldDefinitionIdentifierInput!) {
+    metafieldDefinition(identifier: $identifier) { id }
+  }`;
 const Q_SHOP_UNITS = `#graphql
   query RestoreShopUnits { shop { currencyCode weightUnit } }`;
 const M_PAGE_UPDATE = `#graphql
@@ -188,7 +192,34 @@ export async function restoreOne(admin, row, ctx = {}) {
         const u = await gql(admin, Q_SHOP_UNITS);
         ctx.units = { currencyCode: u?.shop?.currencyCode || "USD", weightUnit: u?.shop?.weightUnit || "KILOGRAMS" };
       }
-      const built = sourcesFromRuleSet(snap.ruleSet, snap.title, ctx.units);
+      // A metafield rule's definition is this store's own (the snapshot was
+      // read here); an older snapshot without its id is looked up by key.
+      // A metaobject value in a rule is already this store's.
+      const metafieldDefinitionIds = new Map();
+      const metaobjectIds = new Map();
+      for (const r of snap.ruleSet.rules) {
+        const def = r.conditionObject?.metafieldDefinition;
+        if (!def) continue;
+        const k = metafieldDefinitionKey(def);
+        if (!metafieldDefinitionIds.has(k)) {
+          let id = def.id || null;
+          if (!id && def.ownerType && def.namespace && def.key) {
+            const md = await gql(admin, Q_MF_DEF_ID, {
+              identifier: { ownerType: def.ownerType, namespace: def.namespace, key: def.key },
+            }).catch(() => null);
+            id = md?.metafieldDefinition?.id || null;
+          }
+          metafieldDefinitionIds.set(k, id);
+        }
+        const v = String(r.condition || "");
+        if (/^gid:\/\/shopify\/Metaobject\//.test(v)) metaobjectIds.set(v, v);
+      }
+      const built = sourcesFromRuleSet(
+        snap.ruleSet,
+        snap.title,
+        { ...ctx.units, metafieldDefinitionIds, metaobjectIds },
+        snap.statusConditions || [],
+      );
       if (built.skip) {
         note = `rules not restored: ${built.skip}`;
       } else {
@@ -234,7 +265,8 @@ export async function restoreOne(admin, row, ctx = {}) {
     if (d?.urlRedirectUpdate?.userErrors?.length) return { ok: false, error: errs(d.urlRedirectUpdate.userErrors) };
     return { ok: true };
   }
-  if (row.kind === "shopMetafields") {
+  // store metafields, and metafields a sync's reference pass linked late
+  if (row.kind === "shopMetafields" || row.kind === "referenceMetafields") {
     const problems = await restoreMetafields(admin, metafieldRestore(row.gid, snap.metafields));
     return { ok: !problems.length, error: problems.join(" | ") || undefined };
   }

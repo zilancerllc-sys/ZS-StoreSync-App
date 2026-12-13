@@ -125,3 +125,18 @@ export function variantMediaPlan(sourceVariants, targetVariants, targetMedia) {
   }
   return plan;
 }
+
+// Sync of an existing product: which missing source media to add now.
+// → { add: [source media] } or { wait: n } when n of the product's media are
+// still being processed by Shopify (their file name isn't known yet, so a
+// comparison now could add a second copy; the next sync checks again).
+// Never more is added than the source has over this product, so media that
+// can't be matched by name (renamed, or failed here) can't pile up copies
+// run after run.
+export function mediaToAdd(sourceMedia, targetMedia) {
+  const target = targetMedia || [];
+  const pending = target.filter((m) => m?.status && m.status !== "READY" && m.status !== "FAILED").length;
+  if (pending) return { wait: pending };
+  const room = Math.max(0, (sourceMedia || []).length - target.length);
+  return { add: missingMedia(sourceMedia, target).slice(0, room) };
+}

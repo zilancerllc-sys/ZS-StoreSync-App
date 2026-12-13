@@ -18,6 +18,7 @@ import { notifyScheduledRun, shouldNotifyForJob } from "./notify.server";
 import { productSearchQuery } from "./lib/product-filter";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { logChunksToWrite } from "./lib/log-chunks.js";
+import { createdStamp } from "./lib/undo-gids.js";
 
 // A "running" job whose row hasn't been touched in this long is considered
 // dead (machine stopped, deploy, crash). This keys off updatedAt, not
@@ -248,13 +249,16 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
   // would revive the job as running (or roll its log back). The guard makes a
   // late write match zero rows instead.
   // Created ids for Undo, written in batches like the quota above.
+  // Each id carries the time it was recorded, strictly increasing, so Undo
+  // removes them newest first even when a whole batch lands in one write.
   const createdGids = [];
+  const stamp = createdStamp();
   const flushCreated = async () => {
     const batch = createdGids.splice(0);
     if (!batch.length) return;
     try {
       await db.jobCreatedItem.createMany({
-        data: batch.map((gid) => ({ jobId, shop, gid })),
+        data: batch.map(({ gid, createdAt }) => ({ jobId, shop, gid, createdAt })),
       });
     } catch {
       createdGids.push(...batch);
@@ -353,12 +357,13 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
       mode,
       onLog,
       onConsume,
-      onCreated: (gid) => createdGids.push(gid),
+      onCreated: (gid) => createdGids.push({ gid, createdAt: stamp() }),
       productQuery: productSearchQuery(productFilter),
       shouldStop: () => stopRequested,
       priceRule,
       onBackup: keepBackups ? backupWriter(jobId, shop) : null,
       options,
+      pairingKey: `${sourceShop}>${shop}`,
     });
     await flushQuota();
     await flushCreated();

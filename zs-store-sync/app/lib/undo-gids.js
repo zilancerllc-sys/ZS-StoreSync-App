@@ -30,3 +30,48 @@ export function policyUndoVariables(gid) {
   const q = new URLSearchParams(String(gid).split("?")[1] || "");
   return { shopPolicy: { type: q.get("type") || "", body: "" } };
 }
+
+// ── Undo order ───────────────────────────────────────────────────────────────
+// Items are undone newest first, so a child (a discount on a segment, a post
+// in a blog, an entry of a metaobject definition, media added to a product)
+// goes before the parent it points at. Ids are written in batches, so each
+// one is stamped in JS as it is recorded, every stamp at least 1 ms after the
+// one before (createdStamp); runs recorded before that share a database time
+// per batch, and those ties fall back to the kind of item: children first.
+const PARENT_RANK = {
+  // things other created items point at: removed last
+  MetaobjectDefinition: 9,
+  MetafieldDefinition: 9,
+  Blog: 8,
+  Segment: 8,
+  Location: 8,
+  Market: 7,
+  MarketWebPresence: 7,
+  Company: 7,
+  DeliveryProfile: 7,
+  Customer: 6,
+  Product: 5,
+  Collection: 5,
+  SellingPlanGroup: 5,
+  PriceList: 4,
+  MarketCatalog: 4,
+  CompanyLocationCatalog: 4,
+};
+const typeOf = (gid) => /^gid:\/\/shopify\/([^/?]+)\//.exec(String(gid))?.[1] || "";
+const rankOf = (gid) => PARENT_RANK[typeOf(gid)] || 0;
+const timeOf = (d) => (d instanceof Date ? d.getTime() : new Date(d || 0).getTime()) || 0;
+
+export function undoOrder(items) {
+  return [...(items || [])].sort(
+    (a, b) => timeOf(b.createdAt) - timeOf(a.createdAt) || rankOf(a.gid) - rankOf(b.gid),
+  );
+}
+
+// () → Date, strictly increasing by at least 1 ms per call
+export function createdStamp(now = () => Date.now()) {
+  let last = 0;
+  return () => {
+    last = Math.max(now(), last + 1);
+    return new Date(last);
+  };
+}

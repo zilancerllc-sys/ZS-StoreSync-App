@@ -24,15 +24,68 @@ const M_STAGED_MEDIA = `#graphql
   }`;
 
 const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+const TMP_PREFIX = "zss-media-";
+
+// One machine serves every store, so transfers share a process-wide limit:
+// two at a time, the rest wait their turn.
+const MAX_TRANSFERS = 2;
+let running = 0;
+const queue = [];
+async function withTransferSlot(fn) {
+  if (running >= MAX_TRANSFERS) await new Promise((resolve) => queue.push(resolve));
+  running++;
+  try {
+    return await fn();
+  } finally {
+    running--;
+    queue.shift()?.();
+  }
+}
+
+// The temp file plus the upload copy must fit, with room to spare for the
+// rest of the machine. When the size isn't known up front, the limit is used.
+const DISK_MARGIN = 256 * 1024 * 1024;
+async function enoughDisk(bytes) {
+  try {
+    const st = await fs.promises.statfs(os.tmpdir());
+    return Number(st.bavail) * Number(st.bsize) >= 2 * bytes + DISK_MARGIN;
+  } catch {
+    return true; // can't tell: the size cap and stream errors still apply
+  }
+}
+
+// Temp files left by a machine that stopped mid-transfer. Nothing is in
+// flight when the process starts, so every one is stale.
+async function sweepStaleTempFiles() {
+  try {
+    const dir = os.tmpdir();
+    for (const name of await fs.promises.readdir(dir)) {
+      if (name.startsWith(TMP_PREFIX)) await fs.promises.rm(path.join(dir, name), { force: true }).catch(() => {});
+    }
+  } catch {
+    /* temp dir not readable: nothing to sweep */
+  }
+}
+const swept = sweepStaleTempFiles();
 
 // url → { file, size } (temp file) or { error }
-async function downloadCapped(url, limit) {
-  const file = path.join(os.tmpdir(), `zss-media-${randomUUID()}`);
+async function downloadCapped(url, limit, knownSize = 0) {
+  const file = path.join(os.tmpdir(), `${TMP_PREFIX}${randomUUID()}`);
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
-    if (!res.ok || !res.body) return { error: `download failed (HTTP ${res.status})` };
+    if (!res.ok || !res.body) {
+      await res.body?.cancel().catch(() => {});
+      return { error: `download failed (HTTP ${res.status})` };
+    }
     const declared = Number(res.headers.get("content-length") || 0);
-    if (declared > limit) return { error: `larger than Shopify's ${Math.round(limit / 1048576)} MB limit` };
+    if (declared > limit) {
+      await res.body.cancel().catch(() => {});
+      return { error: `larger than Shopify's ${Math.round(limit / 1048576)} MB limit` };
+    }
+    if (!(await enoughDisk(declared || knownSize || limit))) {
+      await res.body.cancel().catch(() => {});
+      return { error: "not enough temporary disk space on our server right now — try again later" };
+    }
     let size = 0;
     const cap = new Transform({
       transform(chunk, _enc, cb) {
@@ -52,8 +105,13 @@ async function downloadCapped(url, limit) {
 // gql: the migrator's gql(admin, query, variables); admin: TARGET client;
 // src: pickUploadSource() result → { resourceUrl } or { error }
 export async function rehostMedia(gql, admin, src) {
+  await swept;
+  return withTransferSlot(() => transfer(gql, admin, src));
+}
+
+async function transfer(gql, admin, src) {
   const limit = MEDIA_LIMITS[src.resource] || MEDIA_LIMITS.VIDEO;
-  const dl = await downloadCapped(src.url, limit);
+  const dl = await downloadCapped(src.url, limit, Number(src.fileSize) || 0);
   if (dl.error) return { error: dl.error };
   try {
     const st = await gql(admin, M_STAGED_MEDIA, {

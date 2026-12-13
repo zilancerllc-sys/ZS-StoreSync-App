@@ -7,6 +7,7 @@ import {
   orderFallbackInput,
   lineDiscountTotal,
   draftOrderInput,
+  orderTransactionsInput,
 } from "../app/lib/order-input.js";
 
 const m = (amount, currencyCode = "EUR") => ({ shopMoney: { amount, currencyCode } });
@@ -182,4 +183,22 @@ test("draft orders: variant link, discounts, shipping, customer", () => {
   assert.deepEqual(input.purchasingEntity, { customerId: "gid://shopify/Customer/7" });
   assert.deepEqual(input.tags, ["b2b", "zss-draft-5"]);
   assert.equal(input.taxExempt, true);
+});
+
+test("transactions: only SALE, CAPTURE (as SALE) and REFUND are recorded, never AUTHORIZATION or VOID", () => {
+  const txs = [
+    { kind: "AUTHORIZATION", status: "SUCCESS", gateway: "bogus", amountSet: m("20.00") },
+    { kind: "CAPTURE", status: "SUCCESS", gateway: "bogus", amountSet: m("20.00") },
+    { kind: "VOID", status: "SUCCESS", gateway: "bogus", amountSet: m("5.00") },
+    { kind: "SALE", status: "SUCCESS", gateway: "manual", amountSet: m("10.00") },
+    { kind: "REFUND", status: "SUCCESS", gateway: "manual", amountSet: m("3.00") },
+    { kind: "REFUND", status: "PENDING", gateway: "manual", amountSet: m("1.00") },
+  ];
+  const out = orderTransactionsInput(txs, "EUR");
+  assert.deepEqual(out.map((t) => [t.kind, t.amountSet.shopMoney.amount]), [
+    ["SALE", "20.00"],
+    ["SALE", "10.00"],
+    ["REFUND", "3.00"],
+  ]);
+  assert.ok(out.every((t) => t.status === "SUCCESS" && !("parentId" in t)));
 });
