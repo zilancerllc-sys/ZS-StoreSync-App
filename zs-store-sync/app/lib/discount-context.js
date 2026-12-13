@@ -70,12 +70,40 @@ export function topUpAllowed({ mode, createdByUs = false, existingTitle, sourceT
 }
 
 // Codes are only paged (thousands of reads) when the copy may lack some: it
-// holds fewer codes than the source can still redeem. A copy with as many or
-// more (codes used up on the source since it was made stay on the copy) is
-// not paged again on every sync. An unknown target count is checked.
-export function codesNeedChecking(targetCount, sourceUsableCount) {
+// holds fewer codes than the source can still redeem, or one of the source's
+// newest usable codes (codes added on the source since the copy) isn't among
+// the copy's newest codes (newCodesMissing). A copy with as many or more
+// (codes used up on the source since it was made stay on the copy) and every
+// newest code present is not paged again on every sync. An unknown target
+// count is checked. missingNewest: newCodesMissing's result, or null when the
+// newest codes weren't compared.
+export function codesNeedChecking(targetCount, sourceUsableCount, missingNewest = null) {
   if (targetCount == null || !Number.isFinite(Number(targetCount))) return true;
-  return Number(targetCount) < Number(sourceUsableCount || 0);
+  if (Number(targetCount) < Number(sourceUsableCount || 0)) return true;
+  return Array.isArray(missingNewest) && missingNewest.length > 0;
+}
+
+// How many of the newest codes are compared (one page, newest first).
+export const NEWEST_CODES = 250;
+
+// The source's newest codes (nodes in Shopify's id order, oldest first, as
+// readRedeemCodes returns them), each with whether it can still be redeemed.
+// → [{ code, usable }]
+export function newestSourceCodes(nodes, usageLimit, n = NEWEST_CODES) {
+  const limit = usageLimit == null ? null : Number(usageLimit);
+  return (nodes || [])
+    .filter((x) => x?.code)
+    .slice(-n)
+    .map((x) => ({ code: String(x.code), usable: !(limit != null && (Number(x.asyncUsageCount) || 0) >= limit) }));
+}
+
+// The source's newest usable codes that aren't among the copy's newest codes
+// (case-insensitive). Codes are added to the copy in the source's order, so a
+// code added on the source since the last copy shows up here; used-up codes
+// are never copied, so they don't count. → [code]
+export function newCodesMissing(sourceNewest, targetNewestCodes) {
+  const have = new Set((targetNewestCodes || []).map((c) => String(c).toLowerCase()));
+  return (sourceNewest || []).filter((x) => x.usable && !have.has(String(x.code).toLowerCase())).map((x) => x.code);
 }
 
 // The source's codes to look up on this store before making a second copy:
@@ -105,10 +133,18 @@ export function subscriptionGets(gets) {
 //  - one that is for subscriptions only (appliesOnOneTimePurchase false) is
 //    skipped — without the setting it would apply to one-time purchases too;
 //  - first retry: without recurringCycleLimit only;
-//  - then without the two booleans, only when they are already Shopify's
-//    defaults (one-time true, subscription false), so dropping them changes
-//    nothing about who gets the discount.
-// → { skip: reason } | { inputs: [input, ...] } (in order; may be empty)
+//  - then without the two booleans, when they are already Shopify's defaults
+//    (one-time true, subscription false), so dropping them changes nothing;
+//  - or, last, when it applies to both one-time purchases and subscriptions:
+//    without them, so it applies to one-time purchases only (a store without
+//    subscriptions has nothing else to apply it to) — narrower, never wider.
+// → { skip: reason } | { inputs: [input, ...], warnings: [text, ...] }
+//   (in order, warnings[i] goes with inputs[i]; may be empty)
+export const SUB_WARN_CYCLE = "this store didn't accept its limit on recurring payments, so it applies to every recurring payment";
+export const SUB_WARN_DEFAULTS =
+  "this store didn't accept its subscription settings; they were Shopify's defaults (one-time purchases only), so it applies the same way";
+export const SUB_WARN_ONE_TIME = "applies to one-time purchases only; this store has no subscriptions";
+
 export function subscriptionRetryInputs(input) {
   const gets = input?.customerGets || {};
   const pick = (k) => (typeof gets[k] === "boolean" ? gets[k] : typeof input?.[k] === "boolean" ? input[k] : undefined);
@@ -118,6 +154,7 @@ export function subscriptionRetryInputs(input) {
     return { skip: "it applies only to subscriptions and this store didn't accept its subscription settings — recreate it by hand" };
   }
   const inputs = [];
+  const warnings = [];
   const hasCycle = (o) => o && "recurringCycleLimit" in o;
   if (hasCycle(input) || hasCycle(input?.customerGets)) {
     const out = { ...input };
@@ -127,12 +164,22 @@ export function subscriptionRetryInputs(input) {
       delete out.customerGets.recurringCycleLimit;
     }
     inputs.push(out);
+    warnings.push(SUB_WARN_CYCLE);
   }
   if ((oneTime !== undefined || subscription !== undefined) && subscription !== true) {
     const plain = withoutSubscriptionFields(input);
-    if (plain) inputs.push(plain);
+    if (plain) {
+      inputs.push(plain);
+      warnings.push(SUB_WARN_DEFAULTS);
+    }
+  } else if (oneTime === true && subscription === true) {
+    const plain = withoutSubscriptionFields(input);
+    if (plain) {
+      inputs.push(plain);
+      warnings.push(SUB_WARN_ONE_TIME);
+    }
   }
-  return { inputs };
+  return { inputs, warnings };
 }
 
 // The same input without its subscription settings, or null when it has none.

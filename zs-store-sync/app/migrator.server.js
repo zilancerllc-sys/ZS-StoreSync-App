@@ -25,7 +25,7 @@ import {
 import { completeProduct, mediaInputs, chunk, MAX_VARIANTS } from "./lib/product-paging.js";
 import { variantSellingFields } from "./lib/variant-selling.js";
 import { exactSkuHit } from "./lib/sku-match.js";
-import { pageRest } from "./lib/paging.js";
+import { pageRest, loadOnce } from "./lib/paging.js";
 import { classifyGqlError, TRANSIENT_RETRIES, transientDelayMs, isMutation, isSafeToResendMutation } from "./lib/gql-errors.js";
 import { orderCreateInput, orderFallbackInput, draftOrderInput } from "./lib/order-input.js";
 import { customerCreateFields, customerUpdateFields, consentOptOuts } from "./lib/customer-input.js";
@@ -47,10 +47,13 @@ import {
   contextGuard,
   topUpAllowed,
   codesNeedChecking,
+  newestSourceCodes,
+  newCodesMissing,
   existingCodeCandidates,
   subscriptionGets,
   subscriptionRetryInputs,
 } from "./lib/discount-context.js";
+import { giftCardNote, giftCardMark } from "./lib/gift-card-note.js";
 import { pickUploadSource, mediaKey, mediaToAdd, variantMediaPlan, pairAddedMedia } from "./lib/media-plan.js";
 import { mediaFailures, mediaTimeouts, mediaFailureKey } from "./lib/media-failures.js";
 import { isTimeoutTransferError, TIMEOUTS_BEFORE_FAILURE } from "./lib/transfer-slots.js";
@@ -79,6 +82,7 @@ import {
   menuSnapshot,
   metafieldBefore,
   collectionImageNeeded,
+  redirectUnchanged,
 } from "./lib/backup-core.js";
 import {
   migrateLocations,
@@ -3470,17 +3474,21 @@ const Q_CREATED_TAGS = `#graphql
       ... on DraftOrder { id tags }
     }
   }`;
+// Kept for the run only once every read worked (lib/paging.js loadOnce): a
+// partly read list would let a recent copy through as "not copied". A failed
+// read is tried once more by the next order; an error means "couldn't check".
 async function recentCreatedTags(ctx, type) {
   ctx._recentTags ??= new Map();
-  if (ctx._recentTags.has(type)) return ctx._recentTags.get(type);
-  const tags = new Set();
-  ctx._recentTags.set(type, tags);
-  const gids = (await ctx.recentCreatedItems?.(type, RECENT_CREATED_MS)) || [];
-  for (const ids of chunk(gids, 250)) {
-    const d = await gql(ctx.target, Q_CREATED_TAGS, { ids });
-    for (const n of d?.nodes || []) for (const t of n?.tags || []) tags.add(t);
-  }
-  return tags;
+  ctx._recentTagFails ??= new Map();
+  return loadOnce(ctx._recentTags, ctx._recentTagFails, type, async () => {
+    const tags = new Set();
+    const gids = (await ctx.recentCreatedItems?.(type, RECENT_CREATED_MS)) || [];
+    for (const ids of chunk(gids, 250)) {
+      const d = await gql(ctx.target, Q_CREATED_TAGS, { ids });
+      for (const n of d?.nodes || []) for (const t of n?.tags || []) tags.add(t);
+    }
+    return tags;
+  });
 }
 
 async function alreadyCopied(ctx, o, { tagPrefix, query, root }) {
@@ -4086,7 +4094,14 @@ async function migrateRedirects(ctx) {
         await sleep(120);
         continue;
       }
-      if (ctx.backup && existingRedirect.target !== r.target) {
+      // already pointing where the source's does: nothing to send
+      if (redirectUnchanged(existingRedirect, r)) {
+        counters.skipped++;
+        onLog(`↪︎ Skipped (unchanged): ${r.path}`);
+        await sleep(120);
+        continue;
+      }
+      if (ctx.backup) {
         await ctx.backup.raw("redirect", existingRedirect.id, r.path, { path: existingRedirect.path, target: existingRedirect.target });
       }
       try {
@@ -4262,7 +4277,7 @@ const Q_TARGET_ARTICLE = `#graphql
     blog(id: $id) {
       articles(first: 100, after: $cursor) {
         pageInfo { hasNextPage endCursor }
-        edges { node { id handle } }
+        edges { node { id handle image { url altText } } }
       }
     }
   }`;
@@ -4351,6 +4366,7 @@ async function migrateBlogPosts(ctx) {
 
     // map existing target articles by handle (for sync updates)
     const targetArticles = {};
+    const targetArticleImages = {}; // handle → { url, altText } | null
     try {
       let acur = null;
       do {
@@ -4359,8 +4375,10 @@ async function migrateBlogPosts(ctx) {
           cursor: acur,
         });
         const aconn = ad?.blog?.articles;
-        for (const e of aconn?.edges ?? [])
+        for (const e of aconn?.edges ?? []) {
           targetArticles[e.node.handle] = e.node.id;
+          targetArticleImages[e.node.handle] = e.node.image || null;
+        }
         acur = aconn?.pageInfo?.hasNextPage ? aconn.pageInfo.endCursor : null;
         if (acur) await sleep(200);
       } while (acur);
@@ -4401,6 +4419,14 @@ async function migrateBlogPosts(ctx) {
           // articleUpdate doesn't take blogId; drop it from the payload
           const articleNoBlog = { ...article };
           delete articleNoBlog.blogId;
+          // the featured image is sent only when its file or alt text differs
+          // from this store's (re-sending the same file stores a new copy)
+          if (
+            articleNoBlog.image &&
+            !collectionImageNeeded({ src: a.image?.url, altText: a.image?.altText }, targetArticleImages[a.handle])
+          ) {
+            delete articleNoBlog.image;
+          }
           if (ctx.backup) await ctx.backup.article(existingArticleId, a.title, articleNoBlog);
           let upd = await gql(target, M_ARTICLE_UPDATE, {
             id: existingArticleId,
@@ -5049,6 +5075,34 @@ const M_SEGMENT_CREATE = `#graphql
     }
   }`;
 
+const M_SEGMENT_DELETE = `#graphql
+  mutation SegmentDelete($id: ID!) {
+    segmentDelete(id: $id) {
+      deletedSegmentId
+      userErrors { field message }
+    }
+  }`;
+
+// Segments made for a discount that then wasn't created (skipped, exists,
+// failed) are removed again, so a run doesn't leave unused segments behind.
+// One that can't be removed stays recorded for Undo, and the log says so.
+async function dropUnusedSegments(ctx) {
+  const made = ctx._discountSegments || [];
+  ctx._discountSegments = null;
+  for (const { id, name } of made) {
+    if (id === "dry-run-segment") continue;
+    ctx._targetSegments?.delete(String(name).trim().toLowerCase());
+    try {
+      const r = await gql(ctx.target, M_SEGMENT_DELETE, { id });
+      const errs = r?.segmentDelete?.userErrors;
+      if (errs?.length) throw new Error(errText(errs));
+      ctx.onLog(`  − Customer segment removed again (its discount wasn't created): ${name}`);
+    } catch (err) {
+      ctx.onLog(`  ⚠ Segment "${name}" was made for a discount that wasn't created and couldn't be removed (${String(err.message).slice(0, 80)}) — Undo removes it`);
+    }
+  }
+}
+
 // A segment a discount is limited to, made on this store from the source's
 // name and filter. A filter naming one store's own records by id (products
 // bought, a company…) would mean something else here, so it isn't copied.
@@ -5075,6 +5129,7 @@ async function createSegmentLike(ctx, sg) {
     }
     ctx._targetSegments.set(name.toLowerCase(), id);
     ctx.record(id); // for Undo (no quota); removed after the discount that uses it
+    ctx._discountSegments?.push({ id, name }); // dropped again if the discount isn't made
     ctx.onLog(`  + Customer segment created: ${name}`);
     return id;
   } catch (err) {
@@ -5387,6 +5442,20 @@ const Q_DISCOUNT_CODES_PAGE = `#graphql
     }
   }`;
 
+// This store's newest codes of a discount (one page, newest first), to see
+// whether codes added on the source since the copy are here.
+const Q_NEWEST_DISCOUNT_CODES = `#graphql
+  query NewestDiscountCodes($id: ID!) {
+    codeDiscountNode(id: $id) {
+      codeDiscount {
+        __typename
+        ... on DiscountCodeBasic { codes(first: 250, reverse: true) { edges { node { code } } } }
+        ... on DiscountCodeBxgy { codes(first: 250, reverse: true) { edges { node { code } } } }
+        ... on DiscountCodeFreeShipping { codes(first: 250, reverse: true) { edges { node { code } } } }
+      }
+    }
+  }`;
+
 const Q_TARGET_DISCOUNT_BY_CODE = `#graphql
   query TargetDiscountByCode($code: String!) {
     codeDiscountNodeByCode(code: $code) {
@@ -5448,9 +5517,30 @@ async function readRedeemCodes(ctx, admin, nodeId) {
 async function sourceUsableCodes(ctx, nodeId, d) {
   ctx._usableCodes ||= new Map();
   if (!ctx._usableCodes.has(nodeId)) {
-    ctx._usableCodes.set(nodeId, usableCodes(await readRedeemCodes(ctx, ctx.source, nodeId), d.usageLimit));
+    const nodes = await readRedeemCodes(ctx, ctx.source, nodeId);
+    ctx._usableCodes.set(nodeId, {
+      ...usableCodes(nodes, d.usageLimit),
+      newest: newestSourceCodes(nodes, d.usageLimit),
+    });
   }
   return ctx._usableCodes.get(nodeId);
+}
+
+// May our copy lack some of the source's usable codes? Its code count is
+// compared first; when that looks complete, the source's newest codes are
+// compared with one page of the copy's newest codes, so codes added on the
+// source since are found without paging every code (lib/discount-context.js).
+// A page that can't be read counts as "may lack".
+async function copyMayLackCodes(ctx, sourceNodeId, targetNodeId, d, targetCount) {
+  const { codes, newest } = await sourceUsableCodes(ctx, sourceNodeId, d);
+  if (codesNeedChecking(targetCount, codes.length)) return true;
+  try {
+    const r = await gql(ctx.target, Q_NEWEST_DISCOUNT_CODES, { id: targetNodeId });
+    const have = (r?.codeDiscountNode?.codeDiscount?.codes?.edges || []).map((e) => e?.node?.code).filter(Boolean);
+    return codesNeedChecking(targetCount, codes.length, newCodesMissing(newest, have));
+  } catch {
+    return true;
+  }
 }
 
 // A code discount with many codes (bulk-generated single-use codes) is made
@@ -5471,7 +5561,7 @@ function logAddedCodes(ctx, title, codes) {
 async function copyRedeemCodes(ctx, sourceNodeId, targetNodeId, d, primary, { existing = false, targetCount = null } = {}) {
   try {
     const { codes, used } = await sourceUsableCodes(ctx, sourceNodeId, d);
-    if (existing && !codesNeedChecking(targetCount, codes.length)) return 0;
+    if (existing && !(await copyMayLackCodes(ctx, sourceNodeId, targetNodeId, d, targetCount))) return 0;
     const have = existing ? (await readRedeemCodes(ctx, ctx.target, targetNodeId)).map((n) => n.code) : [primary];
     const batches = missingCodeBatches(codes, have);
     // (only reached in a sync — topUpAllowed — never in a dry run)
@@ -5543,6 +5633,10 @@ async function migrateDiscounts(ctx) {
       continue;
     }
     const [mutation, argName, root, label] = spec;
+    // segments made while building this discount (createSegmentLike); removed
+    // again below when the discount isn't created
+    ctx._discountSegments = [];
+    let made = false;
     try {
       // "used up" and "already here" are checked first, so a discount that is
       // skipped anyway never creates a segment; then the input is built, so a
@@ -5582,10 +5676,10 @@ async function migrateDiscounts(ctx) {
               onLog(`  ↪︎ ${d.title}: the discount holding its code on this store${found.title ? ` ("${found.title}")` : ""} isn't StoreSync's copy, so no codes were added to it`);
             } else if (
               topUpAllowed({ mode: "sync", createdByUs: ours, existingTitle: found.title, sourceTitle: d.title }) &&
-              codesNeedChecking(found.codesCount, usable.length)
+              (await copyMayLackCodes(ctx, n.id, found.id, d, found.codesCount))
             ) {
               // a copy or dry run never tops codes up; say what a sync would do
-              onLog(`  ↪︎ ${d.title}: this store's copy has ${found.codesCount ?? "fewer"} of ${usable.length} usable codes — codes are only topped up by a sync`);
+              onLog(`  ↪︎ ${d.title}: this store's copy (${found.codesCount ?? "?"} codes) may lack some of the source's ${usable.length} usable codes — codes are only topped up by a sync`);
             }
           }
           if (added) counters.updated++;
@@ -5621,17 +5715,11 @@ async function migrateDiscounts(ctx) {
           onLog(`↪︎ Skipped: ${d.title} — ${retry.skip}`);
           continue;
         }
-        const hadCycle = "recurringCycleLimit" in built.input || "recurringCycleLimit" in (built.input.customerGets || {});
         for (const [i, input] of retry.inputs.entries()) {
           data = await gql(target, mutation, { [argName]: input });
           errs = data?.[root]?.userErrors;
           if (!errs?.length) {
-            built.warning = [
-              built.warning,
-              i === 0 && hadCycle
-                ? "this store didn't accept its limit on recurring payments, so it applies to every recurring payment"
-                : "this store didn't accept its subscription settings; they were Shopify's defaults (one-time purchases only), so it applies the same way",
-            ].filter(Boolean).join("; ");
+            built.warning = [built.warning, retry.warnings[i]].filter(Boolean).join("; ");
             break;
           }
           if (!/subscription|recurring|selling plan/i.test(errText(errs))) break;
@@ -5644,6 +5732,7 @@ async function migrateDiscounts(ctx) {
         counters.failed++;
         onLog(`✕ Failed: ${d.title} — ${errText(errs)}`);
       } else {
+        made = true;
         counters.created++;
         consume(data?.[root]?.codeDiscountNode?.id || data?.[root]?.automaticDiscountNode?.id);
         if (kind.startsWith("DiscountAutomatic")) autoTitles.add(d.title);
@@ -5659,6 +5748,9 @@ async function migrateDiscounts(ctx) {
       onLog(
         `✕ Discount error: ${d?.title || "?"} — ${String(err.message).slice(0, 120)}`,
       );
+    } finally {
+      if (!made && ctx._discountSegments?.length) await dropUnusedSegments(ctx);
+      ctx._discountSegments = null;
     }
     await sleep(220);
   }
@@ -5704,7 +5796,6 @@ const M_GIFT_CARD_CREATE = `#graphql
     }
   }`;
 
-const GC_MARK = /\[zss-gc-(\d+)\]/;
 
 async function migrateGiftCards(ctx) {
   const { source, target, onLog, counters, consume } = ctx;
@@ -5714,8 +5805,8 @@ async function migrateGiftCards(ctx) {
     cards = await fetchAll(source, Q_GIFT_CARDS, "giftCards", {}, (n) => onLog(`Fetched ${n} gift cards…`));
     copied = new Set();
     for (const g of await fetchAll(target, Q_TARGET_GIFT_CARD_NOTES, "giftCards")) {
-      const m = GC_MARK.exec(g.note || "");
-      if (m) copied.add(m[1]);
+      const m = giftCardMark(g.note);
+      if (m) copied.add(m);
     }
   } catch (err) {
     if (NEEDS_PERMISSION.test(err.message)) {
@@ -5769,7 +5860,7 @@ async function migrateGiftCards(ctx) {
       ...(ctx._targetCurrency
         ? { initialAmount: { amount: String(g.balance.amount), currencyCode: ctx._targetCurrency } }
         : { initialValue: String(g.balance.amount) }),
-      note: `${g.note ? `${g.note} ` : ""}[zss-gc-${sid}] Copied by ZS StoreSync from gift card …${g.lastCharacters}`.slice(0, 5000),
+      note: giftCardNote(sid, g.lastCharacters, g.note),
     };
     if (g.expiresOn) input.expiresOn = g.expiresOn;
     const email = g.customer?.defaultEmailAddress?.emailAddress;

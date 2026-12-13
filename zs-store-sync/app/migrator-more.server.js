@@ -1842,13 +1842,33 @@ export async function migrateSellingPlans(ctx) {
       made++;
       ctx.consume(id);
       have.add(groupKey(g));
-      for (let i = 250; i < productIds.length; i += 250) {
-        await mutate(ctx, M_SPG_ADD_PRODUCTS, { id, productIds: productIds.slice(i, i + 250) }, "sellingPlanGroupAddProducts");
+      // the rest, 250 per call; a refused or failed batch is logged and the
+      // ✓ line counts only what was attached
+      const addRest = async (ids, mutation, arg, root, what) => {
+        let left = 0;
+        for (let i = 250; i < ids.length; i += 250) {
+          const batch = ids.slice(i, i + 250);
+          try {
+            const { errs: bErrs } = await mutate(ctx, mutation, { id, [arg]: batch }, root);
+            if (bErrs.length) {
+              left += batch.length;
+              onLog(`  ⚠ ${g.name}: ${batch.length} ${what} not attached — ${errText(bErrs)}`);
+            }
+          } catch (err) {
+            left += batch.length;
+            onLog(`  ⚠ ${g.name}: ${batch.length} ${what} not attached — ${short(err)}`);
+          }
+        }
+        return left;
+      };
+      const productsLeft = await addRest(productIds, M_SPG_ADD_PRODUCTS, "productIds", "sellingPlanGroupAddProducts", "product(s)");
+      const variantsLeft = await addRest(variantIds, M_SPG_ADD_VARIANTS, "productVariantIds", "sellingPlanGroupAddProductVariants", "variant(s)");
+      const pAttached = productIds.length - productsLeft;
+      const vAttached = variantIds.length - variantsLeft;
+      onLog(`✓ ${g.name}: ${nodes(sg.sellingPlans).length} plan(s), ${pAttached} product(s)${vAttached ? `, ${vAttached} variant(s)` : ""}`);
+      if (productsLeft || variantsLeft) {
+        onLog(`  ⚠ ${g.name}: ${productsLeft + variantsLeft} product(s)/variant(s) not attached — add them to this plan in Shopify admin`);
       }
-      for (let i = 250; i < variantIds.length; i += 250) {
-        await mutate(ctx, M_SPG_ADD_VARIANTS, { id, productVariantIds: variantIds.slice(i, i + 250) }, "sellingPlanGroupAddProductVariants");
-      }
-      onLog(`✓ ${g.name}: ${nodes(sg.sellingPlans).length} plan(s), ${productIds.length} product(s)${variantIds.length ? `, ${variantIds.length} variant(s)` : ""}`);
       if (missing) onLog(`  ⚠ ${missing} product(s)/variant(s) aren't on this store — copy Products first`);
     } catch (err) {
       counters.failed++;

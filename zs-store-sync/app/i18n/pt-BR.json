@@ -877,5 +877,6 @@
   "Shopify Email campaigns": "Campanhas do Shopify Email",
   "Campaigns, templates and automations in Shopify Email are not open to apps. Create them again here; customers' email consent is copied.": "Campanhas, modelos e automações do Shopify Email não estão abertos a apps. Crie-os de novo aqui; o consentimento de e-mail dos clientes é copiado.",
   "Inbox chats": "Conversas do Inbox",
-  "Customer chats in Shopify Inbox stay on the original store.": "As conversas com clientes no Shopify Inbox ficam na loja original."
+  "Customer chats in Shopify Inbox stay on the original store.": "As conversas com clientes no Shopify Inbox ficam na loja original.",
+  "Instant sync can't be turned on: through your other stores' instant sync, changes would come back to this store and be copied around forever. Turn instant sync off on one store in that loop first.": "Não é possível ativar a sincronização instantânea: pela sincronização instantânea das suas outras lojas, as alterações voltariam para esta loja e seriam copiadas sem fim. Desative-a primeiro em uma loja desse ciclo."
 }

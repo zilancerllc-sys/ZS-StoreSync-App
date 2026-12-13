@@ -877,5 +877,6 @@
   "Shopify Email campaigns": "Shopify-Email-Kampagnen",
   "Campaigns, templates and automations in Shopify Email are not open to apps. Create them again here; customers' email consent is copied.": "Kampagnen, Vorlagen und Automatisierungen in Shopify Email sind für Apps nicht zugänglich. Erstelle sie hier neu; die E-Mail-Einwilligung der Kunden wird kopiert.",
   "Inbox chats": "Inbox-Chats",
-  "Customer chats in Shopify Inbox stay on the original store.": "Kundenchats in Shopify Inbox bleiben im ursprünglichen Shop."
+  "Customer chats in Shopify Inbox stay on the original store.": "Kundenchats in Shopify Inbox bleiben im ursprünglichen Shop.",
+  "Instant sync can't be turned on: through your other stores' instant sync, changes would come back to this store and be copied around forever. Turn instant sync off on one store in that loop first.": "Die Sofort-Synchronisierung kann nicht aktiviert werden: Über die Sofort-Synchronisierung deiner anderen Shops kämen Änderungen zu diesem Shop zurück und würden endlos weiterkopiert. Deaktiviere sie zuerst in einem Shop dieser Schleife."
 }

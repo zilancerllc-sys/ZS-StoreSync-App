@@ -10,6 +10,7 @@ import db from "./db.server";
 import { getUsage, filterAllowedTypes } from "./credits.server";
 import { planAllowsSchedule } from "./schedule-config";
 import { getActiveJob, startMigrationJob } from "./jobs.server";
+import { instantSyncCycle } from "./lib/instant-sync-graph.js";
 
 const SETTLE_MS = 45 * 1000;
 const BATCH = 50;
@@ -31,6 +32,9 @@ export async function queueProductChange(sourceShop, productId) {
   });
 }
 
+export const LOOP_ERROR =
+  "Instant sync can't be turned on: through your other stores' instant sync, changes would come back to this store and be copied around forever. Turn instant sync off on one store in that loop first.";
+
 // Returns { error } (shown through t()) or null.
 export async function setInstantSync(ownerShop, sourceShop, enabled) {
   if (enabled) {
@@ -44,6 +48,14 @@ export async function setInstantSync(ownerShop, sourceShop, enabled) {
     });
     if (reverse) {
       return { error: "Instant sync is already on in the other direction. Turn it off on that store first." };
+    }
+    // a longer loop through other stores (A→B→C→A) would do the same
+    const edges = await db.storeConnection.findMany({
+      where: { instantSync: true },
+      select: { ownerShop: true, sourceShop: true },
+    });
+    if (instantSyncCycle(edges, ownerShop, sourceShop)) {
+      return { error: LOOP_ERROR };
     }
   }
   await db.storeConnection.updateMany({

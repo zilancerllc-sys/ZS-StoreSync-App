@@ -212,6 +212,13 @@ export function collectionImageNeeded(sourceImage, targetImage) {
   return norm(sourceImage.altText) !== norm(targetImage.altText);
 }
 
+// A sync leaves a redirect alone when this store's one for the same path
+// already points where the source's does. existing/source: { path, target }
+export function redirectUnchanged(existing, source) {
+  if (!existing || !source) return false;
+  return norm(existing.target).trim() === norm(source.target).trim();
+}
+
 // newStatusConditions: the source's product-status conditions
 // (statusConditionsFromSources), or undefined when not known.
 // opts.metaobjectIds: Map(source metaobject gid → this store's gid) for rules.

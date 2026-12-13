@@ -34,11 +34,13 @@ test("first retry drops only recurringCycleLimit; booleans only when they are th
   };
   const r = subscriptionRetryInputs(both);
   assert.equal(r.skip, undefined);
-  assert.equal(r.inputs.length, 1); // subscription true: booleans are never dropped
+  // without the cycle limit first; last, one-time purchases only (round 6)
+  assert.equal(r.inputs.length, 2);
   assert.deepEqual(r.inputs[0], {
     title: "Both",
     customerGets: { value: { percentage: 0.1 }, appliesOnSubscription: true, appliesOnOneTimePurchase: true },
   });
+  assert.deepEqual(r.inputs[1], { title: "Both", customerGets: { value: { percentage: 0.1 } } });
   assert.equal(both.recurringCycleLimit, 3); // not changed in place
 
   const defaults = {
@@ -58,7 +60,7 @@ test("first retry drops only recurringCycleLimit; booleans only when they are th
   assert.deepEqual(noCycle.inputs[0], { customerGets: { value: {} } });
 
   // nothing subscription-related: nothing to retry
-  assert.deepEqual(subscriptionRetryInputs({ title: "x", customerGets: { value: {} } }), { inputs: [] });
+  assert.deepEqual(subscriptionRetryInputs({ title: "x", customerGets: { value: {} } }), { inputs: [], warnings: [] });
 });
 
 // ── L1: codes paged only when the copy may lack some ────────────────────────
