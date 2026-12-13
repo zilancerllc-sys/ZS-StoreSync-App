@@ -43,12 +43,15 @@ export async function completeProduct(product, fetchPage) {
   return extra;
 }
 
-// Split product media into what can be copied by URL and what can't.
+// Split product media into what can be copied by URL and what has to be
+// uploaded again.
 //  - images (MediaImage) and YouTube/Vimeo links (ExternalVideo) copy by URL
-//  - Shopify-hosted videos and 3D models have to be uploaded again by hand:
-//    Shopify refuses another store's CDN URL for them
+//  - Shopify-hosted videos and 3D models: Shopify refuses another store's CDN
+//    URL for them, so they are downloaded and re-uploaded (`upload`, see
+//    app/media-transfer.server.js); `manual` counts them for the log
 export function mediaInputs(product) {
   const copy = [];
+  const upload = [];
   const manual = { videos: 0, models: 0 };
   for (const e of product.media?.edges || []) {
     const m = e.node || {};
@@ -60,11 +63,13 @@ export function mediaInputs(product) {
       if (m.originUrl) copy.push({ originalSource: m.originUrl, alt, mediaContentType: "EXTERNAL_VIDEO" });
     } else if (m.mediaContentType === "VIDEO") {
       manual.videos++;
+      upload.push(m);
     } else if (m.mediaContentType === "MODEL_3D") {
       manual.models++;
+      upload.push(m);
     }
   }
-  return { copy, manual };
+  return { copy, manual, upload };
 }
 
 export function chunk(list, size) {

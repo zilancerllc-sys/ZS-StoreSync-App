@@ -40,6 +40,8 @@ import {
   shippingDestinationInput,
   bxgyEffectInput,
 } from "./lib/discount-codes.js";
+import { pickUploadSource, mediaKey, missingMedia, variantMediaPlan } from "./lib/media-plan.js";
+import { rehostMedia } from "./media-transfer.server.js";
 import { channelPlan } from "./lib/channel-mirror.js";
 import {
   isCustomizationFile,
@@ -353,16 +355,27 @@ const VARIANT_FIELDS = `
   inventoryQuantity
   inventoryItem { tracked requiresShipping countryCodeOfOrigin harmonizedSystemCode unitCost { amount } measurement { weight { value unit } } }
   selectedOptions { name value }
+  media(first: 1) { edges { node { ... on MediaImage { image { url } } } } }
   metafields(first: 50) { pageInfo { hasNextPage } edges { node { namespace key value type } } }`;
 const MEDIA_FIELDS = `
   mediaContentType alt
   ... on MediaImage { image { url } }
-  ... on ExternalVideo { originUrl }`;
+  ... on ExternalVideo { originUrl }
+  ... on Video {
+    filename
+    originalSource { url fileSize mimeType format }
+    sources { url fileSize mimeType format }
+  }
+  ... on Model3d {
+    filename
+    originalSource { url filesize mimeType format }
+    sources { url filesize mimeType format }
+  }`;
 const METAFIELD_FIELDS = `namespace key value type`;
 
 const Q_PRODUCTS = `#graphql
   query Products($cursor: String, $query: String) {
-    products(first: 25, after: $cursor, query: $query) {
+    products(first: 20, after: $cursor, query: $query) {
       pageInfo { hasNextPage endCursor }
       edges { node {
         id title handle descriptionHtml vendor productType tags status templateSuffix
@@ -792,14 +805,125 @@ const M_PRODUCT_ADD_MEDIA = `#graphql
   }`;
 const MEDIA_BATCH = 50;
 
-function logManualMedia(ctx, title, manual) {
-  const parts = [];
-  if (manual.videos) parts.push(`${manual.videos} video${manual.videos === 1 ? "" : "s"}`);
-  if (manual.models) parts.push(`${manual.models} 3D model${manual.models === 1 ? "" : "s"}`);
-  if (parts.length) {
-    ctx.onLog(
-      `  ⚠ ${title}: ${parts.join(" and ")} not copied — Shopify doesn't let apps copy uploaded videos or 3D models between stores. Upload them again on this store's product page.`,
-    );
+// Shopify-hosted videos and 3D models: downloaded from the source and uploaded
+// to this store (app/media-transfer.server.js), then added to the product.
+// One that can't be copied is skipped with the reason; the product stays.
+async function uploadProductMedia(ctx, productId, title, uploads) {
+  let added = 0;
+  for (const m of uploads || []) {
+    const kind = m.mediaContentType === "MODEL_3D" ? "3D model" : "video";
+    const src = pickUploadSource(m);
+    const name = m.filename || kind;
+    if (src.skip) {
+      ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not copied — ${src.skip}. Upload it again on this store's product page.`);
+      continue;
+    }
+    const up = await rehostMedia(gql, ctx.target, src);
+    if (up.error) {
+      ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not copied — ${up.error}. Upload it again on this store's product page.`);
+      continue;
+    }
+    try {
+      const md = await gql(ctx.target, M_PRODUCT_ADD_MEDIA, {
+        product: { id: productId },
+        media: [{ originalSource: up.resourceUrl, alt: m.alt || "", mediaContentType: src.resource }],
+      });
+      const errs = md?.productUpdate?.userErrors;
+      if (errs?.length) {
+        ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not added — ${errText(errs)}`);
+      } else {
+        added++;
+      }
+    } catch (err) {
+      ctx.onLog(`  ⚠ ${title}: ${kind} ${name} not added — ${String(err.message).slice(0, 100)}`);
+    }
+    await sleep(250);
+  }
+  if (added) ctx.onLog(`  + ${added} video/3D file${added === 1 ? "" : "s"} uploaded to ${title} (Shopify finishes processing them in the background)`);
+}
+
+const Q_TARGET_PRODUCT_MEDIA = `#graphql
+  query TargetProductMedia($id: ID!) {
+    product(id: $id) {
+      media(first: 250) { edges { node {
+        id status mediaContentType
+        ... on MediaImage { image { url } }
+        ... on ExternalVideo { originUrl }
+        ... on Video { filename }
+        ... on Model3d { filename }
+      } } }
+      variants(first: 250) { edges { node {
+        id sku title
+        selectedOptions { name value }
+        media(first: 1) { edges { node { id } } }
+      } } }
+    }
+  }`;
+
+const M_VARIANT_APPEND_MEDIA = `#graphql
+  mutation VariantAppendMedia($productId: ID!, $variantMedia: [ProductVariantAppendMediaInput!]!) {
+    productVariantAppendMedia(productId: $productId, variantMedia: $variantMedia) {
+      userErrors { field message }
+    }
+  }`;
+
+// Each variant shows the same image as on the source store
+// (lib/media-plan.js variantMediaPlan). Shopify only attaches media that has
+// finished processing, so a fresh copy is waited for briefly.
+async function linkVariantMedia(ctx, productId, sourceProduct) {
+  const sourceVariants = (sourceProduct.variants?.edges || []).map((e) => ({
+    ...e.node,
+    imageKey: mediaKey(e.node.media?.edges?.[0]?.node),
+  }));
+  if (!sourceVariants.some((v) => v.imageKey)) return;
+  try {
+    let plan = [];
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const d = await gql(ctx.target, Q_TARGET_PRODUCT_MEDIA, { id: productId });
+      const media = (d?.product?.media?.edges || []).map((e) => e.node);
+      const ready = media.filter((m) => m.status === "READY").map((m) => ({ id: m.id, key: mediaKey(m) }));
+      const targetVariants = (d?.product?.variants?.edges || []).map((e) => ({
+        ...e.node,
+        hasMedia: !!e.node.media?.edges?.length,
+      }));
+      const all = media.map((m) => ({ id: m.id, key: mediaKey(m) }));
+      const wanted = variantMediaPlan(sourceVariants, targetVariants, all);
+      plan = variantMediaPlan(sourceVariants, targetVariants, ready);
+      if (plan.length >= wanted.length) break;
+      await sleep(2000);
+    }
+    if (!plan.length) return;
+    const r = await gql(ctx.target, M_VARIANT_APPEND_MEDIA, { productId, variantMedia: plan });
+    const errs = r?.productVariantAppendMedia?.userErrors;
+    if (errs?.length) {
+      ctx.onLog(`  ⚠ ${sourceProduct.title}: variant images not linked — ${errText(errs)}`);
+    } else {
+      ctx.onLog(`  + ${plan.length} variant image${plan.length === 1 ? "" : "s"} linked`);
+    }
+  } catch (err) {
+    ctx.onLog(`  ⚠ ${sourceProduct.title}: variant images not linked — ${String(err.message).slice(0, 100)}`);
+  }
+}
+
+// Sync of an existing product: add the source media this product lacks
+// (compared by file name), never removing or reordering what is there.
+async function addMissingMedia(ctx, productId, p) {
+  try {
+    const d = await gql(ctx.target, Q_TARGET_PRODUCT_MEDIA, { id: productId });
+    const have = (d?.product?.media?.edges || []).map((e) => e.node);
+    const missing = missingMedia((p.media?.edges || []).map((e) => e.node), have);
+    if (!missing.length) return;
+    const { copy, upload } = mediaInputs({ media: { edges: missing.map((node) => ({ node })) } });
+    for (const batch of chunk(copy, MEDIA_BATCH)) {
+      const md = await gql(ctx.target, M_PRODUCT_ADD_MEDIA, { product: { id: productId }, media: batch });
+      const errs = md?.productUpdate?.userErrors;
+      if (errs?.length) ctx.onLog(`  ⚠ Some images not added to ${p.title} — ${errText(errs)}`);
+      await sleep(250);
+    }
+    if (copy.length) ctx.onLog(`  + ${copy.length} missing image${copy.length === 1 ? "" : "s"}/video link${copy.length === 1 ? "" : "s"} added to ${p.title}`);
+    await uploadProductMedia(ctx, productId, p.title, upload);
+  } catch (err) {
+    ctx.onLog(`  ⚠ ${p.title}: media not checked — ${String(err.message).slice(0, 100)}`);
   }
 }
 
@@ -898,7 +1022,7 @@ async function migrateProducts(ctx) {
       }));
     }
 
-    const { copy: media, manual } = mediaInputs(p);
+    const { copy: media, upload } = mediaInputs(p);
 
     // EXISTING item: sync mode updates it (overwrite), migrate mode skips it.
     if (existing) {
@@ -955,6 +1079,9 @@ async function migrateProducts(ctx) {
       // Variants are synced independently of the product update: a metafield or
       // core-field problem above must not silently skip them.
       await syncVariants(ctx, existing.id, p);
+      // media the source has and this product lacks, then variant images
+      await addMissingMedia(ctx, existing.id, p);
+      await linkVariantMedia(ctx, existing.id, p);
       await sleep(200);
       continue;
     }
@@ -1006,7 +1133,7 @@ async function migrateProducts(ctx) {
         }
         onLog(`  + all ${media.length} images and video links added to ${p.title}`);
       }
-      logManualMedia(ctx, p.title, manual);
+      if (newProduct?.id) await uploadProductMedia(ctx, newProduct.id, p.title, upload);
 
       // recreate variants with price / SKU / barcode
       if (newProduct?.id && sourceVariants.length) {
@@ -1050,6 +1177,9 @@ async function migrateProducts(ctx) {
           );
         }
       }
+
+      // each variant gets its image, as on the source
+      if (newProduct?.id) await linkVariantMedia(ctx, newProduct.id, p);
 
       // mirror the source: the same sales channels, nothing more
       if (newProduct?.id) {
@@ -1987,8 +2117,8 @@ const Q_FILES = `#graphql
         alt
         ... on MediaImage { id image { url } }
         ... on GenericFile { id url originalFileSize }
-        ... on Video { id filename sources { url format mimeType } }
-        ... on Model3d { id filename sources { url format } }
+        ... on Video { id filename sources { url format mimeType fileSize } originalSource { url format mimeType fileSize } }
+        ... on Model3d { id filename sources { url format mimeType filesize } originalSource { url format mimeType filesize } }
         ... on ExternalVideo { id originUrl }
       } }
     }
@@ -2110,21 +2240,30 @@ async function migrateFiles(ctx) {
     // Shopify accepts an IMAGE or generic FILE straight from a URL, but a
     // VIDEO or MODEL_3D has to be pushed through stagedUploadsCreate — handing
     // it another store's CDN URL is always rejected ("Invalid video url").
-    // Counting that as a failure told merchants something was broken and left
-    // clean runs sitting at "partial"; say what actually has to happen instead.
-    // EXTERNAL_VIDEO (YouTube/Vimeo) is just a link, so it still goes through.
+    // So the file is downloaded and uploaded to this store first
+    // (app/media-transfer.server.js); one too big or unreachable is skipped
+    // with the reason. EXTERNAL_VIDEO (YouTube/Vimeo) is just a link.
+    let originalSource = url;
     if (contentType === "VIDEO" || contentType === "MODEL_3D") {
-      counters.skipped++;
-      onLog(
-        `↪︎ Skipped ${contentType === "VIDEO" ? "video" : "3D model"}${key ? `: ${key}` : ""} — Shopify does not allow copying these between stores; re-upload it in the target store's Content › Files.`,
-      );
-      continue;
+      const kind = contentType === "VIDEO" ? "video" : "3D model";
+      if (!ctx.canCreate()) {
+        ctx.notCreated(`${kind}${key ? `: ${key}` : ""}`);
+        continue;
+      }
+      const src = pickUploadSource({ ...f, mediaContentType: contentType });
+      const up = src.skip ? { error: src.skip } : await rehostMedia(gql, target, src);
+      if (up.error) {
+        counters.skipped++;
+        onLog(`↪︎ Skipped ${kind}${key ? `: ${key}` : ""} — ${up.error}; upload it in this store's Content › Files.`);
+        continue;
+      }
+      originalSource = up.resourceUrl;
     }
     try {
       const data = await gql(target, M_FILE_CREATE, {
         files: [
           {
-            originalSource: url,
+            originalSource,
             alt: f.alt || "",
             contentType,
           },
