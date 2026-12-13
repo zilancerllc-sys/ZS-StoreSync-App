@@ -1,11 +1,15 @@
 import { authenticate } from "../shopify.server";
 import db from "../db.server";
-import { parseLogsJson } from "../jobs.server";
+import { parseLogsJson, failStaleJobs } from "../jobs.server";
 
 // Resource route polled by the Migrate / Sync pages for live job status.
 // Scoped to the authenticated shop — one merchant can never read another's job.
 export const loader = async ({ request, params }) => {
   const { session } = await authenticate.admin(request);
+
+  // A run whose machine went away (deploy, restart) stops heartbeating; mark
+  // it failed here too, or this screen polls a dead "running" job forever.
+  await failStaleJobs(session.shop);
 
   const job = await db.migrationJob.findFirst({
     where: { id: params.id, shop: session.shop },

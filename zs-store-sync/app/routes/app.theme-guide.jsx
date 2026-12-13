@@ -1,3 +1,4 @@
+import { networkSafeAction } from "../network-safe.js";
 import { useState } from "react";
 import { Link as RouterLink, useLoaderData, useFetcher } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
@@ -20,6 +21,9 @@ export const loader = async ({ request }) => {
     themeLeft: usage.remaining.theme || 0,
   };
 };
+
+// A dropped connection shows an inline error on the card, not a crash page.
+export const clientAction = networkSafeAction;
 
 export const action = async ({ request }) => {
   const { session } = await authenticate.admin(request);

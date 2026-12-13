@@ -1,3 +1,4 @@
+import { networkSafeAction } from "../network-safe.js";
 import { useEffect, useRef, useState } from "react";
 import { useLoaderData, useFetcher, Link as RouterLink } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
@@ -27,6 +28,9 @@ export const loader = async ({ request }) => {
     allowsOverage: usage.allowsOverage,
   };
 };
+
+// A dropped connection shows an inline error on the card, not a crash page.
+export const clientAction = networkSafeAction;
 
 export const action = async ({ request }) => {
   const { session } = await authenticate.admin(request);

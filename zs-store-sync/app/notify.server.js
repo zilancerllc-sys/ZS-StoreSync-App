@@ -149,6 +149,7 @@ export async function notifyScheduledRun({ to, shop, sourceShop, job }) {
        </p>
        <table style="width:100%;border-collapse:collapse;">
          ${statRow("Created", job.createdCount, "#8A9163")}
+         ${statRow("Updated", job.updatedCount || 0, "#8A9163")}
          ${statRow("Already up to date", job.skippedCount, "#8a7d70")}
          ${job.failedCount ? statRow("Failed", job.failedCount, "#9a3412") : ""}
        </table>`;

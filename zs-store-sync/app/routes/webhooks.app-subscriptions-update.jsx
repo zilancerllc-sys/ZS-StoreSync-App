@@ -1,6 +1,6 @@
 import { unauthenticated } from "../shopify.server";
 import { authenticateWebhook } from "../lib/webhook-auth.server";
-import { setPlan } from "../credits.server";
+import { setPlan, freezePlan } from "../credits.server";
 import db from "../db.server";
 import { isAffiliateEnabled, syncAffiliate } from "../lib/affiliate.server";
 
@@ -54,6 +54,15 @@ export const action = async ({ request }) => {
         // available; setPlan computes it from the interval otherwise.
         lockedUntil: sub?.current_period_end || undefined,
       });
+    }
+  } else if (status === "FROZEN") {
+    // Shopify couldn't collect payment. Free features until the subscription
+    // is ACTIVE again (that event runs setPlan above, which restores
+    // status "active"). Only for the subscription we actually track.
+    const gid = String(sub?.admin_graphql_api_id || "");
+    const rec = await db.subscription.findUnique({ where: { shop } });
+    if (rec && !(rec.shopifyChargeId && gid && rec.shopifyChargeId !== gid)) {
+      await freezePlan(shop);
     }
   } else if (["CANCELLED", "EXPIRED", "DECLINED"].includes(status)) {
     const gid = String(sub?.admin_graphql_api_id || "");

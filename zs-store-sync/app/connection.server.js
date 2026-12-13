@@ -40,6 +40,32 @@ export function recordCodeFailure(ownerShop, sourceShop, now = Date.now()) {
   }
 }
 
+// ─── Lookup limits ───────────────────────────────────────────────────────────
+// "Is the app installed on that store?" checks (Get Started's check, the
+// Migrate page's re-check) tell the asker whether a given shop has the app.
+// Same in-memory pattern as the code guesses above, per asking store.
+const MAX_LOOKUPS_PER_OWNER = 20;
+const lookups = new Map(); // ownerShop → timestamps
+
+function recentLookups(ownerShop, now) {
+  const list = (lookups.get(ownerShop) || []).filter((t) => now - t < WINDOW_MS);
+  if (list.length) lookups.set(ownerShop, list);
+  else lookups.delete(ownerShop);
+  return list;
+}
+
+// Minutes until the store may check again, or 0 when it may check now.
+export function lookupBlockedFor(ownerShop, now = Date.now()) {
+  const list = recentLookups(ownerShop, now);
+  return list.length >= MAX_LOOKUPS_PER_OWNER
+    ? Math.ceil((list[0] + WINDOW_MS - now) / 60000)
+    : 0;
+}
+
+export function recordLookup(ownerShop, now = Date.now()) {
+  lookups.set(ownerShop, [...recentLookups(ownerShop, now), now]);
+}
+
 // A store domain we will look up, store, and send to /auth/login. Anything
 // else was previously accepted as long as it contained a dot.
 export function isShopDomain(value) {
@@ -107,11 +133,21 @@ export async function getConnectionCode(shop) {
 // SECURITY: getVerifiedConnection trusts the stored codeVerified flag, so
 // changing the code alone left every store that had once entered it able to
 // keep migrating, syncing and instant-syncing this shop's data. Revoking
-// clears the flag and removes the pairs' schedules and queued instant syncs;
-// running jobs are asked to stop through the same cancelRequested flag the
-// History "Stop" button uses. `ownerShop` narrows it to one pairing.
+// clears the flag, turns off instant sync and live stock sync for the pairs
+// and drops their queues; running jobs are asked to stop through the same
+// cancelRequested flag the History "Stop" button uses. `ownerShop` narrows it
+// to one pairing.
+//
+// The OWNER's automatic-sync schedule is paused with a reason rather than
+// deleted: the owner didn't choose this, and the Sync page shows them why
+// (the schedule used to vanish without a word). The owner's own Disconnect
+// deletes it instead (disconnectSource below).
 // Returns the Prisma operations so callers can put them in a transaction.
-function revokeSourcePairingsOps(sourceShop, ownerShop = null) {
+export const REVOKED_SCHEDULE_REASON =
+  "Paused — the source store removed this pairing or changed its connection code. Connect it again with its current code, then save the schedule to turn it back on.";
+export const REVOKED_LIVE_SUMMARY = "Turned off — this store pairing was removed.";
+
+export function revokeSourcePairingsOps(sourceShop, ownerShop = null, { deleteSchedules = false } = {}) {
   const pair = ownerShop
     ? { sourceShop, ownerShop }
     : { sourceShop, ownerShop: { not: sourceShop } };
@@ -120,8 +156,18 @@ function revokeSourcePairingsOps(sourceShop, ownerShop = null) {
       where: pair,
       data: { codeVerified: false, instantSync: false },
     }),
-    db.syncSchedule.deleteMany({ where: pair }),
+    deleteSchedules
+      ? db.syncSchedule.deleteMany({ where: pair })
+      : db.syncSchedule.updateMany({
+          where: pair,
+          data: { enabled: false, lastError: REVOKED_SCHEDULE_REASON },
+        }),
     db.pendingProductSync.deleteMany({ where: pair }),
+    db.liveInventorySync.updateMany({
+      where: { ...pair, enabled: true },
+      data: { enabled: false, lastSummary: REVOKED_LIVE_SUMMARY },
+    }),
+    db.pendingInventorySync.deleteMany({ where: pair }),
     db.migrationJob.updateMany({
       where: {
         sourceShop,
@@ -131,6 +177,18 @@ function revokeSourcePairingsOps(sourceShop, ownerShop = null) {
       data: { cancelRequested: true },
     }),
   ];
+}
+
+// ─── The owner disconnects one of its own source stores ──────────────────────
+// Everything tied to the pair goes in one transaction: the schedule and queued
+// instant syncs are deleted, live stock sync is turned off with its queue
+// dropped, a running job from that source is asked to stop, and the pairing
+// itself is removed. Nothing is emailed: the merchant did this themselves.
+export async function disconnectSource(ownerShop, sourceShop) {
+  await db.$transaction([
+    ...revokeSourcePairingsOps(sourceShop, ownerShop, { deleteSchedules: true }),
+    db.storeConnection.deleteMany({ where: { ownerShop, sourceShop } }),
+  ]);
 }
 
 // Stores currently allowed to pull from this shop (for its Settings page).

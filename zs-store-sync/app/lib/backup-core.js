@@ -8,8 +8,11 @@
 //
 //  Only what a sync writes is kept, and only when it would actually change:
 //    product    title, handle, description, vendor, type, tags, status,
-//               template, SEO, the metafields the sync writes, and every
-//               variant's price, compare-at, SKU, barcode, weight
+//               template, SEO, category, requires-selling-plan, the metafields
+//               the sync writes, and every variant's price, compare-at, SKU,
+//               barcode, weight, taxable, oversell policy, stock tracking,
+//               requires-shipping, country of origin, HS code, cost and the
+//               variant metafields the sync writes
 //    collection title, handle, description, template, SEO, image, the
 //               metafields the sync writes, smart-collection rules
 //    page       title, handle, body, published, template, the metafields the
@@ -57,7 +60,7 @@ const sortedTags = (t) => [...(t || [])].map(String).sort().join("\u0001");
 const money = (v) => (v == null || v === "" ? "" : Number(v).toFixed(2));
 
 // target product (as read by Q_BACKUP_PRODUCT) + metafields the sync writes
-export function productSnapshot(tp, writtenMetafields) {
+export function productSnapshot(tp, writtenMetafields, variantMetafieldKeys = []) {
   return {
     title: tp.title,
     handle: tp.handle,
@@ -68,6 +71,8 @@ export function productSnapshot(tp, writtenMetafields) {
     status: tp.status,
     templateSuffix: tp.templateSuffix || null,
     seo: { title: tp.seo?.title || null, description: tp.seo?.description || null },
+    category: tp.category?.id || null,
+    requiresSellingPlan: !!tp.requiresSellingPlan,
     metafields: metafieldBefore(writtenMetafields, (tp.metafields?.edges || []).map((e) => e.node)),
     variants: (tp.variants?.edges || []).map(({ node: v }) => ({
       id: v.id,
@@ -76,8 +81,44 @@ export function productSnapshot(tp, writtenMetafields) {
       sku: v.sku || "",
       barcode: v.barcode || "",
       weight: v.inventoryItem?.measurement?.weight || null,
+      taxable: v.taxable ?? null,
+      inventoryPolicy: v.inventoryPolicy ?? null,
+      tracked: v.inventoryItem?.tracked ?? null,
+      requiresShipping: v.inventoryItem?.requiresShipping ?? null,
+      countryCodeOfOrigin: v.inventoryItem?.countryCodeOfOrigin ?? null,
+      harmonizedSystemCode: v.inventoryItem?.harmonizedSystemCode ?? null,
+      cost: v.inventoryItem?.unitCost?.amount ?? null,
+      // only the keys the sync writes on variants (variantMetafieldKeys)
+      metafields: metafieldBefore(
+        (variantMetafieldKeys || []).map((k) => ({ namespace: k.split(".")[0], key: k.split(".").slice(1).join(".") })),
+        (v.metafields?.edges || []).map((e) => e.node),
+      ),
     })),
   };
+}
+
+// The variant fields a sync sends besides price/SKU/barcode, compared one by
+// one; a field the sync doesn't send (undefined) can't change.
+const VARIANT_EXTRA = [
+  "taxable",
+  "inventoryPolicy",
+  "tracked",
+  "requiresShipping",
+  "countryCodeOfOrigin",
+  "harmonizedSystemCode",
+];
+
+function variantMatches(f, v) {
+  if (f.price !== undefined && money(f.price) !== money(v.price)) return false;
+  if (f.compareAtPrice !== undefined && money(f.compareAtPrice) !== money(v.compareAtPrice)) return false;
+  if (norm(f.sku) !== norm(v.sku)) return false;
+  if (norm(f.barcode) !== norm(v.barcode)) return false;
+  for (const k of VARIANT_EXTRA) {
+    if (f[k] !== undefined && v[k] !== undefined && norm(f[k]) !== norm(v[k])) return false;
+  }
+  if (f.cost !== undefined && v.cost !== undefined && money(f.cost) !== money(v.cost)) return false;
+  if (f.metafields?.length && metafieldsDiffer(f.metafields, v.metafields || [])) return false;
+  return true;
 }
 
 // Would the sync change anything? `input` is the productUpdate input, and
@@ -96,24 +137,19 @@ export function productWouldChange(snap, input, variantFields = []) {
     if (input.seo.description !== undefined && norm(input.seo.description) !== norm(snap.seo?.description)) return true;
   }
   if (metafieldsDiffer(input.metafields, snap.metafields)) return true;
+  if (input.category !== undefined && "category" in snap && norm(input.category) !== norm(snap.category)) return true;
+  if (
+    input.requiresSellingPlan !== undefined &&
+    "requiresSellingPlan" in snap &&
+    !!input.requiresSellingPlan !== !!snap.requiresSellingPlan
+  ) {
+    return true;
+  }
 
   if (variantFields.length !== snap.variants.length) return true;
-  const have = new Set(
-    snap.variants.map((v) => [money(v.price), money(v.compareAtPrice), norm(v.sku), norm(v.barcode)].join("|")),
-  );
+  // a field the sync won't send can't change: match it against anything
   for (const f of variantFields) {
-    const key = [
-      f.price === undefined ? null : money(f.price),
-      f.compareAtPrice === undefined ? null : money(f.compareAtPrice),
-      norm(f.sku),
-      norm(f.barcode),
-    ];
-    // a field the sync won't send can't change: match it against anything
-    const hit = [...have].some((h) => {
-      const p = h.split("|");
-      return key.every((k, i) => k === null || k === p[i]);
-    });
-    if (!hit) return true;
+    if (!snap.variants.some((v) => variantMatches(f, v))) return true;
   }
   return false;
 }
@@ -195,23 +231,39 @@ export function productRestoreInputs(gid, snap, currentVariantIds = null) {
     templateSuffix: snap.templateSuffix,
     seo: { title: snap.seo?.title || "", description: snap.seo?.description || "" },
   };
+  // Older snapshots don't have these; only put back what was kept. A product
+  // that had no category is left with the one the sync set (not cleared).
+  if (snap.category) product.category = snap.category;
+  if (typeof snap.requiresSellingPlan === "boolean") product.requiresSellingPlan = snap.requiresSellingPlan;
   const alive = currentVariantIds ? new Set(currentVariantIds) : null;
-  const variants = snap.variants
-    .filter((v) => !alive || alive.has(v.id))
-    .map((v) => {
-      const out = {
-        id: v.id,
-        price: v.price,
-        compareAtPrice: v.compareAtPrice ?? null,
-        barcode: v.barcode || null,
-        inventoryItem: { sku: v.sku || null },
-      };
-      if (v.weight?.value != null) {
-        out.inventoryItem.measurement = { weight: { value: v.weight.value, unit: v.weight.unit } };
-      }
-      return out;
-    });
-  return { product, variants, metafields: metafieldRestore(gid, snap.metafields) };
+  const kept = snap.variants.filter((v) => !alive || alive.has(v.id));
+  const variants = kept.map((v) => {
+    const out = {
+      id: v.id,
+      price: v.price,
+      compareAtPrice: v.compareAtPrice ?? null,
+      barcode: v.barcode || null,
+      inventoryItem: { sku: v.sku || null },
+    };
+    if (v.weight?.value != null) {
+      out.inventoryItem.measurement = { weight: { value: v.weight.value, unit: v.weight.unit } };
+    }
+    if (v.taxable != null) out.taxable = v.taxable;
+    if (v.inventoryPolicy != null) out.inventoryPolicy = v.inventoryPolicy;
+    if (v.tracked != null) out.inventoryItem.tracked = v.tracked;
+    if (v.requiresShipping != null) out.inventoryItem.requiresShipping = v.requiresShipping;
+    if (v.countryCodeOfOrigin != null) out.inventoryItem.countryCodeOfOrigin = v.countryCodeOfOrigin;
+    if (v.harmonizedSystemCode != null) out.inventoryItem.harmonizedSystemCode = v.harmonizedSystemCode;
+    if (v.cost != null) out.inventoryItem.cost = v.cost;
+    return out;
+  });
+  const metafields = metafieldRestore(gid, snap.metafields);
+  for (const v of kept) {
+    const vm = metafieldRestore(v.id, v.metafields || []);
+    metafields.set.push(...vm.set);
+    metafields.remove.push(...vm.remove);
+  }
+  return { product, variants, metafields };
 }
 
 export function collectionRestoreInput(gid, snap) {
@@ -239,4 +291,87 @@ export function pageRestoreInput(gid, snap) {
     },
     metafields: metafieldRestore(gid, snap.metafields),
   };
+}
+
+// A run that touched one item twice keeps two backups of it, and only the
+// OLDEST is how the item looked before the run (the newer one was taken after
+// the run's own first write). Restore that one per item; the newer ones are
+// marked done without being written back. Rows must be oldest first.
+export function oldestBackupPerItem(rows) {
+  const restore = [];
+  const superseded = [];
+  const seen = new Set();
+  for (const r of rows) {
+    const k = `${r.kind}|${r.gid}`;
+    if (seen.has(k)) superseded.push(r);
+    else {
+      seen.add(k);
+      restore.push(r);
+    }
+  }
+  return { restore, superseded };
+}
+
+// ── Blog posts, menus, policies, redirects, store metafields ─────────────────
+// Same idea as products/collections/pages: what a sync overwrites on an item
+// already here, kept so the run can be put back.
+
+export function articleSnapshot(ta, writtenMetafields) {
+  return {
+    title: ta.title,
+    handle: ta.handle,
+    body: ta.body,
+    summary: ta.summary ?? null,
+    tags: ta.tags || [],
+    isPublished: !!ta.isPublished,
+    templateSuffix: ta.templateSuffix || null,
+    author: ta.author?.name || null,
+    metafields: metafieldBefore(writtenMetafields, (ta.metafields?.edges || []).map((e) => e.node)),
+  };
+}
+
+export function articleWouldChange(snap, input) {
+  for (const f of ["title", "handle", "body", "summary"]) {
+    if (input[f] !== undefined && norm(input[f]) !== norm(snap[f])) return true;
+  }
+  if (input.tags !== undefined && sortedTags(input.tags) !== sortedTags(snap.tags)) return true;
+  if (input.isPublished !== undefined && !!input.isPublished !== snap.isPublished) return true;
+  if (input.templateSuffix !== undefined && norm(input.templateSuffix) !== norm(snap.templateSuffix)) return true;
+  if (input.author?.name !== undefined && norm(input.author.name) !== norm(snap.author)) return true;
+  // the featured image is re-sent on every sync and isn't kept; a sync that
+  // changes nothing else is not backed up for it
+  return metafieldsDiffer(input.metafields, snap.metafields);
+}
+
+export function articleRestoreInput(gid, snap) {
+  const article = {
+    title: snap.title,
+    handle: snap.handle,
+    body: snap.body,
+    summary: snap.summary ?? "",
+    tags: snap.tags,
+    isPublished: snap.isPublished,
+    templateSuffix: snap.templateSuffix,
+  };
+  if (snap.author) article.author = { name: snap.author };
+  return { id: gid, article, metafields: metafieldRestore(gid, snap.metafields) };
+}
+
+// A menu item as read (title type url resourceId tags items) → the same item
+// for menuUpdate. Items are sent without ids, which replaces the menu's
+// current items with these.
+function menuItemInput(i) {
+  const out = { title: i.title, type: i.type, tags: i.tags || [] };
+  if (i.resourceId) out.resourceId = i.resourceId;
+  else if (i.type !== "FRONTPAGE" && i.type !== "SEARCH" && i.url) out.url = i.url;
+  if (i.items?.length) out.items = i.items.map(menuItemInput);
+  return out;
+}
+
+export function menuSnapshot(tm) {
+  return { title: tm.title, handle: tm.handle, items: (tm.items || []).map(menuItemInput) };
+}
+
+export function menuRestoreInput(gid, snap) {
+  return { id: gid, title: snap.title, handle: snap.handle, items: snap.items || [] };
 }

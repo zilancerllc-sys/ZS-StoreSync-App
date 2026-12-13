@@ -317,7 +317,7 @@ export default function Settings() {
                 <div>
                   <h3>{t("Email from ZS StoreSync")}</h3>
                   <p>
-                    {t("A welcome note when you install and one short request for feedback a few days later. No newsletters or promotions.")}
+                    {t("A welcome note when you install and one short request for feedback a few days later. Now and then we may also ask for a review or offer free help setting up, and if you uninstall, one short question about why. No newsletters.")}
                   </p>
                 </div>
               </div>

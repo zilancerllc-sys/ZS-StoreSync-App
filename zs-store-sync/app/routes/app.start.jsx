@@ -1,3 +1,4 @@
+import { networkSafeAction } from "../network-safe.js";
 import { useState, useEffect } from "react";
 import {
   useLoaderData,
@@ -10,6 +11,8 @@ import { authenticate } from "../shopify.server";
 import db from "../db.server";
 import {
   codeAttemptBlockedFor,
+  lookupBlockedFor,
+  recordLookup,
   getConnectionCode,
   isShopDomain,
   listConnections,
@@ -105,6 +108,9 @@ export const loader = async ({ request }) => {
 };
 
 // ─── Action ──────────────────────────────────────────────────────────────────
+// A dropped connection shows an inline error on the card, not a crash page.
+export const clientAction = networkSafeAction;
+
 export const action = async ({ request }) => {
   const { session } = await authenticate.admin(request);
   const shop = session.shop;
@@ -131,6 +137,12 @@ export const action = async ({ request }) => {
 
   // ── Is the app installed on the source store yet? ──────────────────────────
   if (intent === "check") {
+    // The answer says whether a given store has the app, so it is
+    // rate-limited per asking store, like connection-code guesses.
+    if (lookupBlockedFor(shop)) {
+      return { ok: false, error: "Too many checks. Wait 15 minutes, then try again." };
+    }
+    recordLookup(shop);
     const srcSession = await db.session.findFirst({
       where: { shop: sourceShop, isOnline: false },
     });

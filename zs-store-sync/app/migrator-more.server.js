@@ -21,6 +21,7 @@ import {
   metafieldsInput,
 } from "./migrator.server.js";
 import { locationSkipReason, findTargetLocation, locationAddInput, pickupInput } from "./lib/locations-core.js";
+import { exactSkuHit } from "./lib/sku-match.js";
 import { zoneInput, mapLocationIds, carrierKey, variantKeys } from "./lib/shipping-core.js";
 import {
   optionCreateInput,
@@ -72,12 +73,12 @@ function permissionStop(ctx, err, what) {
 // ── shared lookups ───────────────────────────────────────────────────────────
 const Q_TARGET_VARIANTS_BY_HANDLE = `#graphql
   query MoreTV($handle: String!) {
-    productByHandle(handle: $handle) { id variants(first: 250) { nodes { id title sku } } }
+    productByHandle: productByIdentifier(identifier: { handle: $handle }) { id variants(first: 250) { nodes { id title sku } } }
   }`;
 
 const Q_TARGET_VARIANT_SKU = `#graphql
   query MoreTVSku($q: String!) {
-    productVariants(first: 1, query: $q) { nodes { id } }
+    productVariants(first: 10, query: $q) { nodes { id sku } }
   }`;
 
 async function targetProduct(ctx, handle) {
@@ -95,12 +96,12 @@ async function targetVariantId(ctx, v) {
   if (h) {
     const p = await targetProduct(ctx, h);
     const list = nodes(p?.variants);
-    const hit = list.find((x) => x.title === v.title) || (v.sku && list.find((x) => x.sku === v.sku));
+    const hit = list.find((x) => x.title === v.title) || (v.sku && exactSkuHit(list, v.sku));
     if (hit) return hit.id;
   }
   if (v?.sku) {
     const d = await gql(ctx.target, Q_TARGET_VARIANT_SKU, { q: `sku:${qv(v.sku)}` });
-    return nodes(d?.productVariants)[0]?.id || null;
+    return exactSkuHit(nodes(d?.productVariants), v.sku)?.id || null;
   }
   return null;
 }
@@ -140,7 +141,7 @@ async function copyMetafieldsTo(ctx, sourceNode, ownerId, label) {
   }
 }
 
-const MF = `metafields(first: 50) { edges { node { namespace key type value } } }`;
+const MF = `metafields(first: 50) { pageInfo { hasNextPage endCursor } edges { node { namespace key type value } } }`;
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  LOCATIONS
@@ -294,17 +295,7 @@ const Q_TARGET_PROFILE_LIST = `#graphql
     }
   }`;
 
-const Q_PROFILE_DETAIL = `#graphql
-  query MoreProfile($id: ID!) {
-    deliveryProfile(id: $id) {
-      id name default
-      profileLocationGroups {
-        locationGroup { id locations(first: 50) { nodes { id name } } }
-        locationGroupZones(first: 25) {
-          nodes {
-            zone { id name countries { code { countryCode restOfWorld } provinces { code } } }
-            methodDefinitions(first: 25) {
-              nodes {
+const SHIPPING_METHOD_FIELDS = `
                 name description active
                 rateProvider {
                   __typename
@@ -323,14 +314,94 @@ const Q_PROFILE_DETAIL = `#graphql
                     ... on MoneyV2 { amount currencyCode }
                     ... on Weight { unit value }
                   }
-                }
-              }
+                }`;
+const SHIPPING_ZONE_FIELDS = `
+            zone { id name countries { code { countryCode restOfWorld } provinces { code } } }
+            methodDefinitions(first: 25) {
+              pageInfo { hasNextPage endCursor }
+              nodes { ${SHIPPING_METHOD_FIELDS} }
+            }`;
+
+const Q_PROFILE_DETAIL = `#graphql
+  query MoreProfile($id: ID!) {
+    deliveryProfile(id: $id) {
+      id name default
+      profileLocationGroups {
+        locationGroup { id locations(first: 50) { nodes { id name } } }
+        locationGroupZones(first: 25) {
+          pageInfo { hasNextPage endCursor }
+          edges { cursor }
+          nodes { ${SHIPPING_ZONE_FIELDS} }
+        }
+      }
+    }
+  }`;
+
+// a location group with more than 25 zones: the rest of them
+const Q_PROFILE_MORE_ZONES = `#graphql
+  query MoreProfileZones($id: ID!, $groupId: ID!, $cursor: String) {
+    deliveryProfile(id: $id) {
+      profileLocationGroups(locationGroupId: $groupId) {
+        locationGroupZones(first: 25, after: $cursor) {
+          pageInfo { hasNextPage endCursor }
+          edges { cursor }
+          nodes { ${SHIPPING_ZONE_FIELDS} }
+        }
+      }
+    }
+  }`;
+
+// a zone with more than 25 rates: the rest, reached through the zone before it
+const Q_PROFILE_MORE_METHODS = `#graphql
+  query MoreProfileMethods($id: ID!, $groupId: ID!, $zoneAfter: String, $cursor: String) {
+    deliveryProfile(id: $id) {
+      profileLocationGroups(locationGroupId: $groupId) {
+        locationGroupZones(first: 1, after: $zoneAfter) {
+          nodes {
+            methodDefinitions(first: 25, after: $cursor) {
+              pageInfo { hasNextPage endCursor }
+              nodes { ${SHIPPING_METHOD_FIELDS} }
             }
           }
         }
       }
     }
   }`;
+
+// A delivery profile with every zone and every rate (the detail query reads
+// the first 25 of each, which dropped the rest on big profiles).
+async function readProfileDetail(admin, id) {
+  const p = (await gql(admin, Q_PROFILE_DETAIL, { id }))?.deliveryProfile;
+  if (!p) return p;
+  for (const g of p.profileLocationGroups || []) {
+    const zones = g.locationGroupZones;
+    if (!zones) continue;
+    zones.nodes = zones.nodes || [];
+    zones.edges = zones.edges || [];
+    let cursor = zones.pageInfo?.hasNextPage ? zones.pageInfo.endCursor : null;
+    for (let pages = 0; cursor && pages < 40; pages++) {
+      const more = (await gql(admin, Q_PROFILE_MORE_ZONES, { id, groupId: g.locationGroup.id, cursor }))?.deliveryProfile
+        ?.profileLocationGroups?.[0]?.locationGroupZones;
+      zones.nodes.push(...nodes(more));
+      zones.edges.push(...(more?.edges || []));
+      cursor = more?.pageInfo?.hasNextPage && nodes(more).length ? more.pageInfo.endCursor : null;
+    }
+    for (let i = 0; i < zones.nodes.length; i++) {
+      const md = zones.nodes[i].methodDefinitions;
+      let mcursor = md?.pageInfo?.hasNextPage ? md.pageInfo.endCursor : null;
+      const zoneAfter = i > 0 ? zones.edges[i - 1]?.cursor : null;
+      if (mcursor && i > 0 && !zoneAfter) mcursor = null; // can't reach this zone again
+      for (let pages = 0; mcursor && pages < 40; pages++) {
+        const more = (
+          await gql(admin, Q_PROFILE_MORE_METHODS, { id, groupId: g.locationGroup.id, zoneAfter, cursor: mcursor })
+        )?.deliveryProfile?.profileLocationGroups?.[0]?.locationGroupZones?.nodes?.[0]?.methodDefinitions;
+        md.nodes.push(...nodes(more));
+        mcursor = more?.pageInfo?.hasNextPage && nodes(more).length ? more.pageInfo.endCursor : null;
+      }
+    }
+  }
+  return p;
+}
 
 const Q_PROFILE_ITEMS = `#graphql
   query MoreProfileItems($id: ID!, $cursor: String) {
@@ -441,7 +512,7 @@ async function migrateShippingLegacy(ctx) {
     }
     let sp;
     try {
-      sp = (await gql(source, Q_PROFILE_DETAIL, { id: p.id }))?.deliveryProfile;
+      sp = await readProfileDetail(source, p.id);
     } catch (err) {
       counters.failed++;
       onLog(`✕ ${p.name} — couldn't read it: ${short(err)}`);
@@ -450,7 +521,7 @@ async function migrateShippingLegacy(ctx) {
     const label = p.default ? `General profile` : `profile "${p.name}"`;
     const tp = p.default ? targetList.find((x) => x.default) : targetList.find((x) => !x.default && lc(x.name) === lc(p.name));
     let tDetail = null;
-    if (tp) tDetail = (await gql(target, Q_PROFILE_DETAIL, { id: tp.id }))?.deliveryProfile;
+    if (tp) tDetail = await readProfileDetail(target, tp.id);
 
     // build each source location group's zones
     const groups = [];
@@ -538,7 +609,7 @@ async function migrateShippingLegacy(ctx) {
           added++;
           counters.created++;
           // find the new zone's id for Undo
-          const fresh = (await gql(target, Q_PROFILE_DETAIL, { id: tDetail.id }))?.deliveryProfile;
+          const fresh = await readProfileDetail(target, tDetail.id);
           const zone = groupsOf(fresh).flatMap((x) => x.zones).find((x) => lc(x.name) === lc(z.name));
           ctx.consume(zone ? `${zone.id}?profile=${encodeURIComponent(tDetail.id)}` : null);
           onLog(`✓ ${label} › zone ${z.name} (${z.methodDefinitionsToCreate.length} rate(s))`);
@@ -860,7 +931,7 @@ async function migrateShippingMarkets(ctx, { src, tgt }) {
       onLog("No General shipping profile found on the source store.");
       return;
     }
-    const sp = (await gql(source, Q_PROFILE_DETAIL, { id: general.id }))?.deliveryProfile;
+    const sp = await readProfileDetail(source, general.id);
     for (const g of sp?.profileLocationGroups || []) {
       for (const z of nodes(g.locationGroupZones)) {
         if (ctx.stopOnQuota()) {
@@ -887,7 +958,7 @@ async function migrateShippingMarkets(ctx, { src, tgt }) {
   const sMarkets = await fetchAll(source, Q_SHIPPING_MARKETS, "markets");
   const tList = await fetchAll(target, Q_TARGET_PROFILE_LIST, "deliveryProfiles");
   const tp = tList.find((x) => x.default);
-  const tDetail = tp ? (await gql(target, Q_PROFILE_DETAIL, { id: tp.id }))?.deliveryProfile : null;
+  const tDetail = tp ? await readProfileDetail(target, tp.id) : null;
   if (!tDetail) {
     counters.failed++;
     onLog("✕ This store has no General shipping profile to add the zones to.");
@@ -942,7 +1013,7 @@ async function migrateShippingMarkets(ctx, { src, tgt }) {
       }
       counters.created++;
       have.add(lc(built.input.name));
-      const fresh = (await gql(target, Q_PROFILE_DETAIL, { id: tDetail.id }))?.deliveryProfile;
+      const fresh = await readProfileDetail(target, tDetail.id);
       const zone = groupsOf(fresh).flatMap((x) => x.zones).find((x) => lc(x.name) === lc(built.input.name));
       ctx.consume(zone ? `${zone.id}?profile=${encodeURIComponent(tDetail.id)}` : null);
       onLog(`✓ General profile › zone ${built.input.name} (${built.input.methodDefinitionsToCreate.length} rate(s))`);

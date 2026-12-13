@@ -9,6 +9,7 @@ import db from "./db.server";
 import { unauthenticated } from "./shopify.server";
 import { gql, sleep } from "./migrator.server";
 import { redactPII } from "./redact.server";
+import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { safeLogsJson } from "./jobs.server";
 import { sourcesFromRuleSet } from "./lib/collection-sources";
 import {
@@ -19,6 +20,10 @@ import {
   productRestoreInputs,
   collectionRestoreInput,
   pageRestoreInput,
+  oldestBackupPerItem,
+  articleRestoreInput,
+  menuRestoreInput,
+  metafieldRestore,
 } from "./lib/backup-core.js";
 
 const BACKUP_MS = BACKUP_DAYS * 24 * 60 * 60 * 1000;
@@ -112,6 +117,23 @@ const M_METAFIELDS_DELETE = `#graphql
     metafieldsDelete(metafields: $metafields) { userErrors { field message } }
   }`;
 
+const M_ARTICLE_UPDATE = `#graphql
+  mutation RestoreArticle($id: ID!, $article: ArticleUpdateInput!) {
+    articleUpdate(id: $id, article: $article) { article { id } userErrors { field message } }
+  }`;
+const M_MENU_UPDATE = `#graphql
+  mutation RestoreMenu($id: ID!, $title: String!, $handle: String, $items: [MenuItemUpdateInput!]!) {
+    menuUpdate(id: $id, title: $title, handle: $handle, items: $items) { menu { id } userErrors { field message } }
+  }`;
+const M_POLICY_UPDATE = `#graphql
+  mutation RestorePolicy($shopPolicy: ShopPolicyInput!) {
+    shopPolicyUpdate(shopPolicy: $shopPolicy) { shopPolicy { id } userErrors { field message } }
+  }`;
+const M_REDIRECT_UPDATE = `#graphql
+  mutation RestoreRedirect($id: ID!, $redirect: UrlRedirectInput!) {
+    urlRedirectUpdate(id: $id, urlRedirect: $redirect) { urlRedirect { id } userErrors { field message } }
+  }`;
+
 const GONE = /not found|does not exist|doesn't exist|can't be found|invalid id/i;
 const errs = (list) =>
   (list || []).map((e) => (e.field ? `${[].concat(e.field).join(".")}: ${e.message}` : e.message)).join(" | ").slice(0, 300);
@@ -190,6 +212,32 @@ export async function restoreOne(admin, row, ctx = {}) {
     const problems = await restoreMetafields(admin, metafields);
     return { ok: !problems.length, error: problems.join(" | ") || undefined };
   }
+  if (row.kind === "article") {
+    const { id, article, metafields } = articleRestoreInput(row.gid, snap);
+    const d = await gql(admin, M_ARTICLE_UPDATE, { id, article });
+    if (d?.articleUpdate?.userErrors?.length) return { ok: false, error: errs(d.articleUpdate.userErrors) };
+    const problems = await restoreMetafields(admin, metafields);
+    return { ok: !problems.length, error: problems.join(" | ") || undefined };
+  }
+  if (row.kind === "menu") {
+    const d = await gql(admin, M_MENU_UPDATE, menuRestoreInput(row.gid, snap));
+    if (d?.menuUpdate?.userErrors?.length) return { ok: false, error: errs(d.menuUpdate.userErrors) };
+    return { ok: true };
+  }
+  if (row.kind === "policy") {
+    const d = await gql(admin, M_POLICY_UPDATE, { shopPolicy: { type: snap.type, body: snap.body } });
+    if (d?.shopPolicyUpdate?.userErrors?.length) return { ok: false, error: errs(d.shopPolicyUpdate.userErrors) };
+    return { ok: true };
+  }
+  if (row.kind === "redirect") {
+    const d = await gql(admin, M_REDIRECT_UPDATE, { id: row.gid, redirect: { path: snap.path, target: snap.target } });
+    if (d?.urlRedirectUpdate?.userErrors?.length) return { ok: false, error: errs(d.urlRedirectUpdate.userErrors) };
+    return { ok: true };
+  }
+  if (row.kind === "shopMetafields") {
+    const problems = await restoreMetafields(admin, metafieldRestore(row.gid, snap.metafields));
+    return { ok: !problems.length, error: problems.join(" | ") || undefined };
+  }
   return { ok: false, error: "unknown backup kind" };
 }
 
@@ -231,13 +279,21 @@ async function runRestore(restoreJobId, targetJobId, shop) {
   let failed = 0;
   let stopped = false;
   try {
-    const { admin } = await unauthenticated.admin(shop);
-    // The newest backup of an item wins if a run touched it twice; restore
-    // oldest-first so that is what is left.
-    const rows = await db.syncBackup.findMany({
+    // refreshes its offline token, which expires after about an hour
+    const admin = await refreshingAdmin(() => unauthenticated.admin(shop)).ready();
+    // A run that touched an item twice kept two backups; only the oldest is
+    // the item as it was before the run, so that is the one put back.
+    const all = await db.syncBackup.findMany({
       where: { jobId: targetJobId, shop, restoredAt: null },
       orderBy: { createdAt: "asc" },
     });
+    const { restore: rows, superseded } = oldestBackupPerItem(all);
+    if (superseded.length) {
+      await db.syncBackup.updateMany({
+        where: { id: { in: superseded.map((r) => r.id) } },
+        data: { restoredAt: new Date() },
+      });
+    }
     log(`Putting back ${rows.length} item(s) as they were before this run…`);
     const ctx = {};
     for (let i = 0; i < rows.length; i++) {

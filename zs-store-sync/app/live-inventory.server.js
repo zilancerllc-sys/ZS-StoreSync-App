@@ -98,6 +98,8 @@ export async function readLocations(admin) {
   return (d?.locations?.edges || []).map((e) => e.node).filter((l) => l.isActive !== false);
 }
 
+export const LIVE_PAUSED_SUMMARY = "Paused by the safety check — nothing written.";
+
 // Returns { error } (shown through t()) or { ok: true }.
 export async function saveLiveSettings({ ownerShop, sourceShop, enabled, locationMap, guards, sourceLocations, targetLocations }) {
   if (enabled) {
@@ -118,6 +120,13 @@ export async function saveLiveSettings({ ownerShop, sourceShop, enabled, locatio
     return { error: "Pick a location on this store for at least one source location." };
   }
   const g = normalizeGuards(guards);
+  const existing = await db.liveInventorySync.findUnique({
+    where: { ownerShop_sourceShop: { ownerShop, sourceShop } },
+    select: { pausedAt: true, lastSummary: true },
+  });
+  // Resuming after a safety pause: the "Paused by the safety check" summary
+  // belongs to the pause, so it must not stay on screen once sync is back on.
+  const staleSummary = !!existing?.pausedAt || existing?.lastSummary === LIVE_PAUSED_SUMMARY;
   const data = {
     enabled,
     locationMapJson: JSON.stringify(map),
@@ -126,6 +135,9 @@ export async function saveLiveSettings({ ownerShop, sourceShop, enabled, locatio
     // saving (or resuming) clears a pause: the merchant has looked
     pausedAt: null,
     pauseReason: null,
+    // Turned off by the merchant: drop the old run summary (or an earlier
+    // "Turned off — …" reason) so the Rules page doesn't show it as news.
+    ...(!enabled || staleSummary ? { lastSummary: null } : {}),
   };
   await db.liveInventorySync.upsert({
     where: { ownerShop_sourceShop: { ownerShop, sourceShop } },
@@ -211,7 +223,7 @@ function levelsOf(nodes) {
 async function pause(settings, reason) {
   await db.liveInventorySync.update({
     where: { id: settings.id },
-    data: { pausedAt: new Date(), pauseReason: reason.slice(0, 400), lastRunAt: new Date(), lastSummary: "Paused by the safety check — nothing written." },
+    data: { pausedAt: new Date(), pauseReason: reason.slice(0, 400), lastRunAt: new Date(), lastSummary: LIVE_PAUSED_SUMMARY },
   });
   await db.pendingInventorySync.deleteMany({ where: { ownerShop: settings.ownerShop, sourceShop: settings.sourceShop } });
   forgetLiveSourceCache();

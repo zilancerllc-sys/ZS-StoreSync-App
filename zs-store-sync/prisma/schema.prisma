@@ -33,6 +33,22 @@ model Session {
 }
 
 // ── A source store a merchant has connected to pull data FROM ────────────────
+// The complete log of a run, in chunks of up to 500 lines, so the CSV report
+// still has the start of a big run after logJson has been trimmed. Deleted with
+// its job (cascade), so shop/redact clears it too.
+model JobLogChunk {
+  id        String       @id @default(cuid())
+  jobId     String
+  job       MigrationJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  shop      String
+  seq       Int
+  linesJson String       @db.Text
+  createdAt DateTime     @default(now())
+
+  @@unique([jobId, seq])
+  @@index([shop])
+}
+
 // One item a run created on the target store, kept so the run can be undone.
 // Ids only; rows go when undone, after 30 days, or on shop/redact.
 model JobCreatedItem {
@@ -127,6 +143,8 @@ model MigrationJob {
   finishedAt    DateTime?
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
+  // the full per-item log, in order (logJson keeps only the latest ~100 KB)
+  logChunks     JobLogChunk[]
 
   @@index([shop])
   @@index([shop, createdAt])
@@ -268,9 +286,10 @@ model Feedback {
   @@index([shop, createdAt])
 }
 // Owner dashboard: one row per install, uninstall, plan change or review
-// request, so the merchants-over-time chart and "who left" survive the shop's
-// GDPR redact. Holds no personal data -- only the shop domain, what happened
-// and when.
+// request, feeding the merchants-over-time chart and "who left". Rows are kept
+// after uninstall but deleted by the shop/redact webhook (48 hours after
+// uninstall), so they do NOT survive the shop's GDPR redact. Holds no personal
+// data -- only the shop domain, what happened and when.
 model AppEvent {
   id        String   @id @default(cuid())
   shop      String

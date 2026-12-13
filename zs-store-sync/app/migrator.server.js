@@ -20,7 +20,9 @@ import { customerRef } from "./redact.server";
 import { sourcesFromRuleSet } from "./lib/collection-sources";
 import { completeProduct, mediaInputs, chunk, MAX_VARIANTS } from "./lib/product-paging.js";
 import { variantSellingFields } from "./lib/variant-selling.js";
-import { isThrottledClientError } from "./lib/gql-errors.js";
+import { exactSkuHit } from "./lib/sku-match.js";
+import { pageRest } from "./lib/paging.js";
+import { classifyGqlError, TRANSIENT_RETRIES, transientDelayMs, isMutation, isSafeToResendMutation } from "./lib/gql-errors.js";
 import { channelPlan } from "./lib/channel-mirror.js";
 import {
   isCustomizationFile,
@@ -40,6 +42,10 @@ import {
   collectionWouldChange,
   pageSnapshot,
   pageWouldChange,
+  articleSnapshot,
+  articleWouldChange,
+  menuSnapshot,
+  metafieldBefore,
 } from "./lib/backup-core.js";
 import {
   migrateLocations,
@@ -80,6 +86,8 @@ function isReservedNamespace(value) {
 // ── GraphQL helper with basic throttle/retry handling ────────────────────────
 async function gql(admin, query, variables = {}) {
   let attempt = 0;
+  let transientTries = 0;
+  let refreshed = false;
   // simple retry loop for THROTTLED / transient errors
   for (;;) {
     attempt++;
@@ -91,12 +99,30 @@ async function gql(admin, query, variables = {}) {
       // The Shopify client throws GraphqlQueryError for any 200 response that
       // carries GraphQL errors, so THROTTLED never reaches the json check
       // below — it has to be caught here, or one throttle aborts a whole run.
-      if (isThrottledClientError(err) && attempt < 6) {
+      const kind = classifyGqlError(err);
+      if (kind === "throttled" && attempt < 6) {
         await sleep(1000 * attempt);
         continue;
       }
-      if (isThrottledClientError(err)) {
+      if (kind === "throttled") {
         throw new Error("GraphQL throttled: rate limit not recovering.");
+      }
+      // 401 mid-run: the offline token expired. Get a fresh client once.
+      if (kind === "auth" && !refreshed && typeof admin.refresh === "function") {
+        refreshed = true;
+        await admin.refresh();
+        continue;
+      }
+      // Shopify 5xx, timeouts, dropped connections: retry with backoff.
+      // A mutation is only resent when it surely never ran (no duplicates).
+      if (
+        kind === "transient" &&
+        transientTries < TRANSIENT_RETRIES &&
+        (!isMutation(query) || isSafeToResendMutation(err))
+      ) {
+        transientTries++;
+        await sleep(transientDelayMs(transientTries));
+        continue;
       }
       throw err;
     }
@@ -146,6 +172,12 @@ function errText(errs) {
     })
     .join(" | ")
     .slice(0, 400);
+}
+
+// A create refused because the item is already on this store (customer email,
+// redirect path, handle…) — a skip, not a failure.
+function isAlreadyTaken(errs) {
+  return /already (been )?taken|already exists|has already been/i.test(errText(errs));
 }
 
 // Quote a value for use in a Shopify search query (`sku:"..."`) so spaces,
@@ -390,13 +422,14 @@ async function readWholeProduct(ctx, p) {
 
 const Q_TARGET_PRODUCT_BY_HANDLE = `#graphql
   query ByHandle($handle: String!) {
-    productByHandle(handle: $handle) { id handle }
+    productByHandle: productByIdentifier(identifier: { handle: $handle }) { id handle }
   }`;
 
-// look up a target product by the SKU of its first variant
+// look up a target product by the SKU of its first variant; the search is
+// fuzzy, so candidates are filtered to an exact SKU match (exactSkuHit)
 const Q_TARGET_BY_SKU = `#graphql
   query BySku($q: String!) {
-    products(first: 1, query: $q) { edges { node { id handle } } }
+    productVariants(first: 10, query: $q) { nodes { sku product { id handle } } }
   }`;
 
 const M_PRODUCT_CREATE = `#graphql
@@ -803,7 +836,7 @@ async function migrateProducts(ctx) {
         const r = await gql(target, Q_TARGET_BY_SKU, {
           q: `sku:${qv(firstSku)}`,
         });
-        existing = r?.products?.edges?.[0]?.node ?? null;
+        existing = exactSkuHit(r?.productVariants?.nodes, firstSku)?.product ?? null;
       }
       if (!existing && p.handle) {
         const r = await gql(target, Q_TARGET_PRODUCT_BY_HANDLE, {
@@ -868,6 +901,7 @@ async function migrateProducts(ctx) {
             ...priceFieldsFor(e.node, ctx.priceRule, { existing: true, decimals: ctx.priceDecimals }).fields,
             sku: e.node.sku,
             barcode: e.node.barcode,
+            ...backupSellingFields(e.node),
           })),
         );
       }
@@ -1010,6 +1044,10 @@ async function migrateProducts(ctx) {
       onLog(
         `✓ Created: ${p.title} (${sourceVariants.length} variant${sourceVariants.length === 1 ? "" : "s"})`,
       );
+      // instant sync: a product new to this store also gets its stock levels
+      if (ctx.options?.stockForNewProducts && newProduct?.handle) {
+        await copyStockForNewProduct(ctx, p.id, newProduct.handle, p.title);
+      }
     } catch (err) {
       counters.failed++;
       onLog(`✕ Error: ${p.title} — ${String(err.message).slice(0, 120)}`);
@@ -1029,7 +1067,7 @@ const Q_COLLECTIONS = `#graphql
       edges { node {
         id title handle descriptionHtml templateSuffix
         seo { title description }
-        metafields(first: 50) { edges { node { namespace key value type } } }
+        metafields(first: 50) { pageInfo { hasNextPage endCursor } edges { node { namespace key value type } } }
         image { src altText }
         ruleSet { appliedDisjunctively rules { column relation condition } }
       } }
@@ -1038,7 +1076,7 @@ const Q_COLLECTIONS = `#graphql
 
 const Q_TARGET_COLLECTION_BY_HANDLE = `#graphql
   query ColByHandle($handle: String!) {
-    collectionByHandle(handle: $handle) { id }
+    collectionByHandle: collectionByIdentifier(identifier: { handle: $handle }) { id }
   }`;
 
 const M_COLLECTION_CREATE = `#graphql
@@ -1062,7 +1100,7 @@ const Q_COLLECTION_PRODUCTS = `#graphql
 
 const Q_TARGET_PRODUCT_ID_BY_HANDLE = `#graphql
   query TPByHandle($handle: String!) {
-    productByHandle(handle: $handle) { id }
+    productByHandle: productByIdentifier(identifier: { handle: $handle }) { id }
   }`;
 
 const M_COLLECTION_ADD_PRODUCTS = `#graphql
@@ -1245,8 +1283,16 @@ async function migrateCollections(ctx) {
           collection.sourcesToDelete = await ruleSourceIds(ctx, existingCol.id);
           collection.sourcesToCreate = sources;
         }
-        const upd = await gql(target, M_COLLECTION_UPDATE, { collection });
-        const uerrs = upd?.collectionUpdate?.userErrors;
+        let upd = await gql(target, M_COLLECTION_UPDATE, { collection });
+        let uerrs = upd?.collectionUpdate?.userErrors;
+        // one bad metafield rejects the whole update — keep the rest (as products)
+        if (uerrs?.length && collection.metafields?.length) {
+          onLog(`  ⚠ ${c.title}: metafields rejected — ${errText(uerrs)}`);
+          const { metafields, ...noMf } = collection;
+          void metafields;
+          upd = await gql(target, M_COLLECTION_UPDATE, { collection: noMf });
+          uerrs = upd?.collectionUpdate?.userErrors;
+        }
         if (uerrs?.length) {
           counters.failed++;
           onLog(`✕ Update failed: ${c.title} — ${errText(uerrs)}`);
@@ -1274,10 +1320,16 @@ async function migrateCollections(ctx) {
     }
 
     try {
-      const data = await gql(target, M_COLLECTION_CREATE, {
-        collection: sources ? { ...input, sources } : input,
-      });
-      const errs = data?.collectionCreate?.userErrors;
+      const createInput = sources ? { ...input, sources } : input;
+      let data = await gql(target, M_COLLECTION_CREATE, { collection: createInput });
+      let errs = data?.collectionCreate?.userErrors;
+      if (errs?.length && createInput.metafields?.length) {
+        onLog(`  ⚠ ${c.title}: metafields rejected — ${errText(errs)}`);
+        const { metafields, ...noMf } = createInput;
+        void metafields;
+        data = await gql(target, M_COLLECTION_CREATE, { collection: noMf });
+        errs = data?.collectionCreate?.userErrors;
+      }
       if (errs?.length) {
         counters.failed++;
         onLog(`✕ Failed: ${c.title} — ${errText(errs)}`);
@@ -1325,7 +1377,7 @@ const Q_REFERENCED_NODES = `#graphql
       ... on Product { id handle }
       ... on Collection { id handle }
       ... on Page { id handle }
-      ... on Article { id handle }
+      ... on Article { id handle blog { handle } }
       ... on Metaobject { id handle type }
       ... on ProductVariant { id sku }
     }
@@ -1341,7 +1393,7 @@ const Q_TARGET_METAOBJECT_BY_HANDLE = `#graphql
 
 const Q_TARGET_VARIANT_BY_SKU = `#graphql
   query TVariantBySku($q: String!) {
-    productVariants(first: 1, query: $q) { edges { node { id } } }
+    productVariants(first: 10, query: $q) { edges { node { id sku } } }
   }`;
 
 // matches "file_reference" and "list.file_reference" alike
@@ -1354,9 +1406,13 @@ async function getTargetFileIndex(ctx) {
   const idx = new Map();
   try {
     const tfiles = await fetchAll(ctx.target, Q_FILES, "files");
+    ctx._fileMeta = ctx._fileMeta || new Map();
     for (const tf of tfiles) {
-      const { key } = describeFile(tf);
-      if (key && tf.id) idx.set(key, tf.id);
+      const { key, contentType } = describeFile(tf);
+      if (key && tf.id) {
+        idx.set(key, tf.id);
+        ctx._fileMeta.set(key, { contentType, size: tf.originalFileSize ?? null });
+      }
     }
   } catch {
     /* no index — references just won't resolve */
@@ -1381,7 +1437,7 @@ async function getTargetPageIndex(ctx) {
 
 const Q_TARGET_ARTICLE_BY_HANDLE = `#graphql
   query ArticleByHandle($q: String!) {
-    articles(first: 1, query: $q) { edges { node { id } } }
+    articles(first: 25, query: $q) { edges { node { id handle blog { handle } } } }
   }`;
 
 // find the target-store equivalent of a resolved source node
@@ -1422,7 +1478,10 @@ async function findOnTarget(ctx, n) {
       const d = await gql(target, Q_TARGET_ARTICLE_BY_HANDLE, {
         q: `handle:${qv(n.handle)}`,
       });
-      return d?.articles?.edges?.[0]?.node?.id || null;
+      // Two blogs can each have a post with this handle: match the blog too.
+      const hits = (d?.articles?.edges || []).map((e) => e.node).filter((a) => a.handle === n.handle);
+      const inBlog = n.blog?.handle ? hits.find((a) => a.blog?.handle === n.blog.handle) : null;
+      return (inBlog || (n.blog?.handle ? null : hits[0]))?.id || null;
     }
     case "Metaobject": {
       if (!n.type || !n.handle) return null;
@@ -1436,7 +1495,7 @@ async function findOnTarget(ctx, n) {
       const d = await gql(target, Q_TARGET_VARIANT_BY_SKU, {
         q: `sku:${qv(n.sku)}`,
       });
-      return d?.productVariants?.edges?.[0]?.node?.id || null;
+      return exactSkuHit(d?.productVariants?.edges, n.sku)?.id || null;
     }
     default:
       return null; // customer/company/order references etc. aren't mappable
@@ -1508,8 +1567,34 @@ function isReservedSeoMetafield(m) {
   );
 }
 
+// Any resource's metafields past the first page, read from the source.
+const Q_NODE_MORE_METAFIELDS = `#graphql
+  query NodeMoreMetafields($id: ID!, $cursor: String) {
+    node(id: $id) {
+      ... on HasMetafields {
+        metafields(first: 100, after: $cursor) {
+          pageInfo { hasNextPage endCursor }
+          edges { node { namespace key value type } }
+        }
+      }
+    }
+  }`;
+
 async function metafieldsInput(ctx, node, { excludeSeo = false } = {}) {
   const out = [];
+  // Collections, pages, articles, locations… were read with metafields(first: 50)
+  // and the rest silently dropped. Page the remainder from the source.
+  if (node?.id && node.metafields?.pageInfo?.hasNextPage) {
+    try {
+      await pageRest(node.metafields, async (cursor) => {
+        const d = await gql(ctx.source, Q_NODE_MORE_METAFIELDS, { id: node.id, cursor });
+        await sleep(150);
+        return d?.node?.metafields;
+      });
+    } catch (err) {
+      ctx.onLog(`  ⚠ ${labelOf(node)}: only the first metafields could be read — ${String(err.message).slice(0, 100)}`);
+    }
+  }
   for (const e of node?.metafields?.edges || []) {
     const m = e.node;
     const ns = String(m.namespace || "");
@@ -1519,7 +1604,21 @@ async function metafieldsInput(ctx, node, { excludeSeo = false } = {}) {
     const type = m.type || "";
     if (REFERENCE_TYPE_RE.test(type)) {
       const value = await remapReferenceValue(ctx, type, m.value);
-      if (!value) continue; // unresolvable on target — drop, don't write broken
+      if (!value) {
+        // Unresolvable on the target right now — don't write a broken
+        // reference. It may point at something a later step of this run
+        // copies, so it is retried once every step has run.
+        notePendingReference(ctx, {
+          kind: "metafield",
+          ownerSourceId: node?.id || null,
+          label: labelOf(node),
+          namespace: m.namespace,
+          key: m.key,
+          type,
+          value: m.value,
+        });
+        continue;
+      }
       out.push({ namespace: m.namespace, key: m.key, value, type });
       continue;
     }
@@ -1533,6 +1632,147 @@ async function metafieldsInput(ctx, node, { excludeSeo = false } = {}) {
   return out;
 }
 
+function labelOf(node) {
+  return String(node?.title || node?.handle || node?.name || "an item");
+}
+
+// ── References to items not copied yet ───────────────────────────────────────
+// A reference metafield or metaobject field whose target isn't on this store
+// yet (a product pointing at a page that runs later, a metaobject pointing at a
+// product) used to be dropped without a word. It is logged here and retried by
+// retryPendingReferences() once every step of the run has finished.
+function notePendingReference(ctx, ref) {
+  // without the owner's id (variant metafields) it can't be found again
+  if (ref.kind === "metafield" && !ref.ownerSourceId) return;
+  ctx._pendingRefs = ctx._pendingRefs || [];
+  ctx._pendingRefs.push(ref);
+}
+
+// One log line per reference that stays empty (capped, so a big catalogue
+// pointing at an uncopied type doesn't flood the log).
+function logMissingReference(ctx, ref, state) {
+  state.missing++;
+  if (state.missing > 50) return;
+  const what = ref.kind === "metaobject" ? `field ${ref.key}` : `${ref.namespace}.${ref.key}`;
+  ctx.onLog(`  ⚠ ${ref.label}: ${what} left empty — it points at something that isn't on this store.`);
+}
+
+const M_PENDING_METAFIELDS_SET = `#graphql
+  mutation PendingRefsSet($metafields: [MetafieldsSetInput!]!) {
+    metafieldsSet(metafields: $metafields) {
+      metafields { id }
+      userErrors { field message }
+    }
+  }`;
+
+const M_PENDING_METAOBJECT_UPDATE = `#graphql
+  mutation PendingRefsMetaobject($id: ID!, $metaobject: MetaobjectUpdateInput!) {
+    metaobjectUpdate(id: $id, metaobject: $metaobject) {
+      metaobject { id }
+      userErrors { field message }
+    }
+  }`;
+
+// Second pass. Only items this run created (or, in sync mode, items it keeps
+// up to date) are written to — a migrate run never edits an item that was
+// already on this store.
+async function retryPendingReferences(ctx) {
+  const pending = ctx._pendingRefs || [];
+  if (!pending.length || ctx.dryRun) return;
+  ctx._pendingRefs = [];
+  // Product images and pages made during the run are on the store now;
+  // rebuild the lookups that were cached before they existed.
+  ctx._fileIndex = null;
+  ctx._pageIndex = null;
+  ctx.onLog(`── REFERENCES ──`);
+  ctx.onLog(`Checking ${pending.length} reference(s) that pointed at items not on this store when they were copied…`);
+  const writable = (gid) => ctx.mode === "sync" || ctx._createdSet?.has(gid);
+  let linked = 0;
+  let failed = 0;
+  const state = { missing: 0 };
+
+  // metafields, grouped into metafieldsSet batches of 25
+  const sets = [];
+  for (const r of pending.filter((x) => x.kind === "metafield")) {
+    if (ctx.shouldStop?.()) break;
+    const ownerId = await mapGid(ctx, r.ownerSourceId);
+    if (!ownerId || !writable(ownerId)) continue;
+    const value = await remapReferenceValue(ctx, r.type, r.value);
+    if (!value) {
+      logMissingReference(ctx, r, state);
+      continue;
+    }
+    sets.push({ ownerId, namespace: r.namespace, key: r.key, type: r.type, value, label: r.label });
+  }
+  for (const batch of chunk(sets, 25)) {
+    try {
+      const d = await gql(ctx.target, M_PENDING_METAFIELDS_SET, {
+        metafields: batch.map(({ label, ...m }) => (void label, m)),
+      });
+      const errs = d?.metafieldsSet?.userErrors || [];
+      if (errs.length) {
+        failed += batch.length;
+        ctx.onLog(`  ⚠ References not linked (${batch.map((m) => m.label).slice(0, 3).join(", ")}…) — ${errText(errs)}`);
+      } else {
+        linked += batch.length;
+      }
+    } catch (err) {
+      failed += batch.length;
+      ctx.onLog(`  ⚠ References not linked — ${String(err.message).slice(0, 100)}`);
+    }
+    await sleep(200);
+  }
+
+  // metaobject fields, one update per entry
+  const byEntry = new Map();
+  for (const r of pending.filter((x) => x.kind === "metaobject")) {
+    const k = `${r.metaobjectType}/${r.handle}`;
+    if (!byEntry.has(k)) byEntry.set(k, []);
+    byEntry.get(k).push(r);
+  }
+  for (const refs of byEntry.values()) {
+    if (ctx.shouldStop?.()) break;
+    const { metaobjectType, handle, label } = refs[0];
+    let id = null;
+    try {
+      const d = await gql(ctx.target, Q_TARGET_METAOBJECT_BY_HANDLE, { handle: { type: metaobjectType, handle } });
+      id = d?.metaobjectByHandle?.id || null;
+    } catch {
+      id = null;
+    }
+    if (!id || !writable(id)) continue;
+    const fields = [];
+    for (const r of refs) {
+      const value = await remapReferenceValue(ctx, r.type, r.value);
+      if (value) fields.push({ key: r.key, value });
+      else logMissingReference(ctx, r, state);
+    }
+    if (!fields.length) continue;
+    try {
+      const d = await gql(ctx.target, M_PENDING_METAOBJECT_UPDATE, { id, metaobject: { fields } });
+      const errs = d?.metaobjectUpdate?.userErrors || [];
+      if (errs.length) {
+        failed += fields.length;
+        ctx.onLog(`  ⚠ ${label}: references not linked — ${errText(errs)}`);
+      } else {
+        linked += fields.length;
+      }
+    } catch (err) {
+      failed += fields.length;
+      ctx.onLog(`  ⚠ ${label}: references not linked — ${String(err.message).slice(0, 100)}`);
+    }
+    await sleep(160);
+  }
+
+  const missing = state.missing;
+  if (missing > 50) ctx.onLog(`  … and ${missing - 50} more left empty.`);
+  ctx.onLog(
+    `References: ${linked} linked` +
+      (missing ? ` · ${missing} still point at items that aren't on this store (left empty — copy those items, then run again)` : "") +
+      (failed ? ` · ${failed} refused by Shopify` : ""),
+  );
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 //  PAGES
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1542,7 +1782,7 @@ const Q_PAGES = `#graphql
       pageInfo { hasNextPage endCursor }
       edges { node {
         id title handle body isPublished publishedAt templateSuffix
-        metafields(first: 50) { edges { node { namespace key value type } } }
+        metafields(first: 50) { pageInfo { hasNextPage endCursor } edges { node { namespace key value type } } }
       } }
     }
   }`;
@@ -1611,11 +1851,18 @@ async function migratePages(ctx) {
       }
       if (ctx.backup) await ctx.backup.page(existingPageId, pg.title, pageBody);
       try {
-        const upd = await gql(target, M_PAGE_UPDATE, {
+        let upd = await gql(target, M_PAGE_UPDATE, {
           id: existingPageId,
           page: pageBody,
         });
-        const uerrs = upd?.pageUpdate?.userErrors;
+        let uerrs = upd?.pageUpdate?.userErrors;
+        if (uerrs?.length && pageBody.metafields?.length) {
+          onLog(`  ⚠ ${pg.title}: metafields rejected — ${errText(uerrs)}`);
+          const { metafields, ...noMf } = pageBody;
+          void metafields;
+          upd = await gql(target, M_PAGE_UPDATE, { id: existingPageId, page: noMf });
+          uerrs = upd?.pageUpdate?.userErrors;
+        }
         if (uerrs?.length) {
           counters.failed++;
           onLog(`✕ Update failed: ${pg.title} — ${errText(uerrs)}`);
@@ -1639,14 +1886,23 @@ async function migratePages(ctx) {
     }
 
     try {
-      const data = await gql(target, M_PAGE_CREATE, { page: pageBody });
-      const errs = data?.pageCreate?.userErrors;
+      let data = await gql(target, M_PAGE_CREATE, { page: pageBody });
+      let errs = data?.pageCreate?.userErrors;
+      if (errs?.length && pageBody.metafields?.length) {
+        onLog(`  ⚠ ${pg.title}: metafields rejected — ${errText(errs)}`);
+        const { metafields, ...noMf } = pageBody;
+        void metafields;
+        data = await gql(target, M_PAGE_CREATE, { page: noMf });
+        errs = data?.pageCreate?.userErrors;
+      }
       if (errs?.length) {
         counters.failed++;
         onLog(`✕ Failed: ${pg.title} — ${errText(errs)}`);
       } else {
         counters.created++;
         consume(data?.pageCreate?.page?.id);
+        // later steps (menus, references) find it by handle
+        if (data?.pageCreate?.page?.id) targetPageMap.set(pg.handle, data.pageCreate.page.id);
         onLog(`✓ Created: ${pg.title}`);
       }
     } catch (err) {
@@ -1667,7 +1923,7 @@ const Q_FILES = `#graphql
       edges { node {
         alt
         ... on MediaImage { id image { url } }
-        ... on GenericFile { id url }
+        ... on GenericFile { id url originalFileSize }
         ... on Video { id filename sources { url format mimeType } }
         ... on Model3d { id filename sources { url format } }
         ... on ExternalVideo { id originUrl }
@@ -1722,11 +1978,46 @@ function describeFile(f) {
   return { key: null, source: null, contentType: null };
 }
 
+// Ids of source files that are a product's images/media. Those are copied
+// with their product (productCreate media); uploading them here as well put
+// every product image into the target's Files twice.
+const Q_FILES_USED_IN_PRODUCTS = `#graphql
+  query FilesInProducts($cursor: String) {
+    files(first: 250, after: $cursor, query: "used_in:product") {
+      pageInfo { hasNextPage endCursor }
+      edges { node { id } }
+    }
+  }`;
+
+// Same name on the target but plainly a different file: another kind of file,
+// or (generic files, whose size is exact bytes) another size.
+function sameNameDifferentFile(meta, contentType, size) {
+  if (!meta) return false;
+  if (meta.contentType && contentType && meta.contentType !== contentType) return true;
+  return meta.size != null && size != null && String(meta.size) !== String(size);
+}
+
 async function migrateFiles(ctx) {
   const { source, target, onLog, counters, hasQuota, consume } = ctx;
-  const files = await fetchAll(source, Q_FILES, "files", {}, (n) =>
+  let files = await fetchAll(source, Q_FILES, "files", {}, (n) =>
     onLog(`Fetched ${n} files…`),
   );
+  // Only when products are part of this run — otherwise the Files copy is the
+  // only way those images reach this store.
+  if (ctx.types?.includes("products")) {
+    try {
+      const used = new Set((await fetchAll(source, Q_FILES_USED_IN_PRODUCTS, "files")).map((n) => n.id));
+      const before = files.length;
+      files = files.filter((f) => !f.id || !used.has(f.id));
+      const n = before - files.length;
+      if (n) {
+        counters.skipped += n;
+        onLog(`↪︎ ${n} file(s) are product images — they are copied with their products, not into Files.`);
+      }
+    } catch (err) {
+      onLog(`  ⚠ Couldn't tell which files are product images — ${String(err.message).slice(0, 100)}`);
+    }
+  }
   onLog(`Total ${files.length} files found. Importing…`);
 
   // existing target files, so a re-run doesn't duplicate the media library
@@ -1746,9 +2037,12 @@ async function migrateFiles(ctx) {
       continue;
     }
     if (key && existingKeys.has(key)) {
-      counters.skipped++;
-      onLog(`↪︎ Skipped (exists): ${key}`);
-      continue;
+      if (!sameNameDifferentFile(ctx._fileMeta?.get(key), contentType, f.originalFileSize ?? null)) {
+        counters.skipped++;
+        onLog(`↪︎ Skipped (exists): ${key}`);
+        continue;
+      }
+      onLog(`  ⚠ ${key}: a different file with this name is already here — uploading this one too (Shopify gives it a new name).`);
     }
     // Shopify accepts an IMAGE or generic FILE straight from a URL, but a
     // VIDEO or MODEL_3D has to be pushed through stagedUploadsCreate — handing
@@ -1921,7 +2215,10 @@ async function createTargetMetaobjectDef(ctx, def, seen = new Set()) {
     return null;
   }
   const id = d?.metaobjectDefinitionCreate?.metaobjectDefinition?.id || null;
-  if (id) ctx.onLog(`✓ Definition ready: ${def.type}`);
+  if (id) {
+    ctx.record(id); // for Undo (no quota)
+    ctx.onLog(`✓ Definition ready: ${def.type}`);
+  }
   return id;
 }
 
@@ -1937,6 +2234,15 @@ const M_METAOBJECT_DEF_CREATE = `#graphql
   mutation DefCreate($definition: MetaobjectDefinitionCreateInput!) {
     metaobjectDefinitionCreate(definition: $definition) {
       metaobjectDefinition { id type }
+      userErrors { field message }
+    }
+  }`;
+
+// sync mode: an entry that is already here gets the source's field values
+const M_METAOBJECT_UPSERT = `#graphql
+  mutation ObjUpsert($handle: MetaobjectHandleInput!, $metaobject: MetaobjectUpsertInput!) {
+    metaobjectUpsert(handle: $handle, metaobject: $metaobject) {
+      metaobject { id }
       userErrors { field message }
     }
   }`;
@@ -2018,6 +2324,17 @@ async function migrateMetaobjects(ctx) {
         if (REFERENCE_TYPE_RE.test(type)) {
           const value = await remapReferenceValue(ctx, type, f.value);
           if (value) fields.push({ key: f.key, value });
+          else {
+            notePendingReference(ctx, {
+              kind: "metaobject",
+              metaobjectType: def.type,
+              handle: o.handle,
+              label: `${def.type}/${o.handle}`,
+              key: f.key,
+              type,
+              value: f.value,
+            });
+          }
         } else if (!hasCrossStoreGid(f.value)) {
           fields.push({ key: f.key, value: f.value });
         }
@@ -2028,7 +2345,21 @@ async function migrateMetaobjects(ctx) {
         });
         const errs = data?.metaobjectCreate?.userErrors;
         if (errs?.length) {
-          if (/taken|exists|in use/i.test(errText(errs))) {
+          if (/taken|exists|in use/i.test(errText(errs)) && ctx.mode === "sync") {
+            // Sync keeps entries that are already here up to date.
+            const up = await gql(target, M_METAOBJECT_UPSERT, {
+              handle: { type: def.type, handle: o.handle },
+              metaobject: { fields },
+            });
+            const uerrs = up?.metaobjectUpsert?.userErrors;
+            if (uerrs?.length) {
+              counters.failed++;
+              onLog(`✕ Update failed: ${def.type}/${o.handle} — ${errText(uerrs)}`);
+            } else {
+              counters.updated++;
+              existed++;
+            }
+          } else if (/taken|exists|in use/i.test(errText(errs))) {
             counters.skipped++;
             existed++;
           } else {
@@ -2049,7 +2380,7 @@ async function migrateMetaobjects(ctx) {
       await sleep(160);
     }
     if (objs.length) {
-      onLog(`  ${def.type}: ${created} created · ${existed} already there`);
+      onLog(`  ${def.type}: ${created} created · ${existed} already there${ctx.mode === "sync" ? " (kept up to date)" : ""}`);
     }
   }
 }
@@ -2183,6 +2514,16 @@ async function migrateShopMetafields(ctx) {
     if (src.edges.length) onLog(`Store metafields: nothing new to copy (${src.edges.length} on the source).`);
     return;
   }
+  // keep the values a sync overwrites (store metafields that were already set)
+  const overwritten = todo.filter((m) => m.existed);
+  if (ctx.backup && overwritten.length) {
+    await ctx.backup.raw(
+      "shopMetafields",
+      tgt.id,
+      "store metafields",
+      { metafields: metafieldBefore(overwritten, tgt.edges.map((e) => e.node)) },
+    );
+  }
   for (let i = 0; i < todo.length; i += 25) {
     const batch = todo.slice(i, i + 25);
     try {
@@ -2297,6 +2638,7 @@ async function migrateMetafields(ctx) {
           },
         });
         let errs = data?.metafieldDefinitionCreate?.userErrors;
+        let createdDefId = data?.metafieldDefinitionCreate?.createdDefinition?.id || null;
         let viaStandard = false;
         if (errs?.length && isStandardDefinitionError(errText(errs))) {
           const std = await gql(target, M_STANDARD_DEF_ENABLE, {
@@ -2306,6 +2648,7 @@ async function migrateMetafields(ctx) {
             pin: d.pinnedPosition != null,
           });
           errs = std?.standardMetafieldDefinitionEnable?.userErrors;
+          createdDefId = std?.standardMetafieldDefinitionEnable?.createdDefinition?.id || null;
           viaStandard = true;
         }
         if (errs?.length && /taken|exists|in use|already enabled/i.test(errText(errs))) {
@@ -2316,7 +2659,7 @@ async function migrateMetafields(ctx) {
           onLog(`✕ ${ownerType} ${d.namespace}.${d.key} — ${errText(errs)}`);
         } else {
           counters.created++;
-          consume();
+          consume(createdDefId); // recorded for Undo
           onLog(
             `✓ Definition: ${ownerType} ${d.namespace}.${d.key}${viaStandard ? " (Shopify standard definition switched on)" : ""}`,
           );
@@ -2426,8 +2769,10 @@ async function migrateCustomers(ctx) {
       const data = await gql(target, M_CUSTOMER_CREATE, { input });
       const errs = data?.customerCreate?.userErrors;
       if (errs?.length) {
-        counters.skipped++;
-        onLog(`↪︎ Skipped: ${customerRef(c)} — ${errText(errs)}`);
+        // "already taken" means it is already here; anything else is a failure
+        const taken = isAlreadyTaken(errs);
+        counters[taken ? "skipped" : "failed"]++;
+        onLog(`${taken ? "↪︎ Skipped" : "✕ Failed"}: ${customerRef(c)} — ${errText(errs)}`);
       } else {
         counters.created++;
         consume(data?.customerCreate?.customer?.id);
@@ -2662,8 +3007,10 @@ async function migrateOrders(ctx) {
       });
       const errs = data?.orderCreate?.userErrors;
       if (errs?.length) {
-        counters.skipped++;
-        onLog(`↪︎ Skipped: ${o.name} — ${errText(errs)}`);
+        // "already taken" means it is already here; anything else is a failure
+        const taken = isAlreadyTaken(errs);
+        counters[taken ? "skipped" : "failed"]++;
+        onLog(`${taken ? "↪︎ Skipped" : "✕ Failed"}: ${o.name} — ${errText(errs)}`);
       } else {
         counters.created++;
         consume(data?.orderCreate?.order?.id);
@@ -2803,8 +3150,10 @@ async function migrateDraftOrders(ctx) {
       const data = await gql(target, M_DRAFT_ORDER_CREATE, { input });
       const errs = data?.draftOrderCreate?.userErrors;
       if (errs?.length) {
-        counters.skipped++;
-        onLog(`↪︎ Skipped: ${o.name} — ${errText(errs)}`);
+        // "already taken" means it is already here; anything else is a failure
+        const taken = isAlreadyTaken(errs);
+        counters[taken ? "skipped" : "failed"]++;
+        onLog(`${taken ? "↪︎ Skipped" : "✕ Failed"}: ${o.name} — ${errText(errs)}`);
       } else {
         counters.created++;
         consume(data?.draftOrderCreate?.draftOrder?.id);
@@ -2849,7 +3198,7 @@ const M_REDIRECT_UPDATE = `#graphql
 
 const Q_TARGET_REDIRECT_BY_PATH = `#graphql
   query RedirectByPath($q: String!) {
-    urlRedirects(first: 1, query: $q) { edges { node { id path } } }
+    urlRedirects(first: 10, query: $q) { edges { node { id path target } } }
   }`;
 
 async function migrateRedirects(ctx) {
@@ -2875,8 +3224,8 @@ async function migrateRedirects(ctx) {
         q: `path:${qv(r.path)}`,
       });
       // search is fuzzy ("/a" can return "/a-b") — accept exact paths only
-      const hit = rr?.urlRedirects?.edges?.[0]?.node;
-      existingRedirect = hit && hit.path === r.path ? hit : null;
+      const hit = (rr?.urlRedirects?.edges || []).map((e) => e.node).find((n) => n.path === r.path);
+      existingRedirect = hit || null;
     } catch {
       /* ignore */
     }
@@ -2887,6 +3236,9 @@ async function migrateRedirects(ctx) {
         onLog(`↪︎ Skipped (exists): ${r.path}`);
         await sleep(120);
         continue;
+      }
+      if (ctx.backup && existingRedirect.target !== r.target) {
+        await ctx.backup.raw("redirect", existingRedirect.id, r.path, { path: existingRedirect.path, target: existingRedirect.target });
       }
       try {
         const upd = await gql(target, M_REDIRECT_UPDATE, {
@@ -2922,8 +3274,10 @@ async function migrateRedirects(ctx) {
       });
       const errs = data?.urlRedirectCreate?.userErrors;
       if (errs?.length) {
-        counters.skipped++;
-        onLog(`↪︎ Skipped: ${r.path} — ${errText(errs)}`);
+        // "already taken" means it is already here; anything else is a failure
+        const taken = isAlreadyTaken(errs);
+        counters[taken ? "skipped" : "failed"]++;
+        onLog(`${taken ? "↪︎ Skipped" : "✕ Failed"}: ${r.path} — ${errText(errs)}`);
       } else {
         counters.created++;
         consume(data?.urlRedirectCreate?.urlRedirect?.id);
@@ -2960,7 +3314,7 @@ const Q_BLOG_ARTICLES = `#graphql
           id title handle body summary tags isPublished publishedAt templateSuffix
           author { name }
           image { url altText }
-          metafields(first: 50) { edges { node { namespace key value type } } }
+          metafields(first: 50) { pageInfo { hasNextPage endCursor } edges { node { namespace key value type } } }
         } }
       }
     }
@@ -3067,6 +3421,7 @@ async function migrateBlogPosts(ctx) {
         targetBlogId = created?.blogCreate?.blog?.id ?? null;
         if (targetBlogId) {
           targetBlogs.set(blog.handle, targetBlogId);
+          ctx.record(targetBlogId); // for Undo (no quota)
           onLog(`✓ Blog ready: ${blog.title}`);
         } else if (berrs?.length) {
           onLog(`✕ Blog failed: ${blog.title} — ${errText(berrs)}`);
@@ -3145,11 +3500,18 @@ async function migrateBlogPosts(ctx) {
           // articleUpdate doesn't take blogId; drop it from the payload
           const articleNoBlog = { ...article };
           delete articleNoBlog.blogId;
+          if (ctx.backup) await ctx.backup.article(existingArticleId, a.title, articleNoBlog);
           let upd = await gql(target, M_ARTICLE_UPDATE, {
             id: existingArticleId,
             article: articleNoBlog,
           });
           let uerrs = upd?.articleUpdate?.userErrors;
+          if (uerrs?.length && articleNoBlog.metafields?.length && !isImageFetchError(uerrs)) {
+            onLog(`  ⚠ ${a.title}: metafields rejected — ${errText(uerrs)}`);
+            delete articleNoBlog.metafields;
+            upd = await gql(target, M_ARTICLE_UPDATE, { id: existingArticleId, article: articleNoBlog });
+            uerrs = upd?.articleUpdate?.userErrors;
+          }
 
           // Same trade as the create path: keep the post's text up to date
           // even when its image can't be re-fetched.
@@ -3197,6 +3559,12 @@ async function migrateBlogPosts(ctx) {
       try {
         let data = await gql(target, M_ARTICLE_CREATE, { article });
         let errs = data?.articleCreate?.userErrors;
+        if (errs?.length && article.metafields?.length && !isImageFetchError(errs)) {
+          onLog(`  ⚠ ${a.title}: metafields rejected — ${errText(errs)}`);
+          delete article.metafields;
+          data = await gql(target, M_ARTICLE_CREATE, { article });
+          errs = data?.articleCreate?.userErrors;
+        }
 
         // Losing a whole post because its picture was slow to download is the
         // wrong trade. Try again without the image and tell the merchant which
@@ -3220,8 +3588,10 @@ async function migrateBlogPosts(ctx) {
         }
 
         if (errs?.length) {
-          counters.skipped++;
-          onLog(`↪︎ Skipped article: ${a.title} — ${errText(errs)}`);
+          // "already taken" means it is already here; anything else is a failure
+          const taken = isAlreadyTaken(errs);
+          counters[taken ? "skipped" : "failed"]++;
+          onLog(`${taken ? "↪︎ Skipped article" : "✕ Article failed"}: ${a.title} — ${errText(errs)}`);
         } else {
           counters.created++;
           consume(data?.articleCreate?.article?.id);
@@ -3252,10 +3622,10 @@ const Q_MENUS = `#graphql
       pageInfo { hasNextPage endCursor }
       edges { node {
         id title handle
-        items { id title type url tags
-          items { id title type url tags
-            items { id title type url tags
-              items { id title type url tags }
+        items { id title type url tags resourceId
+          items { id title type url tags resourceId
+            items { id title type url tags resourceId
+              items { id title type url tags resourceId }
             }
           }
         }
@@ -3320,28 +3690,72 @@ function relativizeUrl(url) {
 // Links to customer account pages (Orders, Profile) point at the source
 // store's own account pages by id; the target has its own and Shopify
 // rejects any other. Such links are dropped rather than failing the menu.
-function mapMenuItems(items) {
-  return (items || [])
-    .filter((i) => i.type !== "CUSTOMER_ACCOUNT_PAGE")
-    .map(mapMenuItem);
+async function mapMenuItems(ctx, items) {
+  const out = [];
+  for (const i of items || []) {
+    if (i.type === "CUSTOMER_ACCOUNT_PAGE") continue;
+    const node = await mapMenuItem(ctx, i);
+    if (node) out.push(node);
+  }
+  return out;
 }
 
 // Menus Shopify creates and manages on every store itself.
 const SYSTEM_MENU_HANDLES = new Set(["customer-account-main-menu"]);
 
-function mapMenuItem(item) {
-  const isResource = RESOURCE_MENU_TYPES.has(item.type);
+// Menu item types that link a resource and can point at the target's own copy
+// of it (resourceId); a link that can't be resolved falls back to a URL.
+const LINKABLE_MENU_TYPES = new Set(["COLLECTION", "PRODUCT", "PAGE", "BLOG", "ARTICLE", "METAOBJECT"]);
+
+// source blog handle (from the item's /blogs/<handle> url) → target blog id
+async function targetBlogIdForMenu(ctx, url) {
+  const handle = /\/blogs\/([^/?#]+)/.exec(relativizeUrl(url))?.[1];
+  if (!handle) return null;
+  if (!ctx._menuBlogs) {
+    ctx._menuBlogs = new Map();
+    try {
+      for (const b of await fetchAll(ctx.target, Q_TARGET_BLOGS_ALL, "blogs")) ctx._menuBlogs.set(b.handle, b.id);
+    } catch {
+      /* no index — blog links stay URLs */
+    }
+  }
+  return ctx._menuBlogs.get(decodeURIComponent(handle)) || null;
+}
+
+async function mapMenuItem(ctx, item) {
+  // Point the link at this store's own product/collection/page/blog/article/
+  // metaobject when it is here, so it keeps working if the handle changes.
+  let resourceId = null;
+  if (LINKABLE_MENU_TYPES.has(item.type)) {
+    try {
+      resourceId =
+        item.type === "BLOG"
+          ? await targetBlogIdForMenu(ctx, item.url)
+          : item.resourceId
+            ? await mapGid(ctx, item.resourceId)
+            : null;
+    } catch {
+      resourceId = null;
+    }
+  }
+  if (item.type === "METAOBJECT" && !resourceId && !item.url) {
+    ctx.onLog(`  ⚠ Menu link "${item.title}" left out — the metaobject it opens isn't on this store`);
+    return null;
+  }
+  const isResource = !resourceId && (RESOURCE_MENU_TYPES.has(item.type) || item.type === "METAOBJECT");
   const node = {
     title: item.title,
     type: isResource ? "HTTP" : item.type,
     tags: item.tags || [],
   };
-  // FRONTPAGE / SEARCH don't take a url; everything else uses the source url
-  if (node.type !== "FRONTPAGE" && node.type !== "SEARCH") {
+  if (resourceId) node.resourceId = resourceId;
+  // FRONTPAGE / SEARCH don't take a url, a linked resource goes by its id;
+  // everything else uses the source url
+  if (node.type !== "FRONTPAGE" && node.type !== "SEARCH" && !resourceId) {
     node.url = isResource ? relativizeUrl(item.url) : item.url || "/";
   }
   if (item.items?.length) {
-    node.items = mapMenuItems(item.items);
+    node.items = await mapMenuItems(ctx, item.items);
   }
   return node;
 }
@@ -3385,12 +3799,13 @@ async function migrateMenus(ctx) {
         );
         continue;
       }
+      if (ctx.backup) await ctx.backup.menu(existingMenuId, m.title);
       try {
         const data = await gql(target, M_MENU_UPDATE, {
           id: existingMenuId,
           title: m.title,
           handle: m.handle,
-          items: mapMenuItems(m.items),
+          items: await mapMenuItems(ctx, m.items),
         });
         const errs = data?.menuUpdate?.userErrors;
         if (errs?.length) {
@@ -3417,7 +3832,7 @@ async function migrateMenus(ctx) {
       const data = await gql(target, M_MENU_CREATE, {
         title: m.title,
         handle: m.handle,
-        items: mapMenuItems(m.items),
+        items: await mapMenuItems(ctx, m.items),
       });
       const errs = data?.menuCreate?.userErrors;
       if (errs?.length) {
@@ -3625,7 +4040,7 @@ async function discountItemsInput(ctx, items) {
       const d = await gql(ctx.target, Q_TARGET_VARIANT_BY_SKU, {
         q: `sku:${qv(v.sku)}`,
       });
-      const id = d?.productVariants?.edges?.[0]?.node?.id;
+      const id = exactSkuHit(d?.productVariants?.edges, v.sku)?.id;
       if (!id) return { error: `variant SKU "${v.sku}" isn't on this store yet` };
       productVariantsToAdd.push(id);
     }
@@ -4117,8 +4532,15 @@ async function migrateGiftCards(ctx) {
       ctx.notCreated(`${label} (${g.balance.amount} ${g.balance.currencyCode})`);
       continue;
     }
+    // initialValue is deprecated (2026-10); initialAmount in this store's own
+    // currency issues the same card initialValue did.
+    if (ctx._targetCurrency === undefined) {
+      ctx._targetCurrency = (await gql(target, Q_SHOP_UNITS).catch(() => null))?.shop?.currencyCode || null;
+    }
     const input = {
-      initialValue: String(g.balance.amount),
+      ...(ctx._targetCurrency
+        ? { initialAmount: { amount: String(g.balance.amount), currencyCode: ctx._targetCurrency } }
+        : { initialValue: String(g.balance.amount) }),
       note: `${g.note ? `${g.note} ` : ""}[zss-gc-${sid}] Copied by ZS StoreSync from gift card …${g.lastCharacters}`.slice(0, 5000),
     };
     if (g.expiresOn) input.expiresOn = g.expiresOn;
@@ -4167,7 +4589,7 @@ async function migrateGiftCards(ctx) {
 //  hasn't written yet; sync replaces them.
 // ═════════════════════════════════════════════════════════════════════════════
 const Q_SHOP_POLICIES = `#graphql
-  query ShopPolicies { shop { shopPolicies { type title body } } }`;
+  query ShopPolicies { shop { shopPolicies { id type title body } } }`;
 
 const M_SHOP_POLICY_UPDATE = `#graphql
   mutation UpdatePolicy($shopPolicy: ShopPolicyInput!) {
@@ -4192,6 +4614,7 @@ async function migratePolicies(ctx) {
     throw err;
   }
   const have = new Map(tgt.map((p) => [p.type, p.body || ""]));
+  const tgtIds = new Map(tgt.map((p) => [p.type, p.id]));
   for (const p of src) {
     if (ctx.stopOnQuota()) {
       onLog("Quota reached — stopping policies.");
@@ -4220,6 +4643,9 @@ async function migratePolicies(ctx) {
     if (ctx.dryRun) {
       counters.skipped++;
       continue;
+    }
+    if (ctx.backup && existing.trim() && tgtIds.get(p.type)) {
+      await ctx.backup.raw("policy", tgtIds.get(p.type), label, { type: p.type, body: existing });
     }
     try {
       const d = await gql(target, M_SHOP_POLICY_UPDATE, { shopPolicy: { type: p.type, body: p.body } });
@@ -4558,16 +4984,23 @@ async function migrateTheme(ctx) {
 //  that item has no backup.
 // ═════════════════════════════════════════════════════════════════════════════
 const Q_BACKUP_PRODUCT = `#graphql
-  query BackupProduct($id: ID!, $keys: [String!], $cursor: String) {
+  query BackupProduct($id: ID!, $keys: [String!], $cursor: String, $vfirst: Int!, $vkeys: [String!], $vmfFirst: Int!) {
     product(id: $id) {
       title handle descriptionHtml vendor productType tags status templateSuffix
+      requiresSellingPlan
+      category { id }
       seo { title description }
       metafields(first: 250, keys: $keys) { edges { node { namespace key value type } } }
-      variants(first: 250, after: $cursor) {
+      variants(first: $vfirst, after: $cursor) {
         pageInfo { hasNextPage endCursor }
         edges { node {
-          id price compareAtPrice sku barcode
-          inventoryItem { measurement { weight { value unit } } }
+          id price compareAtPrice sku barcode taxable inventoryPolicy
+          inventoryItem {
+            tracked requiresShipping countryCodeOfOrigin harmonizedSystemCode
+            unitCost { amount }
+            measurement { weight { value unit } }
+          }
+          metafields(first: $vmfFirst, keys: $vkeys) { edges { node { namespace key value type } } }
         } }
       }
     }
@@ -4592,6 +5025,48 @@ const Q_BACKUP_PAGE = `#graphql
     }
   }`;
 
+// What a sync writes on a variant besides price/SKU/barcode, flattened for
+// productWouldChange (and the variant metafield keys, so they are kept too).
+function backupSellingFields(v) {
+  const { variant, inventoryItem } = variantSellingFields(v);
+  return {
+    ...variant,
+    tracked: inventoryItem.tracked,
+    requiresShipping: inventoryItem.requiresShipping,
+    countryCodeOfOrigin: inventoryItem.countryCodeOfOrigin,
+    harmonizedSystemCode: inventoryItem.harmonizedSystemCode,
+    cost: inventoryItem.cost,
+    metafields: (v.metafields?.edges || [])
+      .map((e) => e.node)
+      .filter((m) => !isReservedNamespace(m.namespace))
+      .map((m) => ({ namespace: m.namespace, key: m.key, value: m.value })),
+  };
+}
+
+const Q_BACKUP_ARTICLE = `#graphql
+  query BackupArticle($id: ID!, $keys: [String!]) {
+    article(id: $id) {
+      title handle body summary tags isPublished templateSuffix
+      author { name }
+      metafields(first: 250, keys: $keys) { edges { node { namespace key value type } } }
+    }
+  }`;
+
+const MENU_ITEM_FIELDS = `title type url resourceId tags`;
+const Q_BACKUP_MENU = `#graphql
+  query BackupMenu($id: ID!) {
+    menu(id: $id) {
+      title handle
+      items { ${MENU_ITEM_FIELDS}
+        items { ${MENU_ITEM_FIELDS}
+          items { ${MENU_ITEM_FIELDS}
+            items { ${MENU_ITEM_FIELDS} }
+          }
+        }
+      }
+    }
+  }`;
+
 const mfKeys = (mfs) => (mfs || []).map((m) => `${m.namespace}.${m.key}`).slice(0, 250);
 
 function makeBackupRecorder(ctx, onBackup) {
@@ -4603,15 +5078,26 @@ function makeBackupRecorder(ctx, onBackup) {
         let cursor = null;
         let tp = null;
         const edges = [];
-        for (let page = 0; page < 10; page++) {
-          const d = await gql(ctx.target, Q_BACKUP_PRODUCT, { id: gid, keys: mfKeys(input.metafields), cursor });
+        // variant metafield keys the sync writes; fewer variants per page when
+        // there are any, to keep the query under Shopify's cost limit
+        const vkeys = [...new Set(variantFields.flatMap((f) => (f.metafields || []).map((m) => `${m.namespace}.${m.key}`)))].slice(0, 50);
+        const vfirst = vkeys.length ? Math.max(5, Math.floor(600 / (vkeys.length + 2))) : 250;
+        for (let page = 0; page < 500; page++) {
+          const d = await gql(ctx.target, Q_BACKUP_PRODUCT, {
+            id: gid,
+            keys: mfKeys(input.metafields),
+            cursor,
+            vfirst: Math.min(vfirst, 250),
+            vkeys,
+            vmfFirst: Math.max(1, vkeys.length),
+          });
           if (!d?.product) return;
           if (!tp) tp = d.product;
           edges.push(...(d.product.variants?.edges || []));
           cursor = d.product.variants?.pageInfo?.hasNextPage ? d.product.variants.pageInfo.endCursor : null;
           if (!cursor) break;
         }
-        const snap = productSnapshot({ ...tp, variants: { edges } }, input.metafields);
+        const snap = productSnapshot({ ...tp, variants: { edges } }, input.metafields, vkeys);
         if (productWouldChange(snap, input, variantFields)) await onBackup("product", gid, label, snap);
       } catch (err) {
         failed(label, err);
@@ -4633,6 +5119,34 @@ function makeBackupRecorder(ctx, onBackup) {
         if (!d?.page) return;
         const snap = pageSnapshot(d.page, input.metafields);
         if (pageWouldChange(snap, input)) await onBackup("page", gid, label, snap);
+      } catch (err) {
+        failed(label, err);
+      }
+    },
+    async article(gid, label, input) {
+      try {
+        const d = await gql(ctx.target, Q_BACKUP_ARTICLE, { id: gid, keys: mfKeys(input.metafields) });
+        if (!d?.article) return;
+        const snap = articleSnapshot(d.article, input.metafields);
+        if (articleWouldChange(snap, input)) await onBackup("article", gid, label, snap);
+      } catch (err) {
+        failed(label, err);
+      }
+    },
+    // menus are replaced whole, so the whole menu is kept
+    async menu(gid, label) {
+      try {
+        const d = await gql(ctx.target, Q_BACKUP_MENU, { id: gid });
+        if (!d?.menu) return;
+        await onBackup("menu", gid, label, menuSnapshot(d.menu));
+      } catch (err) {
+        failed(label, err);
+      }
+    },
+    // what the caller already read from this store (policy text, a redirect)
+    async raw(kind, gid, label, snap) {
+      try {
+        await onBackup(kind, gid, label, snap);
       } catch (err) {
         failed(label, err);
       }
@@ -4692,12 +5206,29 @@ const Q_SOURCE_INVENTORY = `#graphql
       pageInfo { hasNextPage endCursor }
       edges { node {
         id tracked
-        variant { title sku product { handle title } }
-        inventoryLevels(first: 10) { edges { node {
+        variants(first: 1) { nodes { title sku product { handle title } } }
+        inventoryLevels(first: 20) {
+          pageInfo { hasNextPage endCursor }
+          edges { node {
+            location { name }
+            quantities(names: ["available"]) { name quantity }
+          } }
+        }
+      } }
+    }
+  }`;
+
+// an item stocked at more than 20 locations: the rest of its levels
+const Q_SOURCE_MORE_LEVELS = `#graphql
+  query SourceMoreLevels($id: ID!, $cursor: String) {
+    inventoryItem(id: $id) {
+      inventoryLevels(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        edges { node {
           location { name }
           quantities(names: ["available"]) { name quantity }
-        } } }
-      } }
+        } }
+      }
     }
   }`;
 
@@ -4707,12 +5238,15 @@ const Q_LOCATIONS = `#graphql
   }`;
 
 const Q_TARGET_VARIANT_STOCK = `#graphql
-  query TargetVariantStock($handle: String!) {
-    productByHandle(handle: $handle) {
-      variants(first: 100) { edges { node {
-        title sku
-        inventoryItem { id tracked }
-      } } }
+  query TargetVariantStock($handle: String!, $cursor: String) {
+    productByHandle: productByIdentifier(identifier: { handle: $handle }) {
+      variants(first: 250, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        edges { node {
+          title sku
+          inventoryItem { id tracked }
+        } }
+      }
     }
   }`;
 
@@ -4764,6 +5298,87 @@ async function setStock(ctx, quantities) {
   return errs;
 }
 
+// The stock of one product just created by an instant sync, location by
+// location (matched by name, like migrateInventory). Part of creating the
+// product, so it uses no stock-level quota.
+const Q_SOURCE_PRODUCT_STOCK = `#graphql
+  query SourceProductStock($id: ID!, $cursor: String) {
+    product(id: $id) {
+      variants(first: 25, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          title sku
+          inventoryItem {
+            tracked
+            inventoryLevels(first: 20) { nodes { location { name } quantities(names: ["available"]) { name quantity } } }
+          }
+        }
+      }
+    }
+  }`;
+
+async function copyStockForNewProduct(ctx, sourceProductId, targetHandle, title) {
+  try {
+    if (!ctx._stockLocations) {
+      const names = (d) => (d?.locations?.edges || []).map((e) => e.node);
+      const src = names(await gql(ctx.source, Q_LOCATIONS));
+      const tgt = names(await gql(ctx.target, Q_LOCATIONS));
+      ctx._stockLocations = { src, tgt, byName: new Map(tgt.map((l) => [l.name.toLowerCase(), l])) };
+    }
+    const { src, tgt, byName } = ctx._stockLocations;
+    const oneToOne = src.length === 1 && tgt.length === 1;
+    const locationFor = (name) => byName.get(String(name).toLowerCase()) || (oneToOne ? tgt[0] : null);
+
+    const sourceVariants = [];
+    let cursor = null;
+    do {
+      const d = await gql(ctx.source, Q_SOURCE_PRODUCT_STOCK, { id: sourceProductId, cursor });
+      const conn = d?.product?.variants;
+      sourceVariants.push(...(conn?.nodes || []));
+      cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+    } while (cursor);
+
+    const targetVariants = [];
+    cursor = null;
+    do {
+      const d = await gql(ctx.target, Q_TARGET_VARIANT_STOCK, { handle: targetHandle, cursor });
+      const conn = d?.productByHandle?.variants;
+      targetVariants.push(...(conn?.edges || []).map((e) => e.node));
+      cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+    } while (cursor);
+
+    const quantities = [];
+    for (const sv of sourceVariants) {
+      if (!sv.inventoryItem?.tracked) continue;
+      const match =
+        targetVariants.find((v) => v.title === sv.title) ||
+        (sv.sku && targetVariants.find((v) => v.sku === sv.sku));
+      if (!match?.inventoryItem?.id) continue;
+      for (const level of sv.inventoryItem.inventoryLevels?.nodes || []) {
+        const location = locationFor(level.location?.name);
+        if (!location) continue;
+        quantities.push({
+          inventoryItemId: match.inventoryItem.id,
+          locationId: location.id,
+          quantity: level.quantities?.[0]?.quantity ?? 0,
+          changeFromQuantity: null,
+        });
+      }
+    }
+    if (!quantities.length) return;
+    for (const batch of chunk(quantities, 250)) {
+      const errs = await setStock(ctx, batch);
+      if (errs.length) {
+        ctx.onLog(`  ⚠ Stock not copied for ${title} — ${errText(errs)}`);
+        return;
+      }
+    }
+    ctx.onLog(`  + stock copied for ${title}`);
+  } catch (err) {
+    ctx.onLog(`  ⚠ Stock not copied for ${title} — ${String(err.message).slice(0, 100)}`);
+  }
+}
+
 async function migrateInventory(ctx) {
   const { source, target, onLog, counters, consume } = ctx;
 
@@ -4793,11 +5408,17 @@ async function migrateInventory(ctx) {
   const targetVariants = new Map();
   const variantsOf = async (handle) => {
     if (!targetVariants.has(handle)) {
-      const d = await gql(target, Q_TARGET_VARIANT_STOCK, { handle });
-      targetVariants.set(
-        handle,
-        (d?.productByHandle?.variants?.edges || []).map((e) => e.node),
-      );
+      // every variant, not just the first 100
+      const list = [];
+      let cursor = null;
+      let pages = 0;
+      do {
+        const d = await gql(target, Q_TARGET_VARIANT_STOCK, { handle, cursor });
+        const conn = d?.productByHandle?.variants;
+        list.push(...(conn?.edges || []).map((e) => e.node));
+        cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+      } while (cursor && ++pages < 20);
+      targetVariants.set(handle, list);
     }
     return targetVariants.get(handle);
   };
@@ -4807,7 +5428,8 @@ async function migrateInventory(ctx) {
       onLog("Quota reached — stopping stock levels.");
       break;
     }
-    const variant = item.variant;
+    // InventoryItem.variant is deprecated (2026-10); an item has one variant
+    const variant = item.variants?.nodes?.[0] || null;
     const name = `${variant?.product?.title} / ${variant?.title}`;
     if (!variant || !item.tracked) {
       counters.skipped++;
@@ -4823,6 +5445,13 @@ async function migrateInventory(ctx) {
         counters.skipped++;
         onLog(`↪︎ Skipped (not on this store): ${name}`);
         continue;
+      }
+      // more than 20 locations: read the rest of this item's levels
+      if (item.inventoryLevels?.pageInfo?.hasNextPage) {
+        await pageRest(item.inventoryLevels, async (cursor) => {
+          const d = await gql(source, Q_SOURCE_MORE_LEVELS, { id: item.id, cursor });
+          return d?.inventoryItem?.inventoryLevels;
+        });
       }
 
       const quantities = [];
@@ -4977,7 +5606,7 @@ const Q_PRODUCT_OPTIONS_ALL = `#graphql
 
 const Q_TARGET_PRODUCT_OPTIONS = `#graphql
   query TargetProductOptions($handle: String!) {
-    productByHandle(handle: $handle) { options { id name optionValues { id name } } }
+    productByHandle: productByIdentifier(identifier: { handle: $handle }) { options { id name optionValues { id name } } }
   }`;
 
 // source menu / link gid → target gid (menus by handle, links by position)
@@ -5316,6 +5945,7 @@ export async function runMigration({
         }
         return realTarget.graphql(query, options);
       },
+      refresh: realTarget.refresh ? () => realTarget.refresh() : undefined,
     };
   }
   const counters = { created: 0, updated: 0, skipped: 0, failed: 0 };
@@ -5368,17 +5998,27 @@ export async function runMigration({
     // record a created item for Undo without counting it against quota
     // (a market's catalog, a company's price list...)
     record: (gid) => {
-      if (gid && !dryRun) onCreated(gid);
+      if (gid && !dryRun) {
+        onCreated(gid);
+        ctx._createdSet.add(gid);
+      }
     },
     // gid: what was created, so the run can be undone later
     consume: (gid) => {
       consume(currentType);
-      if (gid) onCreated(gid);
+      if (gid) {
+        onCreated(gid);
+        ctx._createdSet.add(gid);
+      }
     },
+    // what this run created, so the reference pass only edits those (migrate)
+    _createdSet: new Set(),
+    shouldStop,
     setType: (t) => {
       currentType = t;
     },
     dryRun,
+    types,
     options: options || {},
     priceRule: ruleIsActive(priceRule) ? priceRule : null,
     priceDecimals: 2,
@@ -5427,6 +6067,16 @@ export async function runMigration({
       skipped: counters.skipped - before.skipped,
       failed: counters.failed - before.failed,
     };
+  }
+
+  // References that pointed at items a later step copied (S3): link them now
+  // that every step has run.
+  if (!shouldStop()) {
+    try {
+      await retryPendingReferences(ctx);
+    } catch (err) {
+      onLog(`✕ Linking references failed: ${String(err.message).slice(0, 160)}`);
+    }
   }
 
   const stopped = shouldStop();

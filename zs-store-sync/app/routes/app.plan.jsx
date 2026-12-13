@@ -15,6 +15,7 @@ import { brandStyles } from "./zs-styles.js";
 import { useT } from "../i18n";
 import { Lock, Undo, Zap, MessageCircle, Check } from "lucide-react";
 import { planHas } from "../lib/plan-features.js";
+import { billingIsTest } from "../lib/billing-test.js";
 import AffiliateReferralCard from "../components/AffiliateReferralCard";
 
 const APP_HANDLE = "zs-storesync";
@@ -60,6 +61,7 @@ async function loaderData(shop, extra = {}) {
     lockedUntilLabel: locked ? fmtLockDate(usage.lockedUntil) : null,
     // scheduled downgrade, if any
     pendingPlan: usage.pendingPlan || null,
+    frozen: !!usage.frozen,
     activated: null,
     cleanBillingParams: false,
     ...extra,
@@ -139,17 +141,34 @@ export const loader = async ({ request }) => {
 //     take effect when the current billing period ends. Free = cancel the
 //     subscription now (no renewal, no refund) but keep the plan until the
 //     period ends. Lower paid tier = Shopify's APPLY_ON_NEXT_BILLING_CYCLE.
+const Q_SHOP_PLAN = `#graphql
+  query BillingShopPlan { shop { plan { partnerDevelopment } } }`;
+
+// Development stores (incl. the ones App Review uses) can't be charged real
+// money. A failed lookup counts as "not a dev store".
+async function isDevelopmentStore(admin) {
+  try {
+    const res = await admin.graphql(Q_SHOP_PLAN);
+    return (await res.json())?.data?.shop?.plan?.partnerDevelopment === true;
+  } catch {
+    return false;
+  }
+}
+
 export const action = async ({ request }) => {
-  const { billing, session } = await authenticate.admin(request);
+  const { billing, session, admin } = await authenticate.admin(request);
   const form = await request.formData();
   const plan = String(form.get("plan") || "");
   const interval = String(form.get("interval") || "monthly");
   const shop = session.shop;
-  // Test charges (no real money) when not in production, OR when BILLING_TEST is
-  // explicitly set — lets us exercise the billing flow on prod without charging.
-  const isTest =
-    process.env.BILLING_TEST === "true" ||
-    process.env.NODE_ENV !== "production";
+  // Test charges (no real money) on development stores, when not in
+  // production, OR when BILLING_TEST is explicitly set — the last lets us
+  // exercise the billing flow on prod without charging.
+  const isTest = billingIsTest({
+    billingTest: process.env.BILLING_TEST,
+    nodeEnv: process.env.NODE_ENV,
+    partnerDevelopment: await isDevelopmentStore(admin),
+  });
 
   if (![...PLAN_ORDER].includes(plan)) return { error: "Invalid plan." };
 
@@ -189,7 +208,12 @@ export const action = async ({ request }) => {
   if (!isUpgradeChange && inPaidPeriod) {
     if (usage.pendingPlan) {
       return {
-        error: `A change to ${usage.pendingPlan[0].toUpperCase() + usage.pendingPlan.slice(1)} is already scheduled for ${fmtLockDate(usage.lockedUntil || periodEnd)}. It will apply automatically when your current period ends.`,
+        error:
+          "A change to {plan} is already scheduled for {date}. It will apply automatically when your current period ends.",
+        errorVars: {
+          plan: usage.pendingPlan[0].toUpperCase() + usage.pendingPlan.slice(1),
+          date: fmtLockDate(usage.lockedUntil || periodEnd),
+        },
       };
     }
 
@@ -353,7 +377,7 @@ const pageStyles = `
 // ─── Plan data ────────────────────────────────────────────────────────────────
 const PLAN_META = {
   free: {
-    tagline: "Try every data type with a monthly allowance — no card needed.",
+    tagline: "Try most data types with a small monthly allowance — no card needed.",
     featureLabel: "Includes",
     featured: false,
     badge: null,
@@ -431,11 +455,11 @@ const DISPLAY_TYPES = [
 const faqs = [
   {
     q: "What counts toward my monthly quota?",
-    a: "Each new item created in this store by a migration or sync (product, page, file, etc.) counts once per billing cycle. Items that already exist and are skipped don't count, and neither do updates to existing items during a sync. The counter resets every 30 days.",
+    a: "Each new item created in this store by a migration or sync (product, page, file, etc.) counts once. Items that already exist and are skipped don't count, and updating an existing product, collection, page or other item during a sync doesn't count either. Stock levels and translations are different: every stock level or translation written counts, in a migration and in a sync. The counter resets every 30 days.",
   },
   {
     q: "What happens if I hit my limit?",
-    a: "New items of that data type stop being created until your quota resets or you upgrade. Other data types keep running, and a sync still updates items that already exist. Existing data in both stores is never deleted.",
+    a: "New items of that data type stop being created until your quota resets or you upgrade, and a migration stops writing stock levels or translations once their allowance is used. Other data types keep running. Existing data in both stores is never deleted.",
   },
   {
     q: "Can I change or cancel my plan later?",
@@ -541,6 +565,7 @@ export default function Plan() {
     pendingPlan,
     activated,
     cleanBillingParams,
+    frozen,
   } = useLoaderData();
 
   // Submit every plan change through one App Bridge fetcher. A native <form>
@@ -693,7 +718,23 @@ export default function Plan() {
                   color: "#9a3412",
                 }}
               >
-                {t(planFetcher.data.error)}
+                {t(
+                  planFetcher.data.error,
+                  planFetcher.data.errorVars && {
+                    ...planFetcher.data.errorVars,
+                    plan: t(planFetcher.data.errorVars.plan),
+                  },
+                )}
+              </div>
+            )}
+
+            {/* Shopify froze the subscription (unpaid bill) */}
+            {frozen && (
+              <div
+                className="zs-activated zs-reveal zs-d1"
+                style={{ background: "#fbeaea", border: "1px solid #f3d2d2", color: "#9a3412" }}
+              >
+                {t("Shopify has frozen your subscription, usually because a bill wasn't paid. Paid features are off and the Free limits apply until Shopify reactivates it.")}
               </div>
             )}
 

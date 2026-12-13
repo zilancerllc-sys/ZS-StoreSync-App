@@ -1,3 +1,4 @@
+import { networkSafeAction } from "../network-safe.js";
 import { useEffect, useState } from "react";
 import { useLoaderData, useFetcher, useNavigate, Link as RouterLink } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
@@ -12,6 +13,7 @@ import {
   readLocations,
   parseLocationMap,
   parseActivity,
+  LIVE_PAUSED_SUMMARY,
 } from "../live-inventory.server";
 import { brandStyles } from "./zs-styles.js";
 import { useT } from "../i18n";
@@ -24,6 +26,8 @@ import {
 } from "../lib/price-rules.js";
 import { defaultLocationMap, DEFAULT_GUARDS } from "../lib/inventory-guards.js";
 import { planHas } from "../lib/plan-features.js";
+import { tStatus } from "../lib/status-text.js";
+import { PLAN_TURNED_OFF_LIVE_SUMMARY } from "../credits.server";
 import { BadgePercent, Warehouse, Lock, AlertCircle, CheckCircle2, Loader2, Eye, PauseCircle } from "lucide-react";
 
 const fmtDate = (d) =>
@@ -47,8 +51,15 @@ export const loader = async ({ request }) => {
   };
   if (!conn) return { ...base, rule: DEFAULT_PRICE_RULE, live: null };
 
-  const rule = parsePriceRule(conn.priceRuleJson) || DEFAULT_PRICE_RULE;
+  const savedRule = parsePriceRule(conn.priceRuleJson) || DEFAULT_PRICE_RULE;
+  // A saved rule isn't applied on a plan without price rules (jobs.server.js
+  // drops it), so don't show it as on.
+  const rule = base.canPrice ? savedRule : { ...savedRule, enabled: false };
+  const ruleOffByPlan = !base.canPrice && !!savedRule.enabled;
   const settings = await getLiveSettings(shop, conn.sourceShop);
+  // Same for live stock: if the plan no longer includes it, it is off whatever
+  // the row still says (the plan change turns the row off too).
+  const liveOffByPlan = !base.canLive && !!settings?.enabled;
 
   let sourceLocations = [];
   let targetLocations = [];
@@ -70,13 +81,20 @@ export const loader = async ({ request }) => {
   return {
     ...base,
     rule,
+    ruleOffByPlan,
     live: {
-      enabled: !!settings?.enabled,
+      enabled: !!settings?.enabled && !liveOffByPlan,
       paused: !!settings?.pausedAt,
       pauseReason: settings?.pauseReason || null,
       pausedLabel: fmtDate(settings?.pausedAt),
       lastRunLabel: fmtDate(settings?.lastRunAt),
-      lastSummary: settings?.lastSummary || null,
+      // The pause text only means something while paused (the pause banner
+      // says it better); an old one left on a running sync is stale.
+      lastSummary: liveOffByPlan
+        ? PLAN_TURNED_OFF_LIVE_SUMMARY
+        : !settings?.pausedAt && settings?.lastSummary === LIVE_PAUSED_SUMMARY
+          ? null
+          : settings?.lastSummary || null,
       maxZeroPerBatch: settings?.maxZeroPerBatch ?? DEFAULT_GUARDS.maxZeroPerBatch,
       maxUnitChange: settings?.maxUnitChange ?? DEFAULT_GUARDS.maxUnitChange,
       activity: parseActivity(settings?.activityJson).slice(0, 20).map((a) => ({
@@ -99,6 +117,9 @@ const Q_PREVIEW = `#graphql
   }`;
 const Q_CURRENCY = `#graphql
   query PreviewCurrency { shop { currencyCode } }`;
+
+// A dropped connection shows an inline error on the card, not a crash page.
+export const clientAction = networkSafeAction;
 
 export const action = async ({ request }) => {
   const { session, admin } = await authenticate.admin(request);
@@ -135,8 +156,18 @@ export const action = async ({ request }) => {
       return { ok: true, intent, saved: true };
     }
     // Preview: the 10 most recently changed source products, nothing written.
-    const { admin: source } = await unauthenticated.admin(sourceShop);
-    const d = await gql(source, Q_PREVIEW);
+    let d;
+    try {
+      const { admin: source } = await unauthenticated.admin(sourceShop);
+      d = await gql(source, Q_PREVIEW);
+    } catch (err) {
+      return {
+        ok: false,
+        intent,
+        error: "Couldn't read products from the source store: {error}",
+        errorVars: { error: String(err?.message || err).slice(0, 120) },
+      };
+    }
     let decimals = 2;
     try {
       decimals = currencyDecimals((await gql(admin, Q_CURRENCY))?.shop?.currencyCode);
@@ -170,7 +201,12 @@ export const action = async ({ request }) => {
       const { admin: source } = await unauthenticated.admin(sourceShop);
       sourceLocations = await readLocations(source);
     } catch (err) {
-      return { ok: false, intent, error: `Couldn't read store locations: ${String(err?.message || err).slice(0, 120)}` };
+      return {
+        ok: false,
+        intent,
+        error: "Couldn't read store locations: {error}",
+        errorVars: { error: String(err?.message || err).slice(0, 120) },
+      };
     }
     const locationMap = {};
     for (const l of sourceLocations) locationMap[l.id] = String(form.get(`loc:${l.id}`) || "");
@@ -219,6 +255,7 @@ const pageStyles = `
   .zs-banner.ok{background:var(--zs-sage-soft);color:var(--zs-sage-deep);border:1px solid #d9e0c4;}
   .zs-banner.info{background:var(--zs-cream-tint);color:var(--zs-clay-deep);border:1px solid var(--zs-border);}
   .zs-banner a{color:inherit;font-weight:700;}
+  .zs-table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%;}
   .zs-table{width:100%;border-collapse:collapse;margin-top:12px;font-size:13px;}
   .zs-table th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:var(--zs-muted);padding:8px 10px;border-bottom:1px solid var(--zs-border);}
   .zs-table td{padding:8px 10px;border-bottom:1px solid var(--zs-border);}
@@ -279,7 +316,7 @@ export default function Rules() {
   );
 }
 
-function PriceRuleCard({ source, rule, canPrice }) {
+function PriceRuleCard({ source, rule, canPrice, ruleOffByPlan }) {
   const t = useT();
   const fetcher = useFetcher();
   const [r, setR] = useState(rule);
@@ -311,6 +348,7 @@ function PriceRuleCard({ source, rule, canPrice }) {
           <Lock size={15} />
           <span>
             {t("Price rules are on the Starter plan and up.")} <RouterLink to="/app/plan">{t("See plans")}</RouterLink>
+            {ruleOffByPlan ? ` ${t("Your saved price rule is kept but not applied on your current plan.")}` : ""}
           </span>
         </div>
       )}
@@ -362,7 +400,12 @@ function PriceRuleCard({ source, rule, canPrice }) {
         </label>
       </div>
       <label className="zs-check">
-        <input type="checkbox" checked={!!r.keepTargetPrices} onChange={set("keepTargetPrices")} />
+        <input
+          type="checkbox"
+          checked={!!r.keepTargetPrices}
+          onChange={set("keepTargetPrices")}
+          disabled={!canPrice || !r.enabled}
+        />
         <span>{t("Keep this store's prices on products that already exist here (new products still get prices)")}</span>
       </label>
       <p className="zs-note">
@@ -379,7 +422,7 @@ function PriceRuleCard({ source, rule, canPrice }) {
       </div>
       {res?.error && (
         <div className="zs-banner err">
-          <AlertCircle size={16} /> {t(res.error)}
+          <AlertCircle size={16} /> {t(res.error, res.errorVars)}
         </div>
       )}
       {res?.saved && (
@@ -393,6 +436,7 @@ function PriceRuleCard({ source, rule, canPrice }) {
             {t("The 10 most recently changed products on {shop}, with the rule applied. Nothing is written.", { shop: source })}
             {res.keep ? ` ${t("Products that already exist on this store keep their prices.")}` : ""}
           </p>
+          <div className="zs-table-wrap">
           <table className="zs-table">
             <thead>
               <tr>
@@ -419,6 +463,7 @@ function PriceRuleCard({ source, rule, canPrice }) {
               ))}
             </tbody>
           </table>
+          </div>
         </>
       )}
     </div>
@@ -472,7 +517,7 @@ function LiveStockCard({ source, live, canLive }) {
           <PauseCircle size={16} />
           <span>
             <b>{t("Paused by the safety check on {date} UTC — nothing in that batch was written.", { date: live.pausedLabel })}</b>{" "}
-            {live.pauseReason}. {t("Check the stock on the source store, then press Resume.")}
+            {tStatus(t, live.pauseReason)}. {t("Check the stock on the source store, then press Resume.")}
           </span>
         </div>
       )}
@@ -481,13 +526,17 @@ function LiveStockCard({ source, live, canLive }) {
           <CheckCircle2 size={16} />
           <span>
             {t("Live stock sync is on.")}
-            {live.lastRunLabel ? ` ${t("Last update {date} UTC: {summary}", { date: live.lastRunLabel, summary: live.lastSummary })}` : ` ${t("Waiting for the first stock change.")}`}
+            {live.lastRunLabel && live.lastSummary
+              ? ` ${t("Last update {date} UTC: {summary}", { date: live.lastRunLabel, summary: tStatus(t, live.lastSummary) })}`
+              : live.lastRunLabel
+                ? ` ${t("Waiting for the next stock change.")}`
+                : ` ${t("Waiting for the first stock change.")}`}
           </span>
         </div>
       )}
       {!live.enabled && live.lastSummary && (
         <div className="zs-banner info">
-          <AlertCircle size={16} /> {t(live.lastSummary)}
+          <AlertCircle size={16} /> {tStatus(t, live.lastSummary)}
         </div>
       )}
       {live.locationError ? (
@@ -496,6 +545,7 @@ function LiveStockCard({ source, live, canLive }) {
         </div>
       ) : (
         <>
+          <div className="zs-table-wrap">
           <table className="zs-table">
             <thead>
               <tr>
@@ -526,6 +576,7 @@ function LiveStockCard({ source, live, canLive }) {
               ))}
             </tbody>
           </table>
+          </div>
           {live.sourceLocations.length > 1 && live.targetLocations.length > 0 && (
             <div className="zs-actions">
               <select className="zs-select" aria-label={t("Send every location to")} value="" onChange={(e) => e.target.value && allTo(e.target.value)}>
@@ -572,10 +623,11 @@ function LiveStockCard({ source, live, canLive }) {
       </div>
       {res?.error && (
         <div className="zs-banner err">
-          <AlertCircle size={16} /> {t(res.error)}
+          <AlertCircle size={16} /> {t(res.error, res.errorVars)}
         </div>
       )}
       {live.activity.length > 0 && (
+        <div className="zs-table-wrap">
         <table className="zs-table">
           <thead>
             <tr>
@@ -600,6 +652,7 @@ function LiveStockCard({ source, live, canLive }) {
             ))}
           </tbody>
         </table>
+        </div>
       )}
     </div>
   );

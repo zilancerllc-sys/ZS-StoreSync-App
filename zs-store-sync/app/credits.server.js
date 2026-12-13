@@ -1,4 +1,5 @@
 import db from "./db.server";
+import { paidFeaturesToTurnOff } from "./lib/plan-features.js";
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  ZS StoreSync — Per-type plan limits, overage & usage tracking
@@ -249,6 +250,7 @@ export async function getUsage(shop) {
         ...(sub.pendingPlan === "free" ? { shopifyChargeId: null } : {}),
       },
     });
+    await turnOffPaidFeatures(shop, sub.plan);
   }
 
   // roll the 30-day window if it has elapsed
@@ -261,7 +263,10 @@ export async function getUsage(shop) {
   }
 
   const usage = parseUsage(sub.usageJson);
-  const plan = isCompShop(shop) ? "pro" : sub.plan;
+  // A FROZEN subscription (Shopify could not collect payment) gets the free
+  // features until Shopify reactivates it; the ACTIVE webhook sets "active".
+  const frozen = sub.status === "frozen";
+  const plan = isCompShop(shop) ? "pro" : frozen ? "free" : sub.plan;
   const limits = PLAN_LIMITS[plan] || PLAN_LIMITS.free;
 
   // remaining per type
@@ -273,6 +278,7 @@ export async function getUsage(shop) {
   return {
     plan,
     status: sub.status,
+    frozen: frozen && !isCompShop(shop),
     usage,                         // { products: 10, collections: 5, ... }
     limits,                        // { products: 1000, collections: 500, ... }
     remaining,                     // { products: 990, ... }
@@ -360,9 +366,65 @@ export async function setPlan(shop, plan, shopifyChargeId = null, opts = {}) {
     lockedUntil,
     pendingPlan: null,
   };
-  return db.subscription.upsert({
+  const row = await db.subscription.upsert({
     where: { shop },
     update: data,
     create: { shop, ...data },
   });
+  await turnOffPaidFeatures(shop, plan);
+  return row;
 }
+
+// ─── Shopify froze the subscription (unpaid bill) ─────────────────────────────
+// Keeps the stored plan so an ACTIVE webhook can restore it, but getUsage
+// treats the store as Free meanwhile, and the paid-only features go off.
+export async function freezePlan(shop) {
+  await db.subscription.updateMany({
+    where: { shop },
+    data: { status: "frozen" },
+  });
+  await turnOffPaidFeatures(shop, "free");
+}
+
+// ─── Switch off paid features the new plan doesn't include ────────────────────
+// Called whenever the plan drops (setPlan, a scheduled downgrade applied by
+// getUsage, a frozen subscription). Without it the Sync and Rules pages showed
+// instant sync and live stock sync as ON after a downgrade, even though the
+// background workers had stopped honouring them.
+export async function turnOffPaidFeatures(shop, plan) {
+  if (isCompShop(shop)) return;
+  const off = paidFeaturesToTurnOff(plan);
+  const ops = [];
+  if (off.instantSync) {
+    ops.push(
+      db.storeConnection.updateMany({
+        where: { ownerShop: shop, instantSync: true },
+        data: { instantSync: false },
+      }),
+      db.pendingProductSync.deleteMany({ where: { ownerShop: shop } }),
+    );
+  }
+  if (off.liveInventory) {
+    ops.push(
+      db.liveInventorySync.updateMany({
+        where: { ownerShop: shop, enabled: true },
+        data: {
+          enabled: false,
+          lastSummary: PLAN_TURNED_OFF_LIVE_SUMMARY,
+        },
+      }),
+      db.pendingInventorySync.deleteMany({ where: { ownerShop: shop } }),
+    );
+  }
+  if (!ops.length) return;
+  try {
+    await db.$transaction(ops);
+  } catch (err) {
+    console.error("[plan] turning off paid features failed:", err?.message || err);
+  }
+}
+
+// Same text the live-stock worker writes when it finds the plan no longer
+// includes the feature, so the Rules page shows one translated message.
+export const PLAN_TURNED_OFF_LIVE_SUMMARY =
+  "Turned off — live stock sync is on the Growth and Pro plans.";

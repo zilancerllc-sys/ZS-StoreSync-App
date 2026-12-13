@@ -1,3 +1,4 @@
+import { networkSafeAction } from "../network-safe.js";
 import { useRef, useState, useEffect } from "react";
 import { Link as RouterLink, useLoaderData, useFetcher } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
@@ -51,11 +52,18 @@ export const loader = async ({ request }) => {
 
   const usage = await getUsage(shop);
   const limits = usage.limits;
-  // Total limit = sum of all per-type limits for this plan
-  const monthlyLimit = Object.values(limits).reduce((a, b) => a + b, 0);
-  // Total used = sum of all per-type usage
-  const monthlyUsed = Object.values(usage.usage).reduce((a, b) => a + b, 0);
-  const monthlyPct = Math.min(Math.round((monthlyUsed / monthlyLimit) * 100), 100);
+  // Limits are per data type, so a sum of every type's limit ("2010/160395")
+  // means nothing. Show the items copied this month, and the meter for the
+  // type that is closest to its own monthly limit.
+  const monthlyUsed = Object.values(usage.usage || {}).reduce((a, b) => a + (Number(b) || 0), 0);
+  let topType = null;
+  for (const [type, lim] of Object.entries(limits)) {
+    const used = Number(usage.usage?.[type]) || 0;
+    if (!(lim > 0) || used <= 0) continue;
+    const ratio = used / lim;
+    if (!topType || ratio > topType.ratio) topType = { type, used, limit: lim, ratio };
+  }
+  const monthlyPct = topType ? Math.min(Math.round(topType.ratio * 100), 100) : 0;
 
   const totalMigrated = await db.migrationJob.aggregate({
     where: { shop },
@@ -111,7 +119,6 @@ export const loader = async ({ request }) => {
       totalJobs: await db.migrationJob.count({ where: { shop } }),
       itemsMigrated: totalMigrated._sum.createdCount || 0,
       monthlyUsed,
-      monthlyLimit,
       lastRun: jobs[0]?.createdAt
         ? new Date(jobs[0].createdAt).toLocaleDateString()
         : "—",
@@ -119,15 +126,18 @@ export const loader = async ({ request }) => {
     plan: {
       current: usage.plan,
       name: planName,
-      monthlyLimit,
       monthlyUsed,
       monthlyPct,
+      topType: topType ? { type: topType.type, used: topType.used, limit: topType.limit } : null,
     },
     jobs,
   };
 };
 
 // ─── Action: record merchant feedback ────────────────────────────────────────
+// A dropped connection shows an inline error on the card, not a crash page.
+export const clientAction = networkSafeAction;
+
 export const action = async ({ request }) => {
   const { session } = await authenticate.admin(request);
   const form = await request.formData();
@@ -717,9 +727,14 @@ export default function Index() {
   const reviewPromptFetcher = useFetcher();
   useEffect(() => {
     if (!reviewPrompt) return undefined;
-    try { if (sessionStorage.getItem("zsReviewAsked")) return undefined; sessionStorage.setItem("zsReviewAsked", "1"); } catch { return undefined; }
+    try { if (sessionStorage.getItem("zsReviewAsked")) return undefined; } catch { return undefined; }
     const record = (code) => reviewPromptFetcher.submit({ intent: "reviewPrompt", code: String(code || "") }, { method: "post" });
+    // Cleared when the merchant leaves Home, so Shopify's prompt (and its grey
+    // backdrop) never opens over another page; only a prompt actually asked
+    // uses up this session's one try.
     const timer = setTimeout(async () => {
+      if (document.visibilityState !== "visible" || window.location.pathname.replace(/\/$/, "") !== "/app") return;
+      try { sessionStorage.setItem("zsReviewAsked", "1"); } catch { return; }
       const request = window.shopify?.reviews?.request;
       if (typeof request !== "function") { record("unsupported"); return; }
       try {
@@ -782,7 +797,7 @@ export default function Index() {
   const statCards = [
     { icon: <ArrowLeftRight size={18} />, cls: "clay", label: t("Total Migrations"), value: stats.totalJobs },
     { icon: <Boxes size={18} />, cls: "camel", label: t("Items Migrated"), value: Number(stats.itemsMigrated).toLocaleString() },
-    { icon: <Zap size={18} />, cls: "sage", label: t("Used This Month"), value: `${stats.monthlyUsed}/${stats.monthlyLimit}` },
+    { icon: <Zap size={18} />, cls: "sage", label: t("Items copied this month"), value: Number(stats.monthlyUsed).toLocaleString() },
     { icon: <ShieldCheck size={18} />, cls: "cream", label: t("Last Run"), value: stats.lastRun },
   ];
 
@@ -802,8 +817,8 @@ export default function Index() {
   ];
 
   const featureCards = [
-    { icon: <ArrowLeftRight size={26} />, cls: "clay", title: t("New Migration"), desc: t("Connect a source store and copy products, collections, pages, files & metafields into this store — duplicates skipped automatically."), href: "/app/migrate", meta: t("Store → Store · No data stored on our servers") },
-    { icon: <Zap size={26} />, cls: "camel", title: t("Sync Changes"), desc: t("Already migrated before? Pull only what's new since last time — added products, no re-runs of everything."), href: "/app/sync", meta: t("Smart delta · Matches by SKU & handle") },
+    { icon: <ArrowLeftRight size={26} />, cls: "clay", title: t("New Migration"), desc: t("Connect a source store and copy products, collections, pages, files & metafields into this store — duplicates skipped automatically."), href: "/app/migrate", meta: t("Store → Store · Every run logged in History") },
+    { icon: <Zap size={26} />, cls: "camel", title: t("Sync Changes"), desc: t("Already migrated before? Run it again: new items are added and existing ones are updated to match the source, without starting over."), href: "/app/sync", meta: t("Smart delta · Matches by SKU & handle") },
     { icon: <PlayCircle size={26} />, cls: "sage", title: t("Preview & Compare"), desc: t("See exactly what will transfer before you run it. Compare source vs target counts at a glance."), href: "/app/preview", meta: t("Dry run · Zero changes to your store") },
   ];
 
@@ -815,7 +830,13 @@ export default function Index() {
   ];
 
   const planMeters = [
-    { label: t("Items this month"), value: `${plan.monthlyUsed} / ${plan.monthlyLimit}`, pct: plan.monthlyPct },
+    plan.topType
+      ? {
+          label: t("Closest to its limit: {type}", { type: t(TYPE_LABEL[plan.topType.type] || plan.topType.type) }),
+          value: `${plan.topType.used.toLocaleString()} / ${plan.topType.limit.toLocaleString()}`,
+          pct: plan.monthlyPct,
+        }
+      : { label: t("Items copied this month"), value: "0", pct: 0 },
   ];
 
   const upgradeCta =

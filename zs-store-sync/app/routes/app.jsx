@@ -1,6 +1,7 @@
 import { Suspense, useEffect, useRef, useState } from "react";
-import { isCompShop } from "../credits.server";
-import { Await, Outlet, useLoaderData, useLocation, useRouteError } from "react-router";
+import { getUsage } from "../credits.server";
+import { Await, Outlet, useLoaderData, useLocation, useRouteError, useRouteLoaderData } from "react-router";
+import { NETWORK_ERROR_TEXT, isNetworkError } from "../network-safe.js";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { AppProvider } from "@shopify/shopify-app-react-router/react";
 import { authenticate } from "../shopify.server";
@@ -87,14 +88,17 @@ export const loader = async ({ request }) => {
   const locale = resolveLocale(new URL(request.url).searchParams.get("locale"));
 
   // For the support chat: the install email and the plan.
-  const [contact, sub] = await Promise.all([
+  // getUsage is the plan every page enforces: it applies a scheduled
+  // downgrade whose date has passed, a frozen subscription and the owner's
+  // complimentary Pro, which the raw subscription row doesn't.
+  const [contact, usage] = await Promise.all([
     prisma.merchantContact.findUnique({ where: { shop: session.shop }, select: { email: true } }).catch(() => null),
-    prisma.subscription.findUnique({ where: { shop: session.shop }, select: { plan: true } }).catch(() => null),
+    getUsage(session.shop).catch(() => null),
   ]);
 
   // Not awaited: the page renders at once, the setup bar fills in after.
   const setupP = setupStatus(session.shop).catch(() => null);
-  const plan = isCompShop(session.shop) ? "pro" : sub?.plan || null;
+  const plan = usage?.plan || null;
   // Own live chat identity: not awaited either (null = no chat).
   const chatTokenP = chatIdentity({ admin, shop: session.shop, email: contact?.email || null, plan, setupP });
 
@@ -107,22 +111,39 @@ export const loader = async ({ request }) => {
     plan,
     isOwner: isOwnerShop(session.shop),
     locale,
+    // Whether this load carried ?locale; see App below.
+    localeFromUrl: new URL(request.url).searchParams.has("locale"),
     messages: messagesFor(locale),
   };
 };
 
 // Only the admin's first load carries ?locale; in-app navigation and form
-// submissions don't. Re-running this loader without it would flip the app
-// back to English, so keep the data from the load that had it.
-export function shouldRevalidate({ nextUrl, defaultShouldRevalidate }) {
-  return nextUrl.searchParams.has("locale") ? defaultShouldRevalidate : false;
+// submissions don't. This loader re-runs only when it has one, or after a plan
+// change on /app/plan (so the sidebar's plan badge isn't stale). A run without
+// ?locale would say "en", so App keeps the language from the load that had it.
+export function shouldRevalidate({ nextUrl, formMethod, formAction, defaultShouldRevalidate }) {
+  if (nextUrl.searchParams.has("locale")) return defaultShouldRevalidate;
+  if (formMethod && formMethod.toUpperCase() !== "GET" && formAction) {
+    try {
+      if (new URL(formAction, nextUrl).pathname === "/app/plan") return true;
+    } catch {
+      /* not a URL we know */
+    }
+  }
+  return false;
 }
 
 export default function App() {
-  const { apiKey, shop, supportEmail, plan, isOwner, locale, messages, setup, chatToken } = useLoaderData();
+  const { apiKey, shop, supportEmail, plan, isOwner, locale, messages, localeFromUrl, setup, chatToken } = useLoaderData();
+  // Language: from the load that carried ?locale; a revalidation without it
+  // (after a plan change) must not switch the app back to English.
+  const [lang, setLang] = useState({ locale, messages });
+  useEffect(() => {
+    if (localeFromUrl) setLang({ locale, messages });
+  }, [localeFromUrl, locale, messages]);
 
   return (
-    <I18nProvider locale={locale} messages={messages}>
+    <I18nProvider locale={lang.locale} messages={lang.messages}>
       <AppShell apiKey={apiKey} shop={shop} supportEmail={supportEmail} plan={plan} isOwner={isOwner} setup={setup} chatToken={chatToken} />
     </I18nProvider>
   );
@@ -234,9 +255,55 @@ function AppShell({ apiKey, shop, supportEmail, plan, isOwner, setup, chatToken 
   );
 }
 
-// Shopify needs React Router to catch some thrown responses, so that their headers are included in the response.
+// Shopify needs React Router to catch some thrown responses, so that their
+// headers are included in the response — boundary.error handles those and
+// rethrows anything else. Everything else (a dropped connection, a bug) gets a
+// plain message and a Retry button instead of React Router's stack-trace page.
 export function ErrorBoundary() {
-  return boundary.error(useRouteError());
+  const error = useRouteError();
+  try {
+    return boundary.error(error);
+  } catch {
+    return <AppErrorPage error={error} />;
+  }
+}
+
+const ERROR_PAGE_STYLES = `
+  .zs-error-page{max-width:560px;margin:48px auto;padding:28px;border:1px solid #e6dcd2;border-radius:14px;background:#fff;font-family:Inter,system-ui,-apple-system,sans-serif;color:#2b2420;}
+  .zs-error-page h1{font-size:19px;margin:0 0 8px;}
+  .zs-error-page p{font-size:14px;line-height:1.55;margin:0 0 18px;color:#5b5049;}
+  .zs-error-page button{background:#b05e1e;color:#fff;border:0;border-radius:9px;padding:9px 18px;font-size:14px;font-weight:600;cursor:pointer;}
+`;
+
+// eslint-disable-next-line react/prop-types
+function AppErrorPage({ error }) {
+  // The layout loader's dictionary, when it loaded before the error.
+  const data = useRouteLoaderData("routes/app");
+  const offline = isNetworkError(error);
+  return (
+    <I18nProvider locale={data?.locale || "en"} messages={data?.messages || {}}>
+      <AppErrorBody offline={offline} />
+    </I18nProvider>
+  );
+}
+
+// eslint-disable-next-line react/prop-types
+function AppErrorBody({ offline }) {
+  const t = useT();
+  return (
+    <div className="zs-error-page" role="alert">
+      <style dangerouslySetInnerHTML={{ __html: ERROR_PAGE_STYLES }} />
+      <h1>{t("Something went wrong")}</h1>
+      <p>
+        {offline
+          ? t(NETWORK_ERROR_TEXT)
+          : t("This page couldn't load. Your stores and running copies are not affected. Try again, and if it keeps happening, contact support.")}
+      </p>
+      <button type="button" onClick={() => window.location.reload()}>
+        {t("Retry")}
+      </button>
+    </div>
+  );
 }
 
 export const headers = (headersArgs) => {

@@ -10,6 +10,7 @@ import db from "./db.server";
 import { unauthenticated } from "./shopify.server";
 import { gql, sleep } from "./migrator.server";
 import { redactPII } from "./redact.server";
+import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { safeLogsJson } from "./jobs.server";
 import { zoneUndoVariables, metafieldUndoVariables, policyUndoVariables } from "./lib/undo-gids.js";
 import { OPTION_GID_TYPES, optionUndoVariables } from "./lib/market-shipping-core.js";
@@ -58,6 +59,39 @@ const M_DEL_METAOBJECT = `#graphql
       deletedId
       userErrors { field message }
     }
+  }`;
+const M_DEL_BLOG = `#graphql
+  mutation UndoBlog($id: ID!) {
+    blogDelete(id: $id) {
+      deletedBlogId
+      userErrors { field message }
+    }
+  }`;
+// Values already on items stay; only the definition goes.
+const M_DEL_METAFIELD_DEFINITION = `#graphql
+  mutation UndoMetafieldDefinition($id: ID!) {
+    metafieldDefinitionDelete(id: $id, deleteAllAssociatedMetafields: false) {
+      deletedDefinitionId
+      userErrors { field message }
+    }
+  }`;
+const M_DEL_METAOBJECT_DEFINITION = `#graphql
+  mutation UndoMetaobjectDefinition($id: ID!) {
+    metaobjectDefinitionDelete(id: $id) {
+      deletedId
+      userErrors { field message }
+    }
+  }`;
+// Deleting a metaobject definition deletes every entry of it, so it is only
+// removed once it has none left (the run's own entries are undone first).
+const Q_METAOBJECT_DEFINITION_ENTRIES = `#graphql
+  query UndoMetaobjectDefinitionEntries($id: ID!) {
+    metaobjectDefinition(id: $id) { id metaobjectsCount }
+  }`;
+// Same for a blog: deleting it deletes its posts, so only an empty one goes.
+const Q_BLOG_ARTICLES_COUNT = `#graphql
+  query UndoBlogArticles($id: ID!) {
+    blog(id: $id) { id articlesCount { count } }
   }`;
 const M_DEL_CUSTOMER = `#graphql
   mutation UndoCustomer($input: CustomerDeleteInput!) {
@@ -249,6 +283,9 @@ const DELETERS = {
   Collection: [M_DEL_COLLECTION, "collectionDelete", byInputId],
   Page: [M_DEL_PAGE, "pageDelete", byId],
   Article: [M_DEL_ARTICLE, "articleDelete", byId],
+  Blog: [M_DEL_BLOG, "blogDelete", byId],
+  MetafieldDefinition: [M_DEL_METAFIELD_DEFINITION, "metafieldDefinitionDelete", byId],
+  MetaobjectDefinition: [M_DEL_METAOBJECT_DEFINITION, "metaobjectDefinitionDelete", byId],
   MediaImage: fileDelete,
   GenericFile: fileDelete,
   Video: fileDelete,
@@ -292,6 +329,18 @@ export async function deleteCreatedItem(admin, gid) {
   if (!spec) return { ok: false, error: "this kind of item can't be undone" };
   const [mutation, root, variables, before] = spec;
   try {
+    if (gidType(gid) === "MetaobjectDefinition") {
+      const d = await gql(admin, Q_METAOBJECT_DEFINITION_ENTRIES, { id: gid });
+      if (!d?.metaobjectDefinition) return { ok: true }; // already gone
+      const n = d.metaobjectDefinition.metaobjectsCount || 0;
+      if (n > 0) return { ok: false, error: `it still has ${n} entr${n === 1 ? "y" : "ies"}, so it was kept` };
+    }
+    if (gidType(gid) === "Blog") {
+      const d = await gql(admin, Q_BLOG_ARTICLES_COUNT, { id: gid });
+      if (!d?.blog) return { ok: true }; // already gone
+      const n = d.blog.articlesCount?.count || 0;
+      if (n > 0) return { ok: false, error: `it still has ${n} post${n === 1 ? "" : "s"}, so it was kept` };
+    }
     if (before) {
       const [bMutation, bRoot, bVariables] = before;
       const b = await gql(admin, bMutation, bVariables(gid));
@@ -386,7 +435,8 @@ async function runUndo(undoJobId, targetJobId, shop) {
   let stopped = false;
 
   try {
-    const { admin } = await unauthenticated.admin(shop);
+    // refreshes its offline token, which expires after about an hour
+    const admin = await refreshingAdmin(() => unauthenticated.admin(shop)).ready();
     const items = undoOrder(
       await db.jobCreatedItem.findMany({ where: { jobId: targetJobId, shop } }),
     );

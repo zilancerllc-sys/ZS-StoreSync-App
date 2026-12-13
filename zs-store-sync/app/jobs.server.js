@@ -13,9 +13,11 @@ import { consumeQuota, getUsage } from "./credits.server";
 import { backupWriter, purgeOldBackups } from "./backup.server";
 import { parsePriceRule, ruleIsActive, describePriceRule } from "./lib/price-rules.js";
 import { planHas } from "./lib/plan-features.js";
-import { redactPII } from "./redact.server";
+import { redactPII, redactCustomerFromLogs } from "./redact.server";
 import { notifyScheduledRun, shouldNotifyForJob } from "./notify.server";
 import { productSearchQuery } from "./lib/product-filter";
+import { refreshingAdmin } from "./lib/refreshing-admin.js";
+import { logChunksToWrite } from "./lib/log-chunks.js";
 
 // A "running" job whose row hasn't been touched in this long is considered
 // dead (machine stopped, deploy, crash). This keys off updatedAt, not
@@ -40,6 +42,45 @@ export function safeLogsJson(logs) {
     json = JSON.stringify(arr);
   }
   return json;
+}
+
+// ─── Full log for the CSV report ──────────────────────────────────────────────
+// logJson is trimmed from the front once it passes ~100 KB, which cut the start
+// of big runs out of the CSV. Every line is also kept in JobLogChunk rows of
+// LOG_CHUNK_LINES (app/lib/log-chunks.js), written as the run goes.
+
+// Every line of a run, oldest first: the chunk rows when the run has them,
+// otherwise (older runs, undo/restore jobs) the possibly-trimmed logJson.
+export async function readFullJobLog(job) {
+  try {
+    const chunks = await db.jobLogChunk.findMany({
+      where: { jobId: job.id },
+      orderBy: { seq: "asc" },
+      select: { linesJson: true },
+    });
+    if (chunks.length) return chunks.flatMap((c) => parseLogsJson(c.linesJson));
+  } catch {
+    /* fall back to logJson */
+  }
+  return parseLogsJson(job.logJson);
+}
+
+// customers/redact: scrub one customer from the full-log chunks of these jobs,
+// the same way their logJson is scrubbed. Returns how many chunks changed.
+export async function redactCustomerFromLogChunks(jobIds, { tag, email }) {
+  if (!jobIds?.length || (!tag && !email)) return 0;
+  const chunks = await db.jobLogChunk.findMany({
+    where: { jobId: { in: jobIds } },
+    select: { id: true, linesJson: true },
+  });
+  let changed = 0;
+  for (const c of chunks) {
+    const next = redactCustomerFromLogs(parseLogsJson(c.linesJson), { tag, email });
+    if (!next) continue;
+    await db.jobLogChunk.update({ where: { id: c.id }, data: { linesJson: JSON.stringify(next) } });
+    changed++;
+  }
+  return changed;
 }
 
 export function parseLogsJson(json) {
@@ -220,11 +261,35 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
     }
   };
 
+  // Full-log chunks (see readFullJobLog). Writes are chained so chunk rows
+  // land in order and a failed write is retried by the next one.
+  let chunkedUpTo = 0;
+  let chunkSeq = 0;
+  let chunkWrite = Promise.resolve();
+  const flushChunks = (final = false) => {
+    chunkWrite = chunkWrite.then(async () => {
+      const { rows, next, nextSeq } = logChunksToWrite(logs, chunkedUpTo, chunkSeq, { final });
+      if (!rows.length) return;
+      try {
+        await db.jobLogChunk.createMany({
+          data: rows.map((r) => ({ jobId, shop, seq: r.seq, linesJson: JSON.stringify(r.lines) })),
+          skipDuplicates: true,
+        });
+        chunkedUpTo = next;
+        chunkSeq = nextSeq;
+      } catch {
+        /* retried with the next flush */
+      }
+    });
+    return chunkWrite;
+  };
+
   let lastWriteAt = Date.now();
   let stopRequested = false;
   const flusher = setInterval(() => {
     flushQuota();
     flushCreated();
+    flushChunks();
     db.migrationJob
       .findUnique({ where: { id: jobId }, select: { cancelRequested: true } })
       .then((j) => {
@@ -253,8 +318,10 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
   }, 2000);
 
   try {
-    const { admin: source } = await unauthenticated.admin(sourceShop);
-    const { admin: target } = await unauthenticated.admin(shop);
+    // Offline tokens expire after about an hour; these clients refresh
+    // themselves so a long run doesn't turn into 401s half-way.
+    const source = await refreshingAdmin(() => unauthenticated.admin(sourceShop)).ready();
+    const target = await refreshingAdmin(() => unauthenticated.admin(shop)).ready();
 
     // Pairing settings that apply to every run between these two stores,
     // re-checked against the plan at run time (a downgrade switches them off).
@@ -275,7 +342,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
     const keepBackups = mode === "sync" && planHas(usage.plan, "backups");
     if (keepBackups) {
       await purgeOldBackups(shop).catch(() => {});
-      onLog("Backup on: anything this sync changes on existing products, collections and pages can be restored from History for 30 days.");
+      onLog("Backup on: anything this sync changes on existing products, collections, pages, blog posts, menus, redirects, store policies and store metafields can be restored from History for 30 days. Other data is overwritten without a backup.");
     }
 
     const result = await runMigration({
@@ -295,6 +362,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
     });
     await flushQuota();
     await flushCreated();
+    await flushChunks(true);
 
     const summary =
       mode === "dryrun"
@@ -329,6 +397,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
     // Bill whatever the run managed to create before it died.
     await flushQuota();
     await flushCreated();
+    await flushChunks(true).catch(() => {});
     await db.migrationJob
       .update({
         where: { id: jobId },

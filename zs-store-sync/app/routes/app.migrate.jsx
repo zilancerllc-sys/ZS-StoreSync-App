@@ -1,3 +1,4 @@
+import { networkSafeAction } from "../network-safe.js";
 import { useState, useEffect, useRef } from "react";
 import {
   useLoaderData,
@@ -17,6 +18,9 @@ import {
   isShopDomain,
   getVerifiedConnection,
   listConnections,
+  disconnectSource,
+  lookupBlockedFor,
+  recordLookup,
 } from "../connection.server";
 import { startMigrationJob, getActiveJob } from "../jobs.server";
 import { brandStyles } from "./zs-styles.js";
@@ -89,6 +93,9 @@ export const loader = async ({ request }) => {
 };
 
 // ─── Action ──────────────────────────────────────────────────────────────────
+// A dropped connection shows an inline error on the card, not a crash page.
+export const clientAction = networkSafeAction;
+
 export const action = async ({ request }) => {
   const { session } = await authenticate.admin(request);
   const shop = session.shop;
@@ -163,6 +170,17 @@ export const action = async ({ request }) => {
   // ── Re-check authorization for a specific source ──────────────────────────
   if (intent === "recheck") {
     const sourceShop = String(form.get("sourceShop") || "").trim();
+    // Only this store's own pairings, and rate-limited: otherwise the answer
+    // tells anyone whether a given store has the app installed.
+    const own = await db.storeConnection.findUnique({
+      where: { ownerShop_sourceShop: { ownerShop: shop, sourceShop } },
+      select: { id: true },
+    });
+    if (!own) return { ok: false, error: "That store isn't connected to this one." };
+    if (lookupBlockedFor(shop)) {
+      return { ok: false, error: "Too many checks. Wait 15 minutes, then try again." };
+    }
+    recordLookup(shop);
     const srcSession = await db.session.findFirst({
       where: { shop: sourceShop, isOnline: false },
     });
@@ -183,13 +201,14 @@ export const action = async ({ request }) => {
     const sourceShop = String(form.get("sourceShop") || "").trim();
     if (!sourceShop) return { ok: false, error: "No store specified." };
 
-    // Remove the pairing for this owner only. The source store's session is
-    // its own app install — deleting it would log that store out of the app,
-    // so we never touch it here. (Sessions are cleaned up by the uninstall
-    // and shop/redact webhooks on the source store itself.)
-    await db.storeConnection.deleteMany({
-      where: { ownerShop: shop, sourceShop },
-    });
+    // Remove the pairing for this owner only, with everything tied to it
+    // (schedule, instant-sync queue, live stock sync, a running job) in one
+    // transaction — before, the schedule kept firing and emailed "pairing
+    // removed". The source store's session is its own app install — deleting
+    // it would log that store out of the app, so we never touch it here.
+    // (Sessions are cleaned up by the uninstall and shop/redact webhooks on
+    // the source store itself.)
+    await disconnectSource(shop, sourceShop);
 
     return { ok: true, disconnected: true, sourceShop };
   }
@@ -223,7 +242,8 @@ export const action = async ({ request }) => {
     if (allowed.length === 0) {
       return {
         ok: false,
-        error: `Your plan doesn't include: ${blocked.join(", ")}. Upgrade to continue.`,
+        error: "Your plan doesn't include: {types}. Upgrade to continue.",
+        errorVars: { types: blocked.join(", ") },
       };
     }
 
@@ -251,7 +271,8 @@ export const action = async ({ request }) => {
     if (runnable.length === 0) {
       return {
         ok: false,
-        error: `Monthly limit reached for: ${exhaustedTypes.join(", ")}. Upgrade your plan for more.`,
+        error: "Monthly limit reached for: {types}. Upgrade your plan for more.",
+        errorVars: { types: exhaustedTypes.join(", ") },
       };
     }
 
@@ -378,7 +399,7 @@ const pageStyles = `
   .zs-banner .gbtn{margin-left:auto;flex-shrink:0;background:var(--zs-clay);color:#fff;border:none;padding:7px 13px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:6px;}
   .zs-log{margin-top:14px;background:var(--zs-dark);border-radius:var(--zs-r-md);padding:14px 16px;max-height:280px;overflow:auto;font-family:ui-monospace,Menlo,monospace;font-size:12px;line-height:1.7;color:rgba(255,255,255,.8);}
   .zs-log div{white-space:pre-wrap;}
-  .zs-result{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:14px;}
+  .zs-result{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-top:14px;}
   .zs-result .box{background:var(--zs-cream-soft);border:1px solid var(--zs-border);border-radius:var(--zs-r-sm);padding:14px;text-align:center;}
   .zs-result .v{font-family:var(--zs-font-display);font-size:24px;font-weight:600;color:var(--zs-dark);}
   .zs-result .l{font-size:10px;text-transform:uppercase;letter-spacing:.5px;color:var(--zs-muted);margin-top:4px;}
@@ -411,6 +432,31 @@ const ALL_TYPES = [
   { id: "sellingPlans", name: "Selling plans", icon: <Repeat size={16} /> },
 ];
 
+// The running log keeps the newest line in view, unless the merchant has
+// scrolled up to read something — then it stays where they put it until they
+// scroll back to the bottom.
+// eslint-disable-next-line react/prop-types
+function FollowLog({ lines }) {
+  const ref = useRef(null);
+  const follow = useRef(true);
+  useEffect(() => {
+    const el = ref.current;
+    if (el && follow.current) el.scrollTop = el.scrollHeight;
+  }, [lines]);
+  const onScroll = () => {
+    const el = ref.current;
+    if (el) follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+  };
+  return (
+    <div className="zs-log" ref={ref} onScroll={onScroll}>
+      {/* eslint-disable-next-line react/prop-types */}
+      {lines.map((l, i) => (
+        <div key={i}>{l}</div>
+      ))}
+    </div>
+  );
+}
+
 export default function Migrate() {
   const t = useT();
   const { connections, allowedTypes, remaining, limits, plan, allowsOverage } =
@@ -441,7 +487,10 @@ export default function Migrate() {
   );
   const [domain, setDomain] = useState("");
   const [code, setCode] = useState("");
-  const [picked, setPicked] = useState(["products", "collections", "pages"]);
+  // Pre-tick only types that can still copy something this month: a type at
+  // 0 left (e.g. Pages 0/200) would only add a "limit reached" line to the run.
+  const hasRoom = (id) => allowedTypes.includes(id) && (allowsOverage || (remaining[id] ?? 0) > 0);
+  const [picked, setPicked] = useState(() => ["products", "collections", "pages"].filter(hasRoom));
 
   // Sidebar links like #copy-customers tick that group of data types (the
   // ones this plan allows) and scroll to step 2; app.jsx does the scrolling.
@@ -449,7 +498,7 @@ export default function Migrate() {
   useEffect(() => {
     const group = COPY_GROUPS[hash.replace(/^#copy-/, "")];
     if (!hash.startsWith("#copy-") || !group) return;
-    const allowed = group.filter((id) => allowedTypes.includes(id));
+    const allowed = group.filter(hasRoom);
     if (allowed.length) setPicked(allowed);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hash]);
@@ -621,6 +670,11 @@ export default function Migrate() {
               {cData?.error && (
                 <div className="zs-banner err">
                   <AlertCircle size={16} /> {t(cData.error)}
+                </div>
+              )}
+              {recheckFetcher.data?.error && (
+                <div className="zs-banner err">
+                  <AlertCircle size={16} /> {t(recheckFetcher.data.error)}
                 </div>
               )}
 
@@ -888,7 +942,7 @@ export default function Migrate() {
 
               {result?.error && (
                 <div className="zs-banner err">
-                  <AlertCircle size={16} /> {t(result.error)}
+                  <AlertCircle size={16} /> {t(result.error, result.errorVars)}
                 </div>
               )}
 
@@ -913,11 +967,7 @@ export default function Migrate() {
                   </div>
                   <StopRunButton jobId={activeJobId} />
                   {job?.id === activeJobId && job.logs?.length > 0 && (
-                    <div className="zs-log">
-                      {job.logs.map((l, i) => (
-                        <div key={i}>{l}</div>
-                      ))}
-                    </div>
+                    <FollowLog lines={job.logs} />
                   )}
                 </>
               )}
@@ -942,6 +992,10 @@ export default function Migrate() {
                     <div className="box">
                       <div className="v">{job.created}</div>
                       <div className="l">{t("Created")}</div>
+                    </div>
+                    <div className="box">
+                      <div className="v">{job.updated ?? 0}</div>
+                      <div className="l">{t("Updated")}</div>
                     </div>
                     <div className="box">
                       <div className="v">{job.skipped}</div>

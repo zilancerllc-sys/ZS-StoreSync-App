@@ -1,6 +1,10 @@
 import { authenticateWebhook } from "../lib/webhook-auth.server";
 import db from "../db.server";
-import { parseLogsJson, safeLogsJson } from "../jobs.server";
+import {
+  parseLogsJson,
+  redactCustomerFromLogChunks,
+  safeLogsJson,
+} from "../jobs.server";
 import { customerLogTag, redactCustomerFromLogs } from "../redact.server";
 
 // GDPR — customers/redact
@@ -54,8 +58,14 @@ export const action = async ({ request }) => {
     scrubbed++;
   }
 
+  // Full per-item logs (used for the CSV report) live in their own rows.
+  const chunks = await redactCustomerFromLogChunks(
+    jobs.map((j) => j.id),
+    { tag, email },
+  );
+
   console.log(
-    `customers/redact: scrubbed ${scrubbed} job log(s) for ${shop}`,
+    `customers/redact: scrubbed ${scrubbed} job log(s), ${chunks} log chunk(s) for ${shop}`,
   );
 
   return new Response();

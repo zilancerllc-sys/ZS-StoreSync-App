@@ -35,9 +35,10 @@ export const loader = async ({ request }) => {
   const { session } = await authenticate.admin(request);
   const shop = session.shop;
 
-  // jobs left "running" by a server restart are marked failed
-  await failStaleJobs(shop);
-  await purgeExpiredItems(shop);
+  // Jobs left "running" by a server restart are marked failed, and undo
+  // records past 30 days dropped. Independent housekeeping writes: run together (each await is a database
+  // round trip, and this page used to make six of them one after another).
+  await Promise.all([failStaleJobs(shop), purgeExpiredItems(shop)]);
 
   // logJson is deliberately NOT selected: each row can hold up to 100 KB of
   // log, so sending 50 of them made this page a multi-megabyte response for a
@@ -69,14 +70,30 @@ export const loader = async ({ request }) => {
     },
   });
 
-  const undoable = await undoableCounts(shop, jobs.map((j) => j.id));
-  const restorable = await restorableCounts(shop, jobs.map((j) => j.id));
+  const jobIds = jobs.map((j) => j.id);
+  const [undoable, restorable, undoJobs] = await Promise.all([
+    undoableCounts(shop, jobIds),
+    restorableCounts(shop, jobIds),
+    // An undo is its own job (mode "undo", undoOfJobId = the run it reverses).
+    // Without this the reversed run still read "1 created" with no sign it was undone.
+    db.migrationJob.findMany({
+      where: { shop, mode: "undo", undoOfJobId: { in: jobIds } },
+      orderBy: { createdAt: "asc" },
+      select: { undoOfJobId: true, status: true, finishedAt: true, createdAt: true },
+    }),
+  ]);
+  const undoneBy = {};
+  for (const u of undoJobs) {
+    // Latest undo wins; a failed or stopped one that removed nothing still counts as tried.
+    undoneBy[u.undoOfJobId] = { status: u.status, at: u.finishedAt || u.createdAt };
+  }
 
   return {
     jobs: jobs.map((j) => ({
       id: j.id,
       undoable: j.status === "running" ? 0 : undoable[j.id] || 0,
       restorable: j.status === "running" ? 0 : restorable[j.id] || 0,
+      undone: undoneBy[j.id] || null,
       sourceShop: j.sourceShop,
       targetShop: j.targetShop,
       mode: j.mode,
@@ -118,9 +135,17 @@ const pageStyles = `
   .zs-job-head:hover{background:var(--zs-cream-soft);}
   .zs-job-left{display:flex;align-items:center;gap:12px;min-width:0;}
   .zs-job-ico{width:40px;height:40px;border-radius:11px;background:var(--zs-clay-soft);color:var(--zs-clay-deep);display:flex;align-items:center;justify-content:center;flex-shrink:0;}
-  .zs-job-route{font-size:14px;font-weight:600;color:var(--zs-dark);}
+  .zs-job-route{font-size:14px;font-weight:600;color:var(--zs-dark);overflow-wrap:anywhere;}
   .zs-job-meta{font-size:12px;color:var(--zs-muted);margin-top:3px;}
   .zs-job-right{display:flex;align-items:center;gap:14px;flex-shrink:0;}
+  /* Phones (375px): two long store domains don't fit beside the status pill.
+     Let the row wrap and the right side shrink instead of overflowing. */
+  @media(max-width:480px){
+    .zs-job-head{flex-wrap:wrap;}
+    .zs-job-left{flex:1 1 100%;}
+    .zs-job-left>div:last-child{min-width:0;}
+    .zs-job-right{flex-shrink:1;min-width:0;margin-left:auto;}
+  }
   .zs-status{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;padding:5px 11px;border-radius:20px;}
   .zs-status.completed{background:var(--zs-sage-soft);color:var(--zs-sage-deep);}
   .zs-status.partial{background:var(--zs-cream-tint);color:var(--zs-clay-deep);}
@@ -128,6 +153,8 @@ const pageStyles = `
   .zs-status.failed{background:#fbeaea;color:#9a3412;}
   .zs-status.queued{background:#eee;color:#777;}
   .zs-status.stopped{background:#eee;color:#555;}
+  .zs-status.undone{background:#eee;color:#555;margin-right:6px;}
+  .zs-undone-note{font-size:13px;color:var(--zs-muted);margin:0 0 12px;}
   .zs-chev{color:var(--zs-camel);transition:transform .2s;}
   .zs-chev.open{transform:rotate(180deg);}
 
@@ -204,6 +231,15 @@ const STATUS_LABEL = {
   failed: "Failed",
   stopped: "Stopped",
 };
+
+// eslint-disable-next-line react/prop-types
+function UndoneBadge({ undone, t }) {
+  const st = undone.status;
+  const label =
+    st === "running" ? "Undoing…" : st === "completed" ? "Undone" : st === "partial" || st === "stopped" ? "Partly undone" : null;
+  if (!label) return null; // a failed undo: no mark, the run's Undo button stays
+  return <span className="zs-status undone">↶ {t(label)}</span>;
+}
 
 const MODE_LABEL = { migrate: "Migration", sync: "Sync", undo: "Undo", dryrun: "Dry run", restore: "Restore" };
 
@@ -305,6 +341,7 @@ export default function History() {
                       </div>
                     </div>
                     <div className="zs-job-right">
+                      {j.undone && <UndoneBadge undone={j.undone} t={t} />}
                       <span className={`zs-status ${j.status}`}>
                         {statusIcon(j.status)} {t(STATUS_LABEL[j.status] || j.status)}
                       </span>
@@ -376,6 +413,11 @@ export default function History() {
                         <div className="zs-count"><div className="v">{j.failed}</div><div className="l">{t("Failed")}</div></div>
                         <div className="zs-count"><div className="v">{j.total}</div><div className="l">{t("Total")}</div></div>
                       </div>
+                      {j.undone?.status === "completed" && (
+                        <div className="zs-undone-note">
+                          {t("Undone on {date}: the items this run created were removed. The counts above show what the run did before that.", { date: fmtDate(j.undone.at) })}
+                        </div>
+                      )}
                       {j.error && (
                         <div style={{ color: "#9a3412", fontSize: 13, marginBottom: 12 }}>
                           {t("Error: {message}", { message: j.error })}

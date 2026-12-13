@@ -74,8 +74,8 @@ async function drainPair(ownerShop, sourceShop, settledBefore) {
   });
   if (!rows.length) return "none";
 
-  const { allowed } = await filterAllowedTypes(ownerShop, ["products"]);
-  if (!allowed.length) return "none";
+  const { allowed } = await filterAllowedTypes(ownerShop, ["products", "inventory"]);
+  if (!allowed.includes("products")) return "none";
 
   const remaining = Math.max((usage.limits.products || 0) - (usage.usage.products || 0), 0);
   const jobId = await startMigrationJob({
@@ -85,6 +85,8 @@ async function drainPair(ownerShop, sourceShop, settledBefore) {
     types: ["products"],
     limits: { products: remaining },
     productFilter: { ids: rows.map((r) => r.productId) },
+    // a product new to this store gets its stock levels too (plan permitting)
+    options: { stockForNewProducts: allowed.includes("inventory") },
   });
   if (!jobId) return "busy";
 

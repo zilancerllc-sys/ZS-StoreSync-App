@@ -1,3 +1,4 @@
+import { networkSafeAction } from "../network-safe.js";
 import { useState, useEffect, useRef } from "react";
 import { useLoaderData, useFetcher, useRevalidator, Link as RouterLink } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
@@ -26,6 +27,7 @@ import { ProductFilterFields, NewTypeNotes } from "../components/ProductFilterFi
 import { setInstantSync } from "../instant-sync.server";
 import { StopRunButton } from "../components/StopRunButton";
 import { productFilterFromForm } from "../lib/product-filter";
+import { tStatus } from "../lib/status-text.js";
 import {
   Zap,
   Loader2,
@@ -55,9 +57,19 @@ export const loader = async ({ request }) => {
     remaining: usage.remaining,
     allowsOverage: usage.allowsOverage,
     plan: usage.plan,
-    instantSources: connections.filter((c) => c.instantSync).map((c) => c.sourceShop),
+    // Instant sync is a paid feature: on a plan without it, it is off whatever
+    // the row says (a plan drop also clears the flag, see credits.server.js).
+    instantSources: planAllowsSchedule(usage.plan)
+      ? connections.filter((c) => c.instantSync).map((c) => c.sourceShop)
+      : [],
     canSchedule: planAllowsSchedule(usage.plan),
     allowedFrequencies: SCHEDULE_FREQUENCIES[usage.plan] || [],
+    // Schedules whose pairing is gone (the source store revoked it or changed
+    // its code). They can't run; the Sync page says why and lets the
+    // merchant remove them.
+    orphanSchedules: schedules
+      .filter((s) => !connections.some((c) => c.sourceShop === s.sourceShop))
+      .map((s) => ({ sourceShop: s.sourceShop, lastError: s.lastError })),
     schedules: schedules.map((s) => ({
       sourceShop: s.sourceShop,
       dataTypes: s.dataTypes ? s.dataTypes.split(",") : [],
@@ -121,6 +133,9 @@ function takeNewEmailSlot(shop, now = Date.now()) {
   return true;
 }
 
+// A dropped connection shows an inline error on the card, not a crash page.
+export const clientAction = networkSafeAction;
+
 export const action = async ({ request }) => {
   const { session, admin } = await authenticate.admin(request);
   const shop = session.shop;
@@ -139,13 +154,15 @@ export const action = async ({ request }) => {
 
   // ── Automatic sync: save or remove the schedule ───────────────────────────
   if (intent === "schedule" || intent === "unschedule") {
-    const conn = await getVerifiedConnection(shop, sourceShop);
-    if (!conn) return { ok: false, error: "That store pairing isn't verified." };
-
+    // Removing this store's own schedule is always allowed, even when the
+    // pairing is gone (deleteSchedule is scoped to this owner).
     if (intent === "unschedule") {
       await deleteSchedule(shop, sourceShop);
       return { ok: true, scheduleRemoved: true };
     }
+
+    const conn = await getVerifiedConnection(shop, sourceShop);
+    if (!conn) return { ok: false, error: "That store pairing isn't verified." };
 
     const usage = await getUsage(shop);
     const frequency = String(form.get("frequency") || "");
@@ -158,7 +175,12 @@ export const action = async ({ request }) => {
     if (!planAllowsFrequency(usage.plan, frequency)) {
       return {
         ok: false,
-        error: `The ${usage.plan} plan doesn't include ${FREQUENCY_LABEL[frequency] || frequency} syncs.`,
+        error: "The {plan} plan doesn't include {frequency} syncs.",
+        errorVars: {
+          plan: usage.plan[0].toUpperCase() + usage.plan.slice(1),
+          frequency: FREQUENCY_LABEL[frequency] || frequency,
+        },
+        translateVars: ["plan", "frequency"],
       };
     }
     const { allowed } = await filterAllowedTypes(shop, types);
@@ -179,7 +201,8 @@ export const action = async ({ request }) => {
         if (!notifyEmail) {
           return {
             ok: false,
-            error: `"${typed.slice(0, 80)}" isn't a valid email address.`,
+            error: "\"{email}\" isn't a valid email address.",
+            errorVars: { email: typed.slice(0, 80) },
           };
         }
         if (!(await isKnownAddress(shop, notifyEmail)) && !takeNewEmailSlot(shop)) {
@@ -359,6 +382,7 @@ export default function Sync() {
   const {
     connections, allowedTypes, remaining, limits, allowsOverage,
     plan, canSchedule, allowedFrequencies, schedules, instantSources,
+    orphanSchedules,
   } = useLoaderData();
   const fetcher = useFetcher();
   const jobFetcher = useFetcher();
@@ -416,7 +440,7 @@ export default function Sync() {
             <div className="zs-eyebrow">{t("Delta Sync")}</div>
             <h2 className="zs-title">{t("Sync Changes")}</h2>
             <p className="zs-sub">
-              {t("Already migrated before? Bring this store up to date with the source: new items are created, and products, collections, pages, blog posts and redirects that already exist are updated to match. Nothing on this store is deleted.")}
+              {t("Already migrated before? Bring this store up to date with the source: new items are created, and items that already exist are updated to match — products, collections, pages, blog posts, redirects, store policies, shop metafields, stock levels and translations. Menus that exist on both stores get the source's links, and smart-collection rules are replaced by the source's. No items are deleted from this store.")}
             </p>
 
             {/* Answers the sidebar's sync links while their cards aren't shown. */}
@@ -524,6 +548,9 @@ export default function Sync() {
                 </span>
               </div>
             )}
+            {orphanSchedules.length > 0 && (
+              <OrphanSchedules items={orphanSchedules} />
+            )}
             {connections.length > 0 && (
               <InstantSyncCard src={src} canUse={canSchedule} on={instantSources.includes(src)} />
             )}
@@ -543,12 +570,49 @@ export default function Sync() {
   );
 }
 
+// An action error: a translation key, optional values, and which of those
+// values are English words that need translating too.
+function tError(t, data) {
+  if (!data?.errorVars) return t(data?.error || "");
+  const vars = { ...data.errorVars };
+  for (const k of data.translateVars || []) vars[k] = t(vars[k]);
+  return t(data.error, vars);
+}
+
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 // ─── Automatic sync ──────────────────────────────────────────────────────────
 // Set once and the same delta sync runs on its own. Everything is re-checked at
 // run time, so a downgrade or an unpaired store pauses the schedule instead of
 // failing quietly.
+// Schedules for stores that are no longer paired with this one.
+function OrphanSchedules({ items }) {
+  const t = useT();
+  const fetcher = useFetcher();
+  return (
+    <div className="zs-card" style={{ marginTop: 22 }}>
+      {items.map((s) => (
+        <div key={s.sourceShop} className="zs-banner err" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+          <span style={{ display: "flex", gap: 9, alignItems: "flex-start" }}>
+            <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+            <span>
+              {t("Automatic sync from {shop} can't run.", { shop: s.sourceShop })}{" "}
+              {s.lastError ? tStatus(t, s.lastError) : t("Reconnect the source store to let it run again.")}
+            </span>
+          </span>
+          <fetcher.Form method="post">
+            <input type="hidden" name="intent" value="unschedule" />
+            <input type="hidden" name="sourceShop" value={s.sourceShop} />
+            <button className="zs-btn-link" disabled={fetcher.state !== "idle"}>
+              <Trash2 size={13} /> {t("Remove schedule")}
+            </button>
+          </fetcher.Form>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function InstantSyncCard({ src, canUse, on }) {
   const t = useT();
   const fetcher = useFetcher();
@@ -566,6 +630,13 @@ function InstantSyncCard({ src, canUse, on }) {
           </p>
         </div>
       </div>
+      <p style={{ margin: "12px 0 0", fontSize: 13.5, display: "flex", alignItems: "center", gap: 7 }} role="status">
+        <span
+          aria-hidden="true"
+          style={{ width: 9, height: 9, borderRadius: "50%", background: on ? "var(--zs-sage-deep, #4d6b3c)" : "#b8b0a8", flexShrink: 0 }}
+        />
+        <b>{on ? t("Instant sync is on.") : t("Instant sync is off.")}</b>
+      </p>
       <fetcher.Form method="post" style={{ marginTop: 12 }}>
         <input type="hidden" name="intent" value="instant" />
         <input type="hidden" name="sourceShop" value={src} />
@@ -673,7 +744,7 @@ function AutoSyncCard({
 
           {existing?.lastError && (
             <div className="zs-banner err" style={{ marginBottom: 12 }}>
-              <AlertCircle size={16} /> {t(existing.lastError)}
+              <AlertCircle size={16} /> {tStatus(t, existing.lastError)}
             </div>
           )}
 
@@ -779,7 +850,7 @@ function AutoSyncCard({
 
           {scheduleFetcher.data?.error && (
             <div className="zs-banner err">
-              <AlertCircle size={16} /> {t(scheduleFetcher.data.error)}
+              <AlertCircle size={16} /> {tError(t, scheduleFetcher.data)}
             </div>
           )}
           {scheduleFetcher.data?.scheduleSaved && (

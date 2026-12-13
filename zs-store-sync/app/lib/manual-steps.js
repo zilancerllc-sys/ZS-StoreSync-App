@@ -97,4 +97,10 @@ export const MANUAL_STEPS = [
     why: "Orders are recreated with their items, addresses and totals; the payment, fulfilment and refund records stay on the original store.",
     path: "orders",
   },
+  {
+    id: "app-discounts",
+    title: "Discounts made by other apps",
+    why: "Discounts created by an app (Shopify Functions, such as bundle, volume or tiered discount apps) belong to that app and are skipped. Install the same app on this store and set them up there. Code, automatic, free-shipping and Buy X Get Y discounts are copied by Discounts.",
+    path: "discounts",
+  },
 ];
