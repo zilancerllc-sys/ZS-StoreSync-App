@@ -109,22 +109,106 @@ function ruleToCondition(rule, shop) {
       },
     };
   }
+  if (column === "PRODUCT_METAFIELD_DEFINITION" || column === "VARIANT_METAFIELD_DEFINITION") {
+    return metafieldCondition(rule, shop);
+  }
   return null;
 }
 
-// shop: { currencyCode, weightUnit } of the store the rules came from.
+// "PRODUCT|custom.material" — the key a target definition id is looked up by
+export function metafieldDefinitionKey(def) {
+  return `${def?.ownerType}|${def?.namespace}.${def?.key}`;
+}
+
+const NUMBER_MF_RELATIONS = ["EQUALS", "GREATER_THAN", "LESS_THAN"];
+
+// A metafield rule points at the SOURCE store's definition; the condition
+// needs this store's definition of the same owner/namespace/key
+// (shop.metafieldDefinitionIds) and, for a metaobject value, this store's
+// metaobject (shop.metaobjectIds: source gid → target gid).
+function metafieldCondition(rule, shop) {
+  const def = rule.conditionObject?.metafieldDefinition;
+  const definitionId = def && shop.metafieldDefinitionIds?.get(metafieldDefinitionKey(def));
+  if (!definitionId) return null;
+  const type = def.type?.name || "";
+  const { relation, condition } = rule;
+  const value = String(condition);
+  if (type === "boolean") {
+    if (relation !== "EQUALS") return null;
+    return { condition: { metafieldBoolean: { definitionId, relation, value: value === "true" } } };
+  }
+  if (type === "number_integer" || type === "number_decimal") {
+    if (!NUMBER_MF_RELATIONS.includes(relation)) return null;
+    const field = type === "number_integer" ? "metafieldInt" : "metafieldDecimal";
+    return { condition: { [field]: { definitionId, relation, value } } };
+  }
+  if (type === "single_line_text_field") {
+    if (relation !== "EQUALS") return null;
+    return { condition: { metafieldString: { definitionId, relation, values: [value], matchType: "ANY" } } };
+  }
+  if (type === "list.single_line_text_field") {
+    if (relation !== "EQUALS") return null;
+    return {
+      condition: { metafieldStringList: { definitionId, relation: "INCLUDES", values: [value], matchType: "ANY" } },
+    };
+  }
+  if (type === "metaobject_reference" || type === "list.metaobject_reference") {
+    const target = shop.metaobjectIds?.get(value);
+    if (relation !== "EQUALS" || !target) return null;
+    return type === "metaobject_reference"
+      ? { condition: { metafieldMetaobject: { definitionId, relation, value: target } } }
+      : {
+          condition: {
+            metafieldMetaobjectList: { definitionId, relation: "INCLUDES", values: [target], matchType: "ANY" },
+          },
+        };
+  }
+  return null;
+}
+
+// Why a rule can't be carried over, in words a merchant understands.
+function skipReason(rule) {
+  if (rule.column === "IS_PRICE_REDUCED") {
+    return `its rule "price is reduced" has no equivalent in Shopify's collection API yet`;
+  }
+  if (rule.column === "PRODUCT_METAFIELD_DEFINITION" || rule.column === "VARIANT_METAFIELD_DEFINITION") {
+    const d = rule.conditionObject?.metafieldDefinition;
+    const name = d ? `${d.namespace}.${d.key}` : "a metafield";
+    return `its rule on ${name} needs the same metafield definition (and any metaobject it names) on this store — copy Metafields and Metaobjects first, or recreate it by hand`;
+  }
+  return `its rule "${rule.column} ${rule.relation} ${rule.condition}" has no equivalent in the new collection API`;
+}
+
+// Product-status conditions only exist in the new `sources` API (the old rule
+// set can't express them), so they are read from there and added.
+export function statusConditionsFromSources(sources) {
+  const out = [];
+  for (const s of sources || []) {
+    for (const c of s?.inclusion?.conditions || []) {
+      if (c?.__typename === "CollectionSourceInclusionConditionProductStatus" && c.values?.length) {
+        out.push({
+          productStatus: { relation: c.relation, values: [...c.values], matchType: c.matchType || "ANY" },
+        });
+      }
+    }
+  }
+  return out;
+}
+
+// shop: { currencyCode, weightUnit } of the store the rules came from, plus
+// metafieldDefinitionIds / metaobjectIds for metafield rules (see above).
+// extra: conditions read from the source's `sources` (product status).
 // → { sources: [CollectionCreateSourceTargetInput] } or { skip: reason }
-export function sourcesFromRuleSet(ruleSet, title, shop) {
+export function sourcesFromRuleSet(ruleSet, title, shop, extra = []) {
   const conditions = [];
   for (const rule of ruleSet.rules || []) {
     const out = ruleToCondition(rule, shop);
     if (!out) {
-      return {
-        skip: `its rule "${rule.column} ${rule.relation} ${rule.condition}" has no equivalent in the new collection API`,
-      };
+      return { skip: skipReason(rule) };
     }
     conditions.push(out.condition);
   }
+  conditions.push(...extra);
   return {
     sources: [
       {

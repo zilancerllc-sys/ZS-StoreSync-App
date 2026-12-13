@@ -17,7 +17,11 @@ import { randomUUID } from "node:crypto";
 import { policyUndoGid, metafieldUndoGid } from "./lib/undo-gids.js";
 import { Buffer } from "node:buffer";
 import { customerRef } from "./redact.server";
-import { sourcesFromRuleSet } from "./lib/collection-sources";
+import {
+  sourcesFromRuleSet,
+  metafieldDefinitionKey,
+  statusConditionsFromSources,
+} from "./lib/collection-sources";
 import { completeProduct, mediaInputs, chunk, MAX_VARIANTS } from "./lib/product-paging.js";
 import { variantSellingFields } from "./lib/variant-selling.js";
 import { exactSkuHit } from "./lib/sku-match.js";
@@ -1078,11 +1082,20 @@ const Q_COLLECTIONS = `#graphql
     collections(first: 50, after: $cursor) {
       pageInfo { hasNextPage endCursor }
       edges { node {
-        id title handle descriptionHtml templateSuffix
+        id title handle descriptionHtml templateSuffix sortOrder
         seo { title description }
         metafields(first: 50) { pageInfo { hasNextPage endCursor } edges { node { namespace key value type } } }
         image { src altText }
-        ruleSet { appliedDisjunctively rules { column relation condition } }
+        ruleSet { appliedDisjunctively rules {
+          column relation condition
+          conditionObject { ... on CollectionRuleMetafieldCondition {
+            metafieldDefinition { namespace key ownerType type { name } }
+          } }
+        } }
+        sources { ... on CollectionConditionsSource { inclusion { conditions {
+          __typename
+          ... on CollectionSourceInclusionConditionProductStatus { relation values matchType }
+        } } } }
       } }
     }
   }`;
@@ -1159,6 +1172,35 @@ async function sourceShopUnits(ctx) {
     };
   }
   return ctx._sourceUnits;
+}
+
+const Q_TARGET_MF_DEF_ID = `#graphql
+  query TargetMfDefId($identifier: MetafieldDefinitionIdentifierInput!) {
+    metafieldDefinition(identifier: $identifier) { id }
+  }`;
+
+// For smart-collection rules on metafields: this store's definition of the
+// same owner/namespace/key, and this store's copy of a metaobject a rule
+// names. Cached for the run. → { metafieldDefinitionIds, metaobjectIds }
+async function collectionRuleLookups(ctx, ruleSet) {
+  ctx._ruleDefIds ??= new Map();
+  ctx._ruleMetaobjectIds ??= new Map();
+  for (const r of ruleSet?.rules || []) {
+    const def = r.conditionObject?.metafieldDefinition;
+    if (!def) continue;
+    const k = metafieldDefinitionKey(def);
+    if (!ctx._ruleDefIds.has(k)) {
+      const d = await gql(ctx.target, Q_TARGET_MF_DEF_ID, {
+        identifier: { ownerType: def.ownerType, namespace: def.namespace, key: def.key },
+      });
+      ctx._ruleDefIds.set(k, d?.metafieldDefinition?.id || null);
+    }
+    const v = String(r.condition || "");
+    if (/^gid:\/\/shopify\/Metaobject\//.test(v) && !ctx._ruleMetaobjectIds.has(v)) {
+      ctx._ruleMetaobjectIds.set(v, (await mapGid(ctx, v)) || null);
+    }
+  }
+  return { metafieldDefinitionIds: ctx._ruleDefIds, metaobjectIds: ctx._ruleMetaobjectIds };
 }
 
 async function ruleSourceIds(ctx, collectionId) {
@@ -1259,6 +1301,8 @@ async function migrateCollections(ctx) {
       handle: c.handle,
       descriptionHtml: c.descriptionHtml,
       templateSuffix: c.templateSuffix || null,
+      // product order on the collection page (best selling, price, manual…)
+      sortOrder: c.sortOrder || undefined,
       seo:
         c.seo && (c.seo.title || c.seo.description)
           ? {
@@ -1270,7 +1314,13 @@ async function migrateCollections(ctx) {
     };
     let sources = null;
     if (c.ruleSet) {
-      const built = sourcesFromRuleSet(c.ruleSet, c.title, units);
+      let ruleUnits = units;
+      try {
+        ruleUnits = { ...units, ...(await collectionRuleLookups(ctx, c.ruleSet)) };
+      } catch {
+        /* lookups failed: metafield rules skip the collection with a reason */
+      }
+      const built = sourcesFromRuleSet(c.ruleSet, c.title, ruleUnits, statusConditionsFromSources(c.sources));
       if (built.skip) {
         counters.skipped++;
         onLog(`↪︎ Skipped: ${c.title} — ${built.skip}`);
