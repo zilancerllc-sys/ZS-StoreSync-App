@@ -23,6 +23,8 @@ import { variantSellingFields } from "./lib/variant-selling.js";
 import { exactSkuHit } from "./lib/sku-match.js";
 import { pageRest } from "./lib/paging.js";
 import { classifyGqlError, TRANSIENT_RETRIES, transientDelayMs, isMutation, isSafeToResendMutation } from "./lib/gql-errors.js";
+import { orderCreateInput, draftOrderInput } from "./lib/order-input.js";
+import { customerCreateFields, customerUpdateFields, consentOptOuts } from "./lib/customer-input.js";
 import { channelPlan } from "./lib/channel-mirror.js";
 import {
   isCustomizationFile,
@@ -2687,11 +2689,14 @@ const Q_CUSTOMERS = `#graphql
     customers(first: 50, after: $cursor) {
       pageInfo { hasNextPage endCursor }
       edges { node {
-        id firstName lastName email phone note tags
+        id firstName lastName email phone note tags locale taxExempt taxExemptions
+        defaultEmailAddress { emailAddress marketingState marketingOptInLevel marketingUpdatedAt }
+        defaultPhoneNumber { phoneNumber smsMarketingConsent { state optInLevel updatedAt } }
         addresses {
           address1 address2 city provinceCode countryCodeV2 zip phone
           firstName lastName company
         }
+        metafields(first: 50) { edges { node { namespace key value type } } }
       } }
     }
   }`;
@@ -2699,6 +2704,45 @@ const Q_CUSTOMERS = `#graphql
 const Q_TARGET_CUSTOMER_BY_EMAIL = `#graphql
   query CustomerByEmail($q: String!) {
     customers(first: 1, query: $q) { edges { node { id } } }
+  }`;
+
+// a target customer with the consent a sync may need to turn off
+const Q_TARGET_CUSTOMER_STATE = `#graphql
+  query TargetCustomerState($q: String!) {
+    customers(first: 1, query: $q) { edges { node {
+      id
+      defaultEmailAddress { marketingState }
+      defaultPhoneNumber { smsMarketingConsent { state } }
+    } } }
+  }`;
+
+const M_CUSTOMER_UPDATE = `#graphql
+  mutation CustomerUpdate($input: CustomerInput!) {
+    customerUpdate(input: $input) {
+      customer { id }
+      userErrors { field message }
+    }
+  }`;
+
+const M_TAGS_ADD = `#graphql
+  mutation TagsAdd($id: ID!, $tags: [String!]!) {
+    tagsAdd(id: $id, tags: $tags) {
+      userErrors { field message }
+    }
+  }`;
+
+const M_EMAIL_CONSENT = `#graphql
+  mutation EmailConsent($input: CustomerEmailMarketingConsentUpdateInput!) {
+    customerEmailMarketingConsentUpdate(input: $input) {
+      userErrors { field message }
+    }
+  }`;
+
+const M_SMS_CONSENT = `#graphql
+  mutation SmsConsent($input: CustomerSmsMarketingConsentUpdateInput!) {
+    customerSmsMarketingConsentUpdate(input: $input) {
+      userErrors { field message }
+    }
   }`;
 
 const M_CUSTOMER_CREATE = `#graphql
@@ -2727,47 +2771,66 @@ function mapAddress(a) {
 }
 
 async function migrateCustomers(ctx) {
-  const { source, target, onLog, counters, hasQuota, consume } = ctx;
+  const { source, target, onLog, counters, consume } = ctx;
   const customers = await fetchAll(source, Q_CUSTOMERS, "customers", {}, (n) =>
     onLog(`Fetched ${n} customers…`),
   );
   onLog(`Total ${customers.length} customers found. Importing…`);
 
   for (const c of customers) {
-    if (!hasQuota()) {
+    if (ctx.stopOnQuota()) {
       onLog("Quota reached — stopping customers.");
       break;
     }
-    // duplicate detection by email
-    if (c.email) {
-      try {
-        const r = await gql(target, Q_TARGET_CUSTOMER_BY_EMAIL, {
-          q: `email:${qv(c.email)}`,
-        });
-        if (r?.customers?.edges?.length) {
-          counters.skipped++;
-          onLog(`↪︎ Skipped (exists): ${customerRef(c)}`);
-          continue;
-        }
-      } catch {
-        /* ignore lookup errors, attempt create */
+    // duplicate detection: the zss-customer tag every copy carries, then email
+    const tag = sourceTag("zss-customer", c.id);
+    let existing = null;
+    try {
+      const byTag = await gql(target, Q_TARGET_CUSTOMER_STATE, { q: `tag:${qv(tag)}` });
+      existing = byTag?.customers?.edges?.[0]?.node || null;
+      if (!existing && c.email) {
+        const byMail = await gql(target, Q_TARGET_CUSTOMER_STATE, { q: `email:${qv(c.email)}` });
+        existing = byMail?.customers?.edges?.[0]?.node || null;
       }
+    } catch {
+      /* ignore lookup errors, attempt create */
+    }
+    let mf = [];
+    try {
+      mf = await metafieldsInput(ctx, c);
+    } catch {
+      mf = [];
+    }
+    if (existing) {
+      if (ctx.mode !== "sync") {
+        counters.skipped++;
+        onLog(`↪︎ Skipped (exists): ${customerRef(c)}`);
+        continue;
+      }
+      await syncCustomer(ctx, c, existing, mf, tag);
+      await sleep(200);
+      continue;
     }
 
-    const input = {
-      firstName: c.firstName || undefined,
-      lastName: c.lastName || undefined,
-      email: c.email || undefined,
-      phone: c.phone || undefined,
-      note: c.note || undefined,
-      tags: c.tags || [],
-    };
+    if (!ctx.canCreate()) {
+      ctx.notCreated(customerRef(c));
+      continue;
+    }
+    const input = customerCreateFields(c, mf, tag);
     const addresses = (c.addresses || []).map(mapAddress).filter(Boolean);
     if (addresses.length) input.addresses = addresses;
 
     try {
-      const data = await gql(target, M_CUSTOMER_CREATE, { input });
-      const errs = data?.customerCreate?.userErrors;
+      let data = await gql(target, M_CUSTOMER_CREATE, { input });
+      let errs = data?.customerCreate?.userErrors;
+      // a metafield this store won't take must not cost the customer
+      if (errs?.length && input.metafields?.length) {
+        onLog(`  ⚠ ${customerRef(c)}: metafields rejected — ${errText(errs)}`);
+        const { metafields, ...noMf } = input;
+        void metafields;
+        data = await gql(target, M_CUSTOMER_CREATE, { input: noMf });
+        errs = data?.customerCreate?.userErrors;
+      }
       if (errs?.length) {
         // "already taken" means it is already here; anything else is a failure
         const taken = isAlreadyTaken(errs);
@@ -2788,28 +2851,97 @@ async function migrateCustomers(ctx) {
   }
 }
 
+// Sync mode, customer already here: names, note, language, tax exemptions and
+// metafields are updated; tags are added (never removed); an unsubscribe on
+// the source is carried over, a subscribe never is (lib/customer-input.js).
+async function syncCustomer(ctx, c, existing, mf, tag) {
+  const { target, onLog, counters } = ctx;
+  try {
+    let input = customerUpdateFields(c, existing.id, mf);
+    let upd = await gql(target, M_CUSTOMER_UPDATE, { input });
+    let errs = upd?.customerUpdate?.userErrors;
+    if (errs?.length && input.metafields?.length) {
+      onLog(`  ⚠ ${customerRef(c)}: metafields rejected — ${errText(errs)}`);
+      const { metafields, ...noMf } = input;
+      void metafields;
+      input = noMf;
+      upd = await gql(target, M_CUSTOMER_UPDATE, { input });
+      errs = upd?.customerUpdate?.userErrors;
+    }
+    if (errs?.length) {
+      counters.failed++;
+      onLog(`✕ Update failed: ${customerRef(c)} — ${errText(errs)}`);
+      return;
+    }
+    const tags = [...(c.tags || []), tag];
+    const t = await gql(target, M_TAGS_ADD, { id: existing.id, tags });
+    if (t?.tagsAdd?.userErrors?.length) {
+      onLog(`  ⚠ Tags not added to ${customerRef(c)} — ${errText(t.tagsAdd.userErrors)}`);
+    }
+    const out = consentOptOuts(c, existing);
+    if (out.email) {
+      const r = await gql(target, M_EMAIL_CONSENT, {
+        input: { customerId: existing.id, emailMarketingConsent: out.email },
+      });
+      const e = r?.customerEmailMarketingConsentUpdate?.userErrors;
+      onLog(e?.length ? `  ⚠ Email unsubscribe not copied for ${customerRef(c)} — ${errText(e)}` : `  ↻ Unsubscribed from email, as on the source store`);
+    }
+    if (out.sms) {
+      const r = await gql(target, M_SMS_CONSENT, {
+        input: { customerId: existing.id, smsMarketingConsent: out.sms },
+      });
+      const e = r?.customerSmsMarketingConsentUpdate?.userErrors;
+      onLog(e?.length ? `  ⚠ SMS unsubscribe not copied for ${customerRef(c)} — ${errText(e)}` : `  ↻ Unsubscribed from SMS, as on the source store`);
+    }
+    counters.updated++;
+    onLog(`↻ Updated: ${customerRef(c)}`);
+  } catch (err) {
+    counters.failed++;
+    onLog(`✕ Update error: ${customerRef(c)} — ${String(err.message).slice(0, 120)}`);
+  }
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 //  ORDERS
 //  NOTE: requires Protected Customer Data approval + read_orders / write_orders.
 //  The app holds read_all_orders (approved by Shopify), so the whole order
 //  history is read, oldest first, once the source store has accepted the
 //  updated permissions; until then Shopify returns the last 60 days only and
-//  the log says so. Recreates orders with their original date, line items (as
-//  titled custom items), addresses, note, tags and financial status. Inventory
-//  is bypassed and no emails are sent.
+//  the log says so. Recreates orders with their original date, line items
+//  (linked to this store's variant when the SKU or product handle matches),
+//  taxes, shipping, discount, customer, addresses, note, tags and financial
+//  status (app/lib/order-input.js). Every copy is created fulfilled (or
+//  restocked) so no fulfilment app ships it again; cancelled orders are closed
+//  and tagged. Inventory is bypassed and no emails are sent.
 // ═════════════════════════════════════════════════════════════════════════════
+const ORDER_MONEY = `shopMoney { amount currencyCode }`;
+const ORDER_TAX_FIELDS = `title rate channelLiable priceSet { ${ORDER_MONEY} }`;
+const ORDER_LINE_FIELDS = `
+  title quantity sku variantTitle vendor requiresShipping taxable
+  originalUnitPriceSet { ${ORDER_MONEY} }
+  customAttributes { key value }
+  taxLines { ${ORDER_TAX_FIELDS} }
+  discountAllocations { allocatedAmountSet { ${ORDER_MONEY} } }
+  variant { title product { handle } }`;
 const Q_ORDERS = `#graphql
   query Orders($cursor: String) {
     orders(first: 25, after: $cursor) {
       pageInfo { hasNextPage endCursor }
       edges { node {
-        id name email note tags currencyCode displayFinancialStatus processedAt
+        id name email phone poNumber note tags currencyCode displayFinancialStatus processedAt
+        displayFulfillmentStatus closedAt cancelledAt cancelReason taxesIncluded
+        sourceIdentifier discountCodes
+        customer { id defaultEmailAddress { emailAddress } }
+        customAttributes { key value }
+        taxLines { ${ORDER_TAX_FIELDS} }
+        shippingLines(first: 5) { edges { node {
+          title code source
+          discountedPriceSet { ${ORDER_MONEY} }
+          taxLines { ${ORDER_TAX_FIELDS} }
+        } } }
         lineItems(first: 50) {
           pageInfo { hasNextPage endCursor }
-          edges { node {
-            title quantity sku
-            originalUnitPriceSet { shopMoney { amount currencyCode } }
-          } }
+          edges { node { ${ORDER_LINE_FIELDS} } }
         }
         shippingAddress {
           address1 address2 city provinceCode countryCodeV2 zip phone
@@ -2826,12 +2958,9 @@ const Q_ORDERS = `#graphql
 const Q_ORDER_MORE_LINES = `#graphql
   query OrderMoreLines($id: ID!, $cursor: String) {
     order(id: $id) {
-      lineItems(first: 100, after: $cursor) {
+      lineItems(first: 50, after: $cursor) {
         pageInfo { hasNextPage endCursor }
-        edges { node {
-          title quantity sku
-          originalUnitPriceSet { shopMoney { amount currencyCode } }
-        } }
+        edges { node { ${ORDER_LINE_FIELDS} } }
       }
     }
   }`;
@@ -2871,16 +3000,107 @@ const M_ORDER_CREATE = `#graphql
     }
   }`;
 
-// financial statuses accepted by OrderCreateOrderInput
-const ORDER_FIN_STATUS = new Set([
-  "PENDING",
-  "AUTHORIZED",
-  "PARTIALLY_PAID",
-  "PAID",
-  "PARTIALLY_REFUNDED",
-  "REFUNDED",
-  "VOIDED",
-]);
+const Q_TARGET_VARIANTS_BY_SKU = `#graphql
+  query OrderVariantBySku($q: String!) {
+    productVariants(first: 10, query: $q) { edges { node { id sku } } }
+  }`;
+
+const Q_TARGET_PRODUCT_VARIANT_TITLES = `#graphql
+  query OrderProductVariants($identifier: ProductIdentifierInput!) {
+    productByIdentifier(identifier: $identifier) {
+      variants(first: 100) { edges { node { id title } } }
+    }
+  }`;
+
+const Q_TARGET_CUSTOMER_BY_EMAIL_ID = `#graphql
+  query OrderCustomerByEmail($identifier: CustomerIdentifierInput!) {
+    customerByIdentifier(identifier: $identifier) { id }
+  }`;
+
+// This store's variant for a source order/draft line: the exact SKU first,
+// then the same product handle + variant title. Cached for the run. → id|null
+async function targetVariantForLine(ctx, li) {
+  const sku = li.sku?.trim();
+  const handle = li.variant?.product?.handle;
+  const key = `${sku || ""}|${handle || ""}|${li.variant?.title || ""}`;
+  ctx._lineVariants ??= new Map();
+  if (ctx._lineVariants.has(key)) return ctx._lineVariants.get(key);
+  let id = null;
+  try {
+    if (sku) {
+      const d = await gql(ctx.target, Q_TARGET_VARIANTS_BY_SKU, { q: `sku:${qv(sku)}` });
+      id = (d?.productVariants?.edges || []).find((e) => e.node.sku?.trim() === sku)?.node.id || null;
+    }
+    if (!id && handle) {
+      const d = await gql(ctx.target, Q_TARGET_PRODUCT_VARIANT_TITLES, { identifier: { handle } });
+      const vs = (d?.productByIdentifier?.variants?.edges || []).map((e) => e.node);
+      id = (vs.find((v) => v.title === li.variant?.title) || (vs.length === 1 ? vs[0] : null))?.id || null;
+    }
+  } catch {
+    id = null; // an unlinked line is still copied, as a custom item
+  }
+  ctx._lineVariants.set(key, id);
+  return id;
+}
+
+// This store's copy of a source customer: the zss-customer tag the customers
+// step puts on every copy, else the same email. Cached for the run. → id|null
+async function targetCustomerFor(ctx, sourceCustomer, email) {
+  const sid = sourceCustomer?.id;
+  const mail = (sourceCustomer?.defaultEmailAddress?.emailAddress || email || "").trim();
+  if (!sid && !mail) return null;
+  const key = sid || mail.toLowerCase();
+  ctx._orderCustomers ??= new Map();
+  if (ctx._orderCustomers.has(key)) return ctx._orderCustomers.get(key);
+  let id = null;
+  try {
+    if (sid) {
+      const d = await gql(ctx.target, Q_TARGET_CUSTOMER_BY_EMAIL, {
+        q: `tag:${qv(sourceTag("zss-customer", sid))}`,
+      });
+      id = d?.customers?.edges?.[0]?.node?.id || null;
+    }
+    if (!id && mail) {
+      const d = await gql(ctx.target, Q_TARGET_CUSTOMER_BY_EMAIL_ID, {
+        identifier: { emailAddress: mail },
+      });
+      id = d?.customerByIdentifier?.id || null;
+    }
+  } catch {
+    id = null; // the order keeps its email; Shopify links it by that
+  }
+  ctx._orderCustomers.set(key, id);
+  return id;
+}
+
+async function orderFulfillmentLocation(ctx) {
+  if (ctx._orderLocation !== undefined) return ctx._orderLocation;
+  try {
+    const d = await gql(ctx.target, Q_LOCATIONS);
+    ctx._orderLocation = d?.locations?.edges?.[0]?.node?.id || null;
+  } catch {
+    ctx._orderLocation = null;
+  }
+  return ctx._orderLocation;
+}
+
+// { source, target } shop currencies, read once per run. Amounts are always
+// copied as the same numbers, so a difference has to be said out loud.
+async function shopCurrencies(ctx) {
+  if (ctx._currencies) return ctx._currencies;
+  try {
+    const [s, t] = await Promise.all([gql(ctx.source, Q_SHOP_UNITS), gql(ctx.target, Q_SHOP_UNITS)]);
+    ctx._currencies = { source: s?.shop?.currencyCode || null, target: t?.shop?.currencyCode || null };
+  } catch {
+    ctx._currencies = { source: null, target: null };
+  }
+  return ctx._currencies;
+}
+
+async function currencyDiffers(ctx) {
+  const c = await shopCurrencies(ctx);
+  return c.source && c.target && c.source !== c.target ? c : null;
+}
 
 // Pages through a connection lazily, so a store with years of orders isn't
 // loaded into memory before the first one is copied (and a run that reaches
@@ -2915,6 +3135,11 @@ async function orderHistoryNotice(ctx) {
 async function migrateOrders(ctx) {
   const { source, target, onLog, counters, hasQuota, consume } = ctx;
   await orderHistoryNotice(ctx);
+  const cur = await currencyDiffers(ctx);
+  if (cur) {
+    onLog(`⚠ Orders keep their original ${cur.source} amounts; this store sells in ${cur.target}, so their totals show in ${cur.source}.`);
+  }
+  onLog("Copied orders are created as fulfilled (no emails, stock untouched), so no fulfilment app ships them again.");
   let seen = 0;
   outer: for await (const page of pages(source, Q_ORDERS, "orders")) {
   seen += page.length;
@@ -2958,54 +3183,47 @@ async function migrateOrders(ctx) {
       continue;
     }
 
-    const lineItems = (o.lineItems?.edges || []).map((e) => {
-      const li = e.node;
-      const item = { title: li.title || "Item", quantity: li.quantity || 1 };
-      const money = li.originalUnitPriceSet?.shopMoney;
-      if (money?.amount) {
-        item.priceSet = {
-          shopMoney: {
-            amount: money.amount,
-            currencyCode: money.currencyCode || o.currencyCode,
-          },
-        };
-      }
-      return item;
-    });
-
-    if (lineItems.length === 0) {
+    const lines = (o.lineItems?.edges || []).map((e) => e.node);
+    if (lines.length === 0) {
       counters.skipped++;
       onLog(`↪︎ Skipped (no line items): ${o.name}`);
       continue;
     }
 
-    const order = {
-      email: o.email || undefined,
-      note: o.note || undefined,
-      tags: [...(o.tags || []), sourceTag("zss-order", o.id)],
-      currency: o.currencyCode || undefined,
-      lineItems,
-      // keep the original order date, so reports on this store line up
-      processedAt: o.processedAt || undefined,
-    };
-    if (ORDER_FIN_STATUS.has(o.displayFinancialStatus)) {
-      order.financialStatus = o.displayFinancialStatus;
-    }
+    const variantIds = [];
+    for (const li of lines) variantIds.push(await targetVariantForLine(ctx, li));
+    const customerId = await targetCustomerFor(ctx, o.customer, o.email);
+    const { order, notes } = orderCreateInput(o, lines, {
+      customerId,
+      variantIds,
+      sourceTag: sourceTag("zss-order", o.id),
+    });
     const ship = mapAddress(o.shippingAddress);
     const bill = mapAddress(o.billingAddress);
     if (ship) order.shippingAddress = ship;
     if (bill) order.billingAddress = bill;
 
     try {
-      const data = await gql(target, M_ORDER_CREATE, {
-        order,
-        options: {
-          sendReceipt: false,
-          sendFulfillmentReceipt: false,
-          inventoryBehaviour: "BYPASS",
-        },
-      });
-      const errs = data?.orderCreate?.userErrors;
+      const options = {
+        sendReceipt: false,
+        sendFulfillmentReceipt: false,
+        inventoryBehaviour: "BYPASS",
+      };
+      let data = await gql(target, M_ORDER_CREATE, { order, options });
+      let errs = data?.orderCreate?.userErrors;
+      // Some stores want a location for a fulfilled order: give it this
+      // store's first location, never a customer notification. The order is
+      // never created unfulfilled instead.
+      if (errs?.length && /fulfil|location/i.test(errText(errs))) {
+        const locationId = await orderFulfillmentLocation(ctx);
+        if (locationId && order.fulfillmentStatus === "FULFILLED") {
+          data = await gql(target, M_ORDER_CREATE, {
+            order: { ...order, fulfillment: { locationId, notifyCustomer: false } },
+            options,
+          });
+          errs = data?.orderCreate?.userErrors;
+        }
+      }
       if (errs?.length) {
         // "already taken" means it is already here; anything else is a failure
         const taken = isAlreadyTaken(errs);
@@ -3014,7 +3232,12 @@ async function migrateOrders(ctx) {
       } else {
         counters.created++;
         consume(data?.orderCreate?.order?.id);
-        onLog(`✓ Order: ${o.name}`);
+        const linked = variantIds.filter(Boolean).length;
+        const extra = [
+          linked ? `${linked}/${lines.length} item${lines.length === 1 ? "" : "s"} linked to products` : "",
+          ...notes,
+        ].filter(Boolean);
+        onLog(`✓ Order: ${o.name}${extra.length ? ` (${extra.join("; ")})` : ""}`);
       }
     } catch (err) {
       counters.failed++;
@@ -3032,21 +3255,41 @@ async function migrateOrders(ctx) {
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  DRAFT ORDERS (part of the ORDERS module — shares the "orders" quota)
-//  Recreates open draft orders with their line items (as titled custom items),
-//  addresses, note and tags. Customer email/address still fall under Protected
-//  Customer Data, so the source query is skipped (logged) until access is live.
+//  Recreates open draft orders with all their line items (linked to this
+//  store's variants when found, else custom items), discounts, shipping,
+//  customer, addresses, note and tags. Customer email/address still fall under
+//  Protected Customer Data, so the source query is skipped (logged) until
+//  access is live.
 // ═════════════════════════════════════════════════════════════════════════════
+const DRAFT_LINE_FIELDS = `
+  title quantity sku taxable requiresShipping
+  originalUnitPriceSet { ${ORDER_MONEY} }
+  priceOverride { amount currencyCode }
+  appliedDiscount { title description value valueType }
+  customAttributes { key value }
+  variant { title product { handle } }`;
+const Q_DRAFT_MORE_LINES = `#graphql
+  query DraftMoreLines($id: ID!, $cursor: String) {
+    draftOrder(id: $id) {
+      lineItems(first: 50, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        edges { node { ${DRAFT_LINE_FIELDS} } }
+      }
+    }
+  }`;
 const Q_DRAFT_ORDERS = `#graphql
   query DraftOrders($cursor: String) {
     draftOrders(first: 25, after: $cursor) {
       pageInfo { hasNextPage endCursor }
       edges { node {
-        id name email note2 tags status
+        id name email phone poNumber note2 tags status taxExempt
+        customer { id defaultEmailAddress { emailAddress } }
+        customAttributes { key value }
+        appliedDiscount { title description value valueType }
+        shippingLine { title originalPriceSet { ${ORDER_MONEY} } }
         lineItems(first: 50) {
-          edges { node {
-            title quantity sku
-            originalUnitPriceSet { shopMoney { amount currencyCode } }
-          } }
+          pageInfo { hasNextPage endCursor }
+          edges { node { ${DRAFT_LINE_FIELDS} } }
         }
         shippingAddress {
           address1 address2 city provinceCode countryCodeV2 zip phone
@@ -3116,31 +3359,35 @@ async function migrateDraftOrders(ctx) {
       continue;
     }
 
-    const lineItems = (o.lineItems?.edges || []).map((e) => {
-      const li = e.node;
-      const item = { title: li.title || "Item", quantity: li.quantity || 1 };
-      const money = li.originalUnitPriceSet?.shopMoney;
-      if (money?.amount != null) {
-        item.originalUnitPriceWithCurrency = {
-          amount: String(money.amount),
-          currencyCode: money.currencyCode,
-        };
+    // every line, not just the first 50
+    if (o.lineItems?.pageInfo?.hasNextPage) {
+      try {
+        let cursor = o.lineItems.pageInfo.endCursor;
+        while (cursor) {
+          const d = await gql(source, Q_DRAFT_MORE_LINES, { id: o.id, cursor });
+          const li = d?.draftOrder?.lineItems;
+          o.lineItems.edges.push(...(li?.edges || []));
+          cursor = li?.pageInfo?.hasNextPage ? li.pageInfo.endCursor : null;
+        }
+      } catch (err) {
+        counters.failed++;
+        onLog(`✕ Couldn't read all line items of ${o.name} — ${String(err.message).slice(0, 100)}`);
+        continue;
       }
-      return item;
-    });
-
-    if (lineItems.length === 0) {
+    }
+    const lines = (o.lineItems?.edges || []).map((e) => e.node);
+    if (lines.length === 0) {
       counters.skipped++;
       onLog(`↪︎ Skipped (no line items): ${o.name}`);
       continue;
     }
-
-    const input = {
-      email: o.email || undefined,
-      note: o.note2 || undefined,
-      tags: [...(o.tags || []), sourceTag("zss-draft", o.id)],
-      lineItems,
-    };
+    const variantIds = [];
+    for (const li of lines) variantIds.push(await targetVariantForLine(ctx, li));
+    const input = draftOrderInput(o, lines, {
+      customerId: await targetCustomerFor(ctx, o.customer, o.email),
+      variantIds,
+      sourceTag: sourceTag("zss-draft", o.id),
+    });
     const ship = mapAddress(o.shippingAddress);
     const bill = mapAddress(o.billingAddress);
     if (ship) input.shippingAddress = ship;
@@ -5888,8 +6135,9 @@ const RUN_ORDER = [
   // needs products, collections, pages, articles, menus, shipping rates and
   // selling plans to exist on the target
   "translations",
-  "orders",
+  // before orders, so each copied order is attached to its customer
   "customers",
+  "orders",
   // contacts are linked to customers by email
   "b2b",
   // after customers, so each card can be linked to its customer

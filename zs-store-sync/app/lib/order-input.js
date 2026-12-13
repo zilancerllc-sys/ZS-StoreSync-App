@@ -1,0 +1,279 @@
+// app/lib/order-input.js
+// Turns a source order (as read by Q_ORDERS in migrator.server.js) into the
+// OrderCreateOrderInput for the target store. Pure, so it can be tested.
+//
+// Rules for a historical copy:
+//  - it must never look like work for a fulfilment app (3PL, ShipStation…):
+//    every copied order is created FULFILLED (RESTOCKED when the source was
+//    restocked), whatever the source said. An order still open on the source
+//    is fulfilled THERE; a second, "unfulfilled" copy here would be shipped
+//    twice. The original status is kept as a tag so it can still be found.
+//  - orderCreate has no "cancelled" input: a cancelled order is closed and
+//    tagged, with the cancel date and reason at the top of its note.
+//  - money is copied as-is (shop currency of the source); the caller warns
+//    when the stores' currencies differ.
+
+// financial statuses accepted by OrderCreateOrderInput
+const FIN_STATUS = new Set([
+  "PENDING",
+  "AUTHORIZED",
+  "PARTIALLY_PAID",
+  "PAID",
+  "PARTIALLY_REFUNDED",
+  "REFUNDED",
+  "VOIDED",
+]);
+
+const num = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+
+function money(set, fallbackCurrency) {
+  const m = set?.shopMoney;
+  if (m?.amount == null) return null;
+  return {
+    shopMoney: {
+      amount: String(m.amount),
+      currencyCode: m.currencyCode || fallbackCurrency,
+    },
+  };
+}
+
+function taxLinesInput(lines, currency) {
+  return (lines || [])
+    .filter((t) => t && t.title)
+    .map((t) => {
+      const out = { title: String(t.title), rate: String(t.rate ?? 0) };
+      const p = money(t.priceSet, currency);
+      if (p) out.priceSet = p;
+      if (t.channelLiable != null) out.channelLiable = !!t.channelLiable;
+      return out;
+    });
+}
+
+const tagSafe = (s) =>
+  String(s || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+
+// "FULFILLED" / "RESTOCKED" — the only values a copy is ever created with.
+export function copiedFulfillmentStatus(displayStatus) {
+  return displayStatus === "RESTOCKED" ? "RESTOCKED" : "FULFILLED";
+}
+
+// One line item. `variantId`: the matching target variant, when one was found.
+export function orderLineItemInput(li, currency, variantId = null) {
+  const item = { title: li.title || "Item", quantity: li.quantity || 1 };
+  const price = money(li.originalUnitPriceSet, currency);
+  if (price) item.priceSet = price;
+  if (li.sku) item.sku = li.sku;
+  if (li.variantTitle) item.variantTitle = li.variantTitle;
+  if (li.vendor) item.vendor = li.vendor;
+  if (li.requiresShipping != null) item.requiresShipping = !!li.requiresShipping;
+  if (li.taxable != null) item.taxable = !!li.taxable;
+  if (variantId) item.variantId = variantId;
+  const props = (li.customAttributes || [])
+    .filter((a) => a?.key && a.value != null && a.value !== "")
+    .map((a) => ({ name: String(a.key), value: String(a.value) }));
+  if (props.length) item.properties = props;
+  const tax = taxLinesInput(li.taxLines, currency);
+  if (tax.length) item.taxLines = tax;
+  // never `giftCard: true`: that would issue a NEW, spendable gift card
+  return item;
+}
+
+// Every discount allocated to the line items, as one amount.
+export function lineDiscountTotal(lines) {
+  let total = 0;
+  for (const li of lines || []) {
+    for (const a of li.discountAllocations || []) {
+      total += num(a?.allocatedAmountSet?.shopMoney?.amount);
+    }
+  }
+  return Math.round(total * 100) / 100;
+}
+
+// o: the source order; lines: its line item nodes (all pages);
+// opts: { customerId, variantIds: [id|null per line], sourceTag }
+// → { order, notes: [short English strings for the log] }
+export function orderCreateInput(o, lines, opts = {}) {
+  const currency = o.currencyCode;
+  const notes = [];
+  const variantIds = opts.variantIds || [];
+  const lineItems = (lines || []).map((li, i) =>
+    orderLineItemInput(li, currency, variantIds[i] || null),
+  );
+
+  const tags = [...(o.tags || [])];
+  if (opts.sourceTag) tags.push(opts.sourceTag);
+
+  const fulfillmentStatus = copiedFulfillmentStatus(o.displayFulfillmentStatus);
+  if (
+    o.displayFulfillmentStatus &&
+    o.displayFulfillmentStatus !== "FULFILLED" &&
+    o.displayFulfillmentStatus !== "RESTOCKED"
+  ) {
+    tags.push(`zss-source-${tagSafe(o.displayFulfillmentStatus)}`);
+    if (!o.cancelledAt && o.displayFulfillmentStatus !== "FULFILLMENT_NOT_REQUIRED") {
+      notes.push(`was ${o.displayFulfillmentStatus.toLowerCase().replace(/_/g, " ")} on the source store, copied as fulfilled`);
+    }
+  }
+
+  let note = o.note || "";
+  let closedAt = o.closedAt || undefined;
+  if (o.cancelledAt) {
+    tags.push("zss-cancelled");
+    const reason = o.cancelReason ? ` (${String(o.cancelReason).toLowerCase()})` : "";
+    const line = `Cancelled on the source store on ${String(o.cancelledAt).slice(0, 10)}${reason}.`;
+    note = note ? `${line}\n${note}` : line;
+    closedAt = closedAt || o.cancelledAt;
+    notes.push("cancelled on the source store: closed and tagged zss-cancelled");
+  }
+
+  const order = {
+    email: o.email || undefined,
+    phone: o.phone || undefined,
+    note: note || undefined,
+    poNumber: o.poNumber || undefined,
+    tags,
+    currency: currency || undefined,
+    lineItems,
+    // keep the original order date, so reports on this store line up
+    processedAt: o.processedAt || undefined,
+    closedAt,
+    fulfillmentStatus,
+    sourceIdentifier: o.sourceIdentifier || o.name || undefined,
+  };
+  if (o.taxesIncluded != null) order.taxesIncluded = !!o.taxesIncluded;
+  if (FIN_STATUS.has(o.displayFinancialStatus)) {
+    order.financialStatus = o.displayFinancialStatus;
+  }
+  if (opts.customerId) {
+    order.customer = { toAssociate: { id: opts.customerId } };
+  }
+
+  const attrs = (o.customAttributes || [])
+    .filter((a) => a?.key && a.value != null && a.value !== "")
+    .map((a) => ({ key: String(a.key), value: String(a.value) }));
+  if (attrs.length) order.customAttributes = attrs;
+
+  // shipping at the price actually charged (after any shipping discount)
+  const shipping = (o.shippingLines?.edges || o.shippingLines || [])
+    .map((e) => e?.node || e)
+    .filter((s) => s && s.title)
+    .map((s) => {
+      const priceSet = money(s.discountedPriceSet || s.originalPriceSet, currency) || {
+        shopMoney: { amount: "0", currencyCode: currency },
+      };
+      const out = { title: s.title, priceSet };
+      if (s.code) out.code = s.code;
+      if (s.source) out.source = s.source;
+      const tax = taxLinesInput(s.taxLines, currency);
+      if (tax.length) out.taxLines = tax;
+      return out;
+    });
+  if (shipping.length) order.shippingLines = shipping;
+
+  // Taxes sit on the lines they were charged on; only an order whose tax
+  // isn't broken down per line gets it at order level (never both — that
+  // would count it twice).
+  const linesTaxed =
+    lineItems.some((l) => l.taxLines?.length) || shipping.some((s) => s.taxLines?.length);
+  if (!linesTaxed) {
+    const tax = taxLinesInput(o.taxLines, currency);
+    if (tax.length) order.taxLines = tax;
+  }
+
+  // One discount, as a fixed amount: the sum of what was taken off the items,
+  // so the copy's total matches the original whatever kind of discount it was.
+  const code = (o.discountCodes || [])[0] || o.discountCode || null;
+  const itemDiscount = lineDiscountTotal(lines);
+  if (itemDiscount > 0) {
+    order.discountCode = {
+      itemFixedDiscountCode: {
+        code: code || "Discount",
+        amountSet: { shopMoney: { amount: itemDiscount.toFixed(2), currencyCode: currency } },
+      },
+    };
+  } else if (code && shipping.length && shipping.every((s) => num(s.priceSet.shopMoney.amount) === 0)) {
+    order.discountCode = { freeShippingDiscountCode: { code } };
+  }
+
+  for (const k of Object.keys(order)) if (order[k] === undefined) delete order[k];
+  return { order, notes };
+}
+
+// ── Draft orders ─────────────────────────────────────────────────────────────
+function attributesInput(list) {
+  return (list || [])
+    .filter((a) => a?.key && a.value != null && a.value !== "")
+    .map((a) => ({ key: String(a.key), value: String(a.value) }));
+}
+
+function appliedDiscountInput(d) {
+  if (!d || d.value == null || !d.valueType) return null;
+  const out = { value: Number(d.value), valueType: d.valueType };
+  if (d.title) out.title = String(d.title);
+  if (d.description) out.description = String(d.description);
+  return out;
+}
+
+function moneyInput(m) {
+  return m?.amount != null && m.currencyCode
+    ? { amount: String(m.amount), currencyCode: m.currencyCode }
+    : null;
+}
+
+// One draft line. Linked to this store's variant when one was found (then
+// Shopify takes its title and price, unless the source line had its price
+// overridden); otherwise a custom item with the original title and price.
+export function draftLineItemInput(li, variantId = null) {
+  const item = { quantity: li.quantity || 1 };
+  if (variantId) {
+    item.variantId = variantId;
+    const override = moneyInput(li.priceOverride);
+    if (override) item.priceOverride = override;
+  } else {
+    item.title = li.title || "Item";
+    const price = moneyInput(li.originalUnitPriceSet?.shopMoney);
+    if (price) item.originalUnitPriceWithCurrency = price;
+    if (li.sku) item.sku = li.sku;
+    if (li.taxable != null) item.taxable = !!li.taxable;
+    if (li.requiresShipping != null) item.requiresShipping = !!li.requiresShipping;
+  }
+  const disc = appliedDiscountInput(li.appliedDiscount);
+  if (disc) item.appliedDiscount = disc;
+  const attrs = attributesInput(li.customAttributes);
+  if (attrs.length) item.customAttributes = attrs;
+  return item;
+}
+
+// d: source draft order; lines: its line nodes (all pages);
+// opts: { customerId, variantIds, sourceTag } → DraftOrderInput (no addresses)
+export function draftOrderInput(d, lines, opts = {}) {
+  const variantIds = opts.variantIds || [];
+  const input = {
+    email: d.email || undefined,
+    phone: d.phone || undefined,
+    note: d.note2 || undefined,
+    poNumber: d.poNumber || undefined,
+    tags: [...(d.tags || []), ...(opts.sourceTag ? [opts.sourceTag] : [])],
+    lineItems: (lines || []).map((li, i) => draftLineItemInput(li, variantIds[i] || null)),
+  };
+  if (d.taxExempt) input.taxExempt = true;
+  const disc = appliedDiscountInput(d.appliedDiscount);
+  if (disc) input.appliedDiscount = disc;
+  const attrs = attributesInput(d.customAttributes);
+  if (attrs.length) input.customAttributes = attrs;
+  const s = d.shippingLine;
+  if (s?.title) {
+    // the original price: the draft's own discount is copied separately
+    const price = moneyInput(s.originalPriceSet?.shopMoney);
+    input.shippingLine = { title: s.title, ...(price ? { priceWithCurrency: price } : {}) };
+  }
+  if (opts.customerId) input.purchasingEntity = { customerId: opts.customerId };
+  for (const k of Object.keys(input)) if (input[k] === undefined) delete input[k];
+  return input;
+}
