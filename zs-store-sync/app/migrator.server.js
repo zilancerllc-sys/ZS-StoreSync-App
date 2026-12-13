@@ -4791,10 +4791,15 @@ const M_SEGMENT_CREATE = `#graphql
 async function createSegmentLike(ctx, sg) {
   const name = String(sg?.name || "").trim();
   const query = String(sg?.query || "").trim();
-  if (!name || !query || ctx.dryRun) return null;
+  if (!name || !query) return null;
   if (/\bid\s*:|gid:\/\/|\(\s*\d{6,}/i.test(query)) {
     ctx.onLog(`  ⚠ Segment "${name}" points at the source store's own records — create it here by hand`);
     return null;
+  }
+  // dry run: report it as the real run would make it (nothing is written)
+  if (ctx.dryRun) {
+    ctx.onLog(`  • Would create customer segment: ${name}`);
+    return "dry-run-segment";
   }
   try {
     const r = await gql(ctx.target, M_SEGMENT_CREATE, { name, query });
@@ -5086,6 +5091,11 @@ const Q_DISCOUNT_CODES_PAGE = `#graphql
     }
   }`;
 
+const Q_TARGET_DISCOUNT_BY_CODE = `#graphql
+  query TargetDiscountByCode($code: String!) {
+    codeDiscountNodeByCode(code: $code) { id }
+  }`;
+
 const M_DISCOUNT_CODES_ADD = `#graphql
   mutation DiscountCodesAdd($discountId: ID!, $codes: [DiscountRedeemCodeInput!]!) {
     discountRedeemCodeBulkAdd(discountId: $discountId, codes: $codes) {
@@ -5154,17 +5164,26 @@ async function migrateDiscounts(ctx) {
       onLog(`↪︎ Skipped (exists): ${d.title}`);
       continue;
     }
-    if (!ctx.canCreate()) {
-      ctx.notCreated(d.title);
-      continue;
-    }
-
     const [mutation, argName, root, label] = spec;
     try {
+      // build and check first, so a dry run reports exactly what a real run
+      // would do (skip reasons, "exists") instead of "Would create" for all
       const built = await buildDiscountInput(ctx, d, n.id);
       if (built.skip) {
         counters.skipped++;
         onLog(`↪︎ Skipped: ${d.title} — ${built.skip}`);
+        continue;
+      }
+      if (built.input.code) {
+        const ex = await gql(target, Q_TARGET_DISCOUNT_BY_CODE, { code: built.input.code });
+        if (ex?.codeDiscountNodeByCode?.id) {
+          counters.skipped++;
+          onLog(`↪︎ Skipped (exists): ${d.title}`);
+          continue;
+        }
+      }
+      if (!ctx.canCreate()) {
+        ctx.notCreated(d.title);
         continue;
       }
       const data = await gql(target, mutation, { [argName]: built.input });
