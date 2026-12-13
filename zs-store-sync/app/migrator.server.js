@@ -25,6 +25,11 @@ import { pageRest } from "./lib/paging.js";
 import { classifyGqlError, TRANSIENT_RETRIES, transientDelayMs, isMutation, isSafeToResendMutation } from "./lib/gql-errors.js";
 import { orderCreateInput, draftOrderInput } from "./lib/order-input.js";
 import { customerCreateFields, customerUpdateFields, consentOptOuts } from "./lib/customer-input.js";
+import {
+  metaobjectDefinitionExtras,
+  metaobjectEntryCapabilities,
+  metafieldDefinitionExtras,
+} from "./lib/definition-input.js";
 import { channelPlan } from "./lib/channel-mirror.js";
 import {
   isCustomizationFile,
@@ -2094,12 +2099,23 @@ async function migrateFiles(ctx) {
 // ═════════════════════════════════════════════════════════════════════════════
 //  METAOBJECTS
 // ═════════════════════════════════════════════════════════════════════════════
+// access, capabilities and display name: copied with the definition
+const MO_DEF_SETTINGS = `
+  description displayNameKey
+  access { storefront customerAccount }
+  capabilities {
+    publishable { enabled }
+    translatable { enabled }
+    renderable { enabled data { metaTitleKey metaDescriptionKey } }
+    onlineStore { enabled data { urlHandle canCreateRedirects } }
+  }`;
 const Q_METAOBJECT_DEFS = `#graphql
   query Defs($cursor: String) {
     metaobjectDefinitions(first: 25, after: $cursor) {
       pageInfo { hasNextPage endCursor }
       edges { node {
         id type name
+        ${MO_DEF_SETTINGS}
         fieldDefinitions { key name type { name } required }
       } }
     }
@@ -2109,7 +2125,8 @@ const Q_SOURCE_METAOBJECT_DEF = `#graphql
   query SourceDef($id: ID!) {
     metaobjectDefinition(id: $id) {
       id type name
-      fieldDefinitions { key name type { name } required validations { name value } }
+      ${MO_DEF_SETTINGS}
+      fieldDefinitions { key name description type { name } required validations { name value } }
     }
   }`;
 
@@ -2198,13 +2215,23 @@ async function createTargetMetaobjectDef(ctx, def, seen = new Set()) {
       name: fd.name,
       type: fd.type.name,
       required: fd.required,
+      ...(fd.description ? { description: fd.description } : {}),
       ...(validations.length ? { validations } : {}),
     });
   }
-  const d = await gql(ctx.target, M_METAOBJECT_DEF_CREATE, {
-    definition: { type: def.type, name: def.name, fieldDefinitions },
+  const base = { type: def.type, name: def.name, fieldDefinitions };
+  const extras = metaobjectDefinitionExtras(def, new Set(fieldDefinitions.map((f) => f.key)));
+  let d = await gql(ctx.target, M_METAOBJECT_DEF_CREATE, {
+    definition: { ...base, ...extras },
   });
-  const errs = d?.metaobjectDefinitionCreate?.userErrors;
+  let errs = d?.metaobjectDefinitionCreate?.userErrors;
+  // a setting this store won't take (e.g. a web-page URL already in use)
+  // must not cost the definition and every entry under it
+  if (errs?.length && !/taken|exists|in use/i.test(errText(errs)) && Object.keys(extras).length) {
+    ctx.onLog(`  ⚠ ${def.type}: settings not copied — ${errText(errs)}`);
+    d = await gql(ctx.target, M_METAOBJECT_DEF_CREATE, { definition: base });
+    errs = d?.metaobjectDefinitionCreate?.userErrors;
+  }
   if (errs?.length) {
     // lost a race with another create of the same type — look it up instead
     if (/taken|exists|in use/i.test(errText(errs))) {
@@ -2228,7 +2255,10 @@ const Q_METAOBJECTS_BY_TYPE = `#graphql
   query Objs($type: String!, $cursor: String) {
     metaobjects(type: $type, first: 50, after: $cursor) {
       pageInfo { hasNextPage endCursor }
-      edges { node { id handle fields { key value } } }
+      edges { node {
+        id handle fields { key value }
+        capabilities { publishable { status } onlineStore { templateSuffix } }
+      } }
     }
   }`;
 
@@ -2342,10 +2372,18 @@ async function migrateMetaobjects(ctx) {
         }
       }
       try {
-        const data = await gql(target, M_METAOBJECT_CREATE, {
-          metaobject: { type: def.type, handle: o.handle, fields },
+        const metaobject = { type: def.type, handle: o.handle, fields };
+        // active / draft, as on the source (else every entry lands as draft
+        // and disappears from the storefront)
+        const caps = metaobjectEntryCapabilities(o, def);
+        let data = await gql(target, M_METAOBJECT_CREATE, {
+          metaobject: caps ? { ...metaobject, capabilities: caps } : metaobject,
         });
-        const errs = data?.metaobjectCreate?.userErrors;
+        let errs = data?.metaobjectCreate?.userErrors;
+        if (caps && errs?.length && /capabilit|publishable|online ?store/i.test(errText(errs))) {
+          data = await gql(target, M_METAOBJECT_CREATE, { metaobject });
+          errs = data?.metaobjectCreate?.userErrors;
+        }
         if (errs?.length) {
           if (/taken|exists|in use/i.test(errText(errs)) && ctx.mode === "sync") {
             // Sync keeps entries that are already here up to date.
@@ -2400,6 +2438,12 @@ const Q_METAFIELD_DEFS = `#graphql
         id name namespace key description pinnedPosition
         type { name }
         validations { name value }
+        access { storefront customerAccount }
+        capabilities {
+          adminFilterable { enabled }
+          smartCollectionCondition { enabled }
+          uniqueValues { enabled }
+        }
       } }
     }
   }`;
@@ -2623,23 +2667,37 @@ async function migrateMetafields(ctx) {
         continue;
       }
       try {
-        const data = await gql(target, M_METAFIELD_DEF_CREATE, {
-          definition: {
-            name: d.name,
-            namespace: d.namespace,
-            key: d.key,
-            type: d.type.name,
-            description: d.description || "",
-            ownerType,
-            // Carry the source's pinned state. Unpinned definitions still hold
-            // their values, but Shopify's product/article page only renders
-            // PINNED ones — an unpinned copy reads as "No metafields pinned"
-            // even though the data is there under "View all".
-            pin: d.pinnedPosition != null,
-            validations,
-          },
+        const definition = {
+          name: d.name,
+          namespace: d.namespace,
+          key: d.key,
+          type: d.type.name,
+          description: d.description || "",
+          ownerType,
+          // Carry the source's pinned state. Unpinned definitions still hold
+          // their values, but Shopify's product/article page only renders
+          // PINNED ones — an unpinned copy reads as "No metafields pinned"
+          // even though the data is there under "View all".
+          pin: d.pinnedPosition != null,
+          validations,
+        };
+        // storefront access, filterable, smart-collection condition, unique
+        const extras = metafieldDefinitionExtras(d);
+        let data = await gql(target, M_METAFIELD_DEF_CREATE, {
+          definition: { ...definition, ...extras },
         });
         let errs = data?.metafieldDefinitionCreate?.userErrors;
+        // e.g. the store's filterable-definition limit: keep the definition
+        if (
+          errs?.length &&
+          Object.keys(extras).length &&
+          !isStandardDefinitionError(errText(errs)) &&
+          !/taken|exists|in use|already enabled/i.test(errText(errs))
+        ) {
+          onLog(`  ⚠ ${ownerType} ${d.namespace}.${d.key}: settings not copied — ${errText(errs)}`);
+          data = await gql(target, M_METAFIELD_DEF_CREATE, { definition });
+          errs = data?.metafieldDefinitionCreate?.userErrors;
+        }
         let createdDefId = data?.metafieldDefinitionCreate?.createdDefinition?.id || null;
         let viaStandard = false;
         if (errs?.length && isStandardDefinitionError(errText(errs))) {
