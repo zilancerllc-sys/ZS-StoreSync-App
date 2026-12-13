@@ -4,6 +4,7 @@ import {
   orderCreateInput,
   orderLineItemInput,
   copiedFulfillmentStatus,
+  orderFallbackInput,
   lineDiscountTotal,
   draftOrderInput,
 } from "../app/lib/order-input.js";
@@ -106,6 +107,43 @@ test("cancelled orders are closed, tagged and explained in the note", () => {
   assert.ok(o.tags.includes("zss-cancelled"));
   assert.match(o.note, /^Cancelled on the source store on 2024-02-03 \(customer\)\.\nfragile$/);
   assert.equal(o.fulfillmentStatus, "FULFILLED");
+});
+
+test("payments and refunds are recorded; fallback keeps the status", () => {
+  const txs = [
+    { kind: "SALE", status: "SUCCESS", gateway: "shopify_payments", formattedGateway: "Shopify Payments", amountSet: m("50.00"), processedAt: "2024-01-02T03:04:05Z" },
+    { kind: "REFUND", status: "SUCCESS", gateway: "shopify_payments", amountSet: m("50.00") },
+    { kind: "SALE", status: "FAILURE", amountSet: m("50.00") },
+    { kind: "SUGGESTED_REFUND", status: "SUCCESS", amountSet: m("1.00") },
+  ];
+  const { order: o, financialStatus } = orderCreateInput(order({ displayFinancialStatus: "REFUNDED", transactions: txs }), [line()], {
+    companyLocationId: "gid://shopify/CompanyLocation/3",
+  });
+  assert.equal(o.financialStatus, undefined);
+  assert.equal(financialStatus, "REFUNDED");
+  assert.deepEqual(o.transactions.map((t) => [t.kind, t.gateway]), [
+    ["SALE", "Shopify Payments (copied)"],
+    ["REFUND", "shopify_payments (copied)"],
+  ]);
+  assert.equal(o.companyLocationId, "gid://shopify/CompanyLocation/3");
+  const fb = orderFallbackInput(o, financialStatus);
+  assert.equal(fb.transactions, undefined);
+  assert.equal(fb.companyLocationId, undefined);
+  assert.equal(fb.financialStatus, "REFUNDED");
+  assert.equal(fb.fulfillmentStatus, "FULFILLED");
+});
+
+test("draft orders: B2B company and quoted price kept", () => {
+  const pc = { companyId: "c", companyLocationId: "l", companyContactId: "k" };
+  const input = draftOrderInput({}, [{ quantity: 1, originalUnitPriceSet: { shopMoney: { amount: "685.49", currencyCode: "USD" }, presentmentMoney: { amount: "675.21", currencyCode: "USD" } } }], {
+    customerId: "cust",
+    purchasingCompany: pc,
+    variantIds: ["v"],
+  });
+  assert.deepEqual(input.purchasingEntity, { purchasingCompany: pc });
+  assert.deepEqual(input.lineItems[0].priceOverride, { amount: "675.21", currencyCode: "USD" });
+  const noContact = draftOrderInput({}, [], { customerId: "cust", purchasingCompany: { ...pc, companyContactId: null } });
+  assert.deepEqual(noContact.purchasingEntity, { customerId: "cust" });
 });
 
 test("draft orders: variant link, discounts, shipping, customer", () => {

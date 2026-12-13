@@ -27,7 +27,7 @@ import { variantSellingFields } from "./lib/variant-selling.js";
 import { exactSkuHit } from "./lib/sku-match.js";
 import { pageRest } from "./lib/paging.js";
 import { classifyGqlError, TRANSIENT_RETRIES, transientDelayMs, isMutation, isSafeToResendMutation } from "./lib/gql-errors.js";
-import { orderCreateInput, draftOrderInput } from "./lib/order-input.js";
+import { orderCreateInput, orderFallbackInput, draftOrderInput } from "./lib/order-input.js";
 import { customerCreateFields, customerUpdateFields, consentOptOuts } from "./lib/customer-input.js";
 import {
   metaobjectDefinitionExtras,
@@ -3176,6 +3176,15 @@ const ORDER_LINE_FIELDS = `
   taxLines { ${ORDER_TAX_FIELDS} }
   discountAllocations { allocatedAmountSet { ${ORDER_MONEY} } }
   variant { title product { handle } }`;
+// a B2B order / draft: matched to this store's company by name
+const PURCHASING_ENTITY = `purchasingEntity {
+  __typename
+  ... on PurchasingCompany {
+    company { name }
+    location { name }
+    contact { customer { defaultEmailAddress { emailAddress } } }
+  }
+}`;
 const Q_ORDERS = `#graphql
   query Orders($cursor: String) {
     orders(first: 25, after: $cursor) {
@@ -3185,6 +3194,11 @@ const Q_ORDERS = `#graphql
         displayFulfillmentStatus closedAt cancelledAt cancelReason taxesIncluded
         sourceIdentifier discountCodes
         customer { id defaultEmailAddress { emailAddress } }
+        ${PURCHASING_ENTITY}
+        transactions(first: 20) {
+          kind status gateway formattedGateway processedAt
+          amountSet { ${ORDER_MONEY} }
+        }
         customAttributes { key value }
         taxLines { ${ORDER_TAX_FIELDS} }
         shippingLines(first: 5) { edges { node {
@@ -3223,7 +3237,7 @@ const Q_APP_SCOPES = `#graphql
 
 const Q_TARGET_ORDER_BY_NAME = `#graphql
   query OrderByName($q: String!) {
-    orders(first: 1, query: $q) { edges { node { id name email } } }
+    orders(first: 1, query: $q) { edges { node { id name email tags processedAt } } }
   }`;
 
 // The target numbers its own orders, so a source "#1001" says nothing about
@@ -3234,15 +3248,22 @@ function sourceTag(prefix, gid) {
 }
 
 async function alreadyCopied(ctx, o, { tagPrefix, query, root }) {
-  const r = await gql(ctx.target, query, {
-    q: `tag:${qv(sourceTag(tagPrefix, o.id))}`,
-  });
-  if (r?.[root]?.edges?.length) return true;
-  // copies made before tagging existed: same name AND same customer email
+  const tag = sourceTag(tagPrefix, o.id);
+  const r = await gql(ctx.target, query, { q: `tag:${qv(tag)}` });
+  if ((r?.[root]?.edges || []).some((e) => (e.node.tags || []).includes(tag))) return true;
+  // Copies made before tagging existed carry no zss marker at all. Only such
+  // an unmarked order can be one: a marked one is the copy of a DIFFERENT
+  // source order (this store numbers its own, so source #1009 and the copy of
+  // source #1005 can both be "#1009"). An order must also have the same date.
   if (!o.name || !o.email) return false;
   const legacy = await gql(ctx.target, query, { q: `name:${qv(o.name)}` });
   const hit = legacy?.[root]?.edges?.[0]?.node;
-  return !!hit && hit.email?.toLowerCase() === o.email.toLowerCase();
+  if (!hit || hit.email?.toLowerCase() !== o.email.toLowerCase()) return false;
+  if ((hit.tags || []).some((t) => String(t).startsWith(`${tagPrefix}-`))) return false;
+  if (o.processedAt && hit.processedAt) {
+    return String(o.processedAt).slice(0, 16) === String(hit.processedAt).slice(0, 16);
+  }
+  return true;
 }
 
 const M_ORDER_CREATE = `#graphql
@@ -3326,6 +3347,58 @@ async function targetCustomerFor(ctx, sourceCustomer, email) {
   return id;
 }
 
+const Q_TARGET_COMPANY_BY_NAME = `#graphql
+  query OrderCompanyByName($q: String!) {
+    companies(first: 5, query: $q) { edges { node {
+      id name
+      locations(first: 50) { edges { node { id name } } }
+      contacts(first: 50) { edges { node { id customer { defaultEmailAddress { emailAddress } } } } }
+    } } }
+  }`;
+
+// This store's company / location / contact for a B2B order or draft, by
+// company name, location name and contact email (the B2B step copies them
+// with the same names). Cached. → { companyId, companyLocationId, companyContactId } | null
+async function targetPurchasingCompany(ctx, pe) {
+  if (pe?.__typename !== "PurchasingCompany" || !pe.company?.name) return null;
+  const email = pe.contact?.customer?.defaultEmailAddress?.emailAddress?.toLowerCase() || "";
+  const key = `${pe.company.name}|${pe.location?.name || ""}|${email}`;
+  ctx._orderCompanies ??= new Map();
+  if (ctx._orderCompanies.has(key)) return ctx._orderCompanies.get(key);
+  let out = null;
+  try {
+    const d = await gql(ctx.target, Q_TARGET_COMPANY_BY_NAME, { q: `name:${qv(pe.company.name)}` });
+    const co = (d?.companies?.edges || []).map((e) => e.node).find((c) => c.name === pe.company.name);
+    if (co) {
+      const locs = (co.locations?.edges || []).map((e) => e.node);
+      const loc = locs.find((l) => l.name === pe.location?.name) || (locs.length === 1 ? locs[0] : null);
+      const contact = (co.contacts?.edges || [])
+        .map((e) => e.node)
+        .find((c) => email && c.customer?.defaultEmailAddress?.emailAddress?.toLowerCase() === email);
+      if (loc) out = { companyId: co.id, companyLocationId: loc.id, companyContactId: contact?.id || null };
+    }
+  } catch {
+    out = null;
+  }
+  ctx._orderCompanies.set(key, out);
+  return out;
+}
+
+// Shopify answers a burst of order creates with "Too many attempts. Please
+// try again later." as a userError (not a THROTTLED error), so gql() can't
+// see it. Wait and try again, up to 4 times. → the payload's userErrors
+const RETRYABLE_USER_ERROR = /too many attempts|try again later|throttl|rate limit/i;
+async function createWithRetry(ctx, mutation, variables, root) {
+  let data;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    data = await gql(ctx.target, mutation, variables);
+    const errs = data?.[root]?.userErrors;
+    if (!errs?.length || !RETRYABLE_USER_ERROR.test(errText(errs)) || attempt === 4) break;
+    await sleep(5000 * attempt);
+  }
+  return data;
+}
+
 async function orderFulfillmentLocation(ctx) {
   if (ctx._orderLocation !== undefined) return ctx._orderLocation;
   try {
@@ -3386,7 +3459,7 @@ async function orderHistoryNotice(ctx) {
 }
 
 async function migrateOrders(ctx) {
-  const { source, target, onLog, counters, hasQuota, consume } = ctx;
+  const { source, onLog, counters, hasQuota, consume } = ctx;
   await orderHistoryNotice(ctx);
   const cur = await currencyDiffers(ctx);
   if (cur) {
@@ -3446,11 +3519,16 @@ async function migrateOrders(ctx) {
     const variantIds = [];
     for (const li of lines) variantIds.push(await targetVariantForLine(ctx, li));
     const customerId = await targetCustomerFor(ctx, o.customer, o.email);
-    const { order, notes } = orderCreateInput(o, lines, {
+    const company = await targetPurchasingCompany(ctx, o.purchasingEntity);
+    const { order, notes, financialStatus } = orderCreateInput(o, lines, {
       customerId,
       variantIds,
+      companyLocationId: company?.companyLocationId,
       sourceTag: sourceTag("zss-order", o.id),
     });
+    if (o.purchasingEntity?.__typename === "PurchasingCompany" && !company) {
+      notes.push(`B2B company "${o.purchasingEntity.company?.name}" not on this store, copied without it`);
+    }
     const ship = mapAddress(o.shippingAddress);
     const bill = mapAddress(o.billingAddress);
     if (ship) order.shippingAddress = ship;
@@ -3462,26 +3540,36 @@ async function migrateOrders(ctx) {
         sendFulfillmentReceipt: false,
         inventoryBehaviour: "BYPASS",
       };
-      let data = await gql(target, M_ORDER_CREATE, { order, options });
+      let data = await createWithRetry(ctx, M_ORDER_CREATE, { order, options }, "orderCreate");
       let errs = data?.orderCreate?.userErrors;
+      let sent = order;
+      // Recorded payments or the B2B location refused: once more without
+      // them (the paid/refunded status is still set). Never unfulfilled.
+      if (errs?.length && (order.transactions || order.companyLocationId) && /transaction|gateway|amount|company|location|kind|parent/i.test(errText(errs))) {
+        notes.push(`copied without ${order.transactions ? "payment records" : "B2B location"} (${errText(errs).slice(0, 80)})`);
+        sent = orderFallbackInput(order, financialStatus);
+        data = await createWithRetry(ctx, M_ORDER_CREATE, { order: sent, options }, "orderCreate");
+        errs = data?.orderCreate?.userErrors;
+      }
       // Some stores want a location for a fulfilled order: give it this
       // store's first location, never a customer notification. The order is
       // never created unfulfilled instead.
       if (errs?.length && /fulfil|location/i.test(errText(errs))) {
         const locationId = await orderFulfillmentLocation(ctx);
-        if (locationId && order.fulfillmentStatus === "FULFILLED") {
-          data = await gql(target, M_ORDER_CREATE, {
-            order: { ...order, fulfillment: { locationId, notifyCustomer: false } },
+        if (locationId && sent.fulfillmentStatus === "FULFILLED") {
+          data = await createWithRetry(ctx, M_ORDER_CREATE, {
+            order: { ...sent, fulfillment: { locationId, notifyCustomer: false } },
             options,
-          });
+          }, "orderCreate");
           errs = data?.orderCreate?.userErrors;
         }
       }
-      if (errs?.length) {
-        // "already taken" means it is already here; anything else is a failure
-        const taken = isAlreadyTaken(errs);
-        counters[taken ? "skipped" : "failed"]++;
-        onLog(`${taken ? "↪︎ Skipped" : "✕ Failed"}: ${o.name} — ${errText(errs)}`);
+      if (errs?.length && isAlreadyTaken(errs)) {
+        counters.skipped++;
+        onLog(`↪︎ Skipped: ${o.name} — ${errText(errs)}`);
+      } else if (errs?.length) {
+        counters.failed++;
+        onLog(`✕ Order failed: ${o.name} — ${errText(errs)}`);
       } else {
         counters.created++;
         consume(data?.orderCreate?.order?.id);
@@ -3516,7 +3604,7 @@ async function migrateOrders(ctx) {
 // ═════════════════════════════════════════════════════════════════════════════
 const DRAFT_LINE_FIELDS = `
   title quantity sku taxable requiresShipping
-  originalUnitPriceSet { ${ORDER_MONEY} }
+  originalUnitPriceSet { ${ORDER_MONEY} presentmentMoney { amount currencyCode } }
   priceOverride { amount currencyCode }
   appliedDiscount { title description value valueType }
   customAttributes { key value }
@@ -3537,6 +3625,7 @@ const Q_DRAFT_ORDERS = `#graphql
       edges { node {
         id name email phone poNumber note2 tags status taxExempt
         customer { id defaultEmailAddress { emailAddress } }
+        ${PURCHASING_ENTITY}
         customAttributes { key value }
         appliedDiscount { title description value valueType }
         shippingLine { title originalPriceSet { ${ORDER_MONEY} } }
@@ -3558,7 +3647,7 @@ const Q_DRAFT_ORDERS = `#graphql
 
 const Q_TARGET_DRAFT_BY_NAME = `#graphql
   query DraftByName($q: String!) {
-    draftOrders(first: 1, query: $q) { edges { node { id name email } } }
+    draftOrders(first: 1, query: $q) { edges { node { id name email tags } } }
   }`;
 
 const M_DRAFT_ORDER_CREATE = `#graphql
@@ -3570,7 +3659,7 @@ const M_DRAFT_ORDER_CREATE = `#graphql
   }`;
 
 async function migrateDraftOrders(ctx) {
-  const { source, target, onLog, counters, hasQuota, consume } = ctx;
+  const { source, onLog, counters, hasQuota, consume } = ctx;
   onLog("Draft orders…");
   const drafts = await fetchAll(
     source,
@@ -3636,8 +3725,11 @@ async function migrateDraftOrders(ctx) {
     }
     const variantIds = [];
     for (const li of lines) variantIds.push(await targetVariantForLine(ctx, li));
+    const customerId = await targetCustomerFor(ctx, o.customer, o.email);
+    const purchasingCompany = await targetPurchasingCompany(ctx, o.purchasingEntity);
     const input = draftOrderInput(o, lines, {
-      customerId: await targetCustomerFor(ctx, o.customer, o.email),
+      customerId,
+      purchasingCompany,
       variantIds,
       sourceTag: sourceTag("zss-draft", o.id),
     });
@@ -3645,19 +3737,33 @@ async function migrateDraftOrders(ctx) {
     const bill = mapAddress(o.billingAddress);
     if (ship) input.shippingAddress = ship;
     if (bill) input.billingAddress = bill;
+    const isB2B = o.purchasingEntity?.__typename === "PurchasingCompany";
 
     try {
-      const data = await gql(target, M_DRAFT_ORDER_CREATE, { input });
-      const errs = data?.draftOrderCreate?.userErrors;
-      if (errs?.length) {
-        // "already taken" means it is already here; anything else is a failure
-        const taken = isAlreadyTaken(errs);
-        counters[taken ? "skipped" : "failed"]++;
-        onLog(`${taken ? "↪︎ Skipped" : "✕ Failed"}: ${o.name} — ${errText(errs)}`);
+      let data = await createWithRetry(ctx, M_DRAFT_ORDER_CREATE, { input }, "draftOrderCreate");
+      let errs = data?.draftOrderCreate?.userErrors;
+      let note = isB2B && !input.purchasingEntity?.purchasingCompany
+        ? `B2B company "${o.purchasingEntity.company?.name}" not matched on this store`
+        : "";
+      // the B2B company refused: keep the quote, tied to its customer
+      if (errs?.length && input.purchasingEntity?.purchasingCompany) {
+        note = `B2B company not set — ${errText(errs).slice(0, 80)}`;
+        const { purchasingEntity, ...rest } = input;
+        void purchasingEntity;
+        if (customerId) rest.purchasingEntity = { customerId };
+        data = await createWithRetry(ctx, M_DRAFT_ORDER_CREATE, { input: rest }, "draftOrderCreate");
+        errs = data?.draftOrderCreate?.userErrors;
+      }
+      if (errs?.length && isAlreadyTaken(errs)) {
+        counters.skipped++;
+        onLog(`↪︎ Skipped: ${o.name} — ${errText(errs)}`);
+      } else if (errs?.length) {
+        counters.failed++;
+        onLog(`✕ Draft order failed: ${o.name} — ${errText(errs)}`);
       } else {
         counters.created++;
         consume(data?.draftOrderCreate?.draftOrder?.id);
-        onLog(`✓ Draft order: ${o.name}`);
+        onLog(`✓ Draft order: ${o.name}${note ? ` (${note})` : ""}`);
       }
     } catch (err) {
       counters.failed++;
@@ -6544,9 +6650,10 @@ const RUN_ORDER = [
   "translations",
   // before orders, so each copied order is attached to its customer
   "customers",
-  "orders",
-  // contacts are linked to customers by email
+  // contacts are linked to customers by email; before orders, so B2B orders
+  // and drafts find their company, location and contact
   "b2b",
+  "orders",
   // after customers, so each card can be linked to its customer
   "giftCards",
   // last: checks that what the theme points at already exists here

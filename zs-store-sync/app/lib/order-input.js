@@ -63,6 +63,27 @@ export function copiedFulfillmentStatus(displayStatus) {
   return displayStatus === "RESTOCKED" ? "RESTOCKED" : "FULFILLED";
 }
 
+// Kinds recorded on a copy. Recording a transaction on orderCreate moves no
+// money; the gateway is marked "(copied)" so nobody mistakes it for a live
+// payment on this store.
+const TX_KINDS = new Set(["SALE", "CAPTURE", "AUTHORIZATION", "REFUND", "VOID"]);
+
+// The source's successful payments and refunds, so the copy shows the same
+// paid / refunded amounts instead of a bare status.
+export function orderTransactionsInput(txs, currency) {
+  return (txs || [])
+    .filter((t) => t && t.status === "SUCCESS" && TX_KINDS.has(t.kind))
+    .map((t) => {
+      const amountSet = money(t.amountSet, currency);
+      if (!amountSet) return null;
+      const name = t.formattedGateway || t.gateway || "manual";
+      const out = { kind: t.kind, status: "SUCCESS", amountSet, gateway: `${name} (copied)` };
+      if (t.processedAt) out.processedAt = t.processedAt;
+      return out;
+    })
+    .filter(Boolean);
+}
+
 // One line item. `variantId`: the matching target variant, when one was found.
 export function orderLineItemInput(li, currency, variantId = null) {
   const item = { title: li.title || "Item", quantity: li.quantity || 1 };
@@ -147,12 +168,16 @@ export function orderCreateInput(o, lines, opts = {}) {
     sourceIdentifier: o.sourceIdentifier || o.name || undefined,
   };
   if (o.taxesIncluded != null) order.taxesIncluded = !!o.taxesIncluded;
-  if (FIN_STATUS.has(o.displayFinancialStatus)) {
-    order.financialStatus = o.displayFinancialStatus;
-  }
+  // With the source's transactions Shopify works the status out itself;
+  // financialStatus is the fallback when they can't be recorded.
+  const financialStatus = FIN_STATUS.has(o.displayFinancialStatus) ? o.displayFinancialStatus : undefined;
+  const transactions = orderTransactionsInput(o.transactions, currency);
+  if (transactions.length) order.transactions = transactions;
+  else if (financialStatus) order.financialStatus = financialStatus;
   if (opts.customerId) {
     order.customer = { toAssociate: { id: opts.customerId } };
   }
+  if (opts.companyLocationId) order.companyLocationId = opts.companyLocationId;
 
   const attrs = (o.customAttributes || [])
     .filter((a) => a?.key && a.value != null && a.value !== "")
@@ -202,7 +227,17 @@ export function orderCreateInput(o, lines, opts = {}) {
   }
 
   for (const k of Object.keys(order)) if (order[k] === undefined) delete order[k];
-  return { order, notes };
+  return { order, notes, financialStatus };
+}
+
+// The same order without the parts a store may refuse (recorded transactions,
+// the B2B location), for one retry. Never drops the fulfilled status.
+export function orderFallbackInput(order, financialStatus) {
+  const { transactions, companyLocationId, ...rest } = order;
+  void transactions;
+  void companyLocationId;
+  if (financialStatus) rest.financialStatus = financialStatus;
+  return rest;
 }
 
 // ── Draft orders ─────────────────────────────────────────────────────────────
@@ -226,14 +261,18 @@ function moneyInput(m) {
     : null;
 }
 
-// One draft line. Linked to this store's variant when one was found (then
-// Shopify takes its title and price, unless the source line had its price
-// overridden); otherwise a custom item with the original title and price.
+// One draft line. Linked to this store's variant when one was found, at the
+// price the source quoted (its override, else its unit price, which already
+// includes any B2B catalog price) — this store's own price may differ;
+// otherwise a custom item with the original title and price.
 export function draftLineItemInput(li, variantId = null) {
   const item = { quantity: li.quantity || 1 };
   if (variantId) {
     item.variantId = variantId;
-    const override = moneyInput(li.priceOverride);
+    const override =
+      moneyInput(li.priceOverride) ||
+      moneyInput(li.originalUnitPriceSet?.presentmentMoney) ||
+      moneyInput(li.originalUnitPriceSet?.shopMoney);
     if (override) item.priceOverride = override;
   } else {
     item.title = li.title || "Item";
@@ -273,7 +312,13 @@ export function draftOrderInput(d, lines, opts = {}) {
     const price = moneyInput(s.originalPriceSet?.shopMoney);
     input.shippingLine = { title: s.title, ...(price ? { priceWithCurrency: price } : {}) };
   }
-  if (opts.customerId) input.purchasingEntity = { customerId: opts.customerId };
+  // a B2B draft keeps its company, location and contact; else its customer
+  const pc = opts.purchasingCompany;
+  if (pc?.companyId && pc.companyLocationId && pc.companyContactId) {
+    input.purchasingEntity = { purchasingCompany: pc };
+  } else if (opts.customerId) {
+    input.purchasingEntity = { customerId: opts.customerId };
+  }
   for (const k of Object.keys(input)) if (input[k] === undefined) delete input[k];
   return input;
 }
