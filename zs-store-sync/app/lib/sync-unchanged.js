@@ -51,8 +51,9 @@ function sameSeo(want, have) {
 
 // JSON-valued metafield types: compared as JSON with keys in one order
 // (Shopify may store the same object with its keys reordered). Every other
-// type compares as the exact string.
-const JSON_TYPE = /^(json|rich_text_field|money|list\.)/;
+// type compares as the exact string. Measurements (dimension, volume, weight),
+// rating and link are JSON objects too.
+const JSON_TYPE = /^(json|rich_text_field|money|dimension|volume|weight|rating|link|list\.)/;
 export const isJsonMetafieldType = (type) => JSON_TYPE.test(String(type || ""));
 
 function canonical(v) {

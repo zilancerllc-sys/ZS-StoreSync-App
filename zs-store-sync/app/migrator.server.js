@@ -1559,7 +1559,7 @@ const Q_COLLECTIONS = `#graphql
         id title handle descriptionHtml templateSuffix sortOrder
         seo { title description }
         metafields(first: 50) { pageInfo { hasNextPage endCursor } edges { node { namespace key value type } } }
-        image { src altText }
+        image { url altText }
         ruleSet { appliedDisjunctively rules {
           column relation condition
           conditionObject { ... on CollectionRuleMetafieldCondition {
@@ -1826,8 +1826,8 @@ async function migrateCollections(ctx) {
       }
       sources = built.sources;
     }
-    if (c.image?.src) {
-      input.image = { src: c.image.src, altText: c.image.altText || "" };
+    if (c.image?.url) {
+      input.image = { src: c.image.url, altText: c.image.altText || "" };
     }
 
     // EXISTING collection: sync updates it, migrate skips it.
@@ -1839,7 +1839,7 @@ async function migrateCollections(ctx) {
       }
       const collection = { ...input, id: existingCol.id };
       // the same file (and alt text) as here already: not sent again
-      if (collection.image && !collectionImageNeeded(c.image, existingCol.image)) delete collection.image;
+      if (collection.image && !collectionImageNeeded(input.image, existingCol.image)) delete collection.image;
       // smart collections' rules are always sent again (not compared here)
       if (!sources && (await syncUnchanged(ctx, "collection", existingCol.id, collection))) {
         counters.skipped++;
@@ -5669,8 +5669,8 @@ async function buildDiscountInput(ctx, d, nodeId, code = null) {
 
 const Q_DISCOUNT_CODES_PAGE = `#graphql
   query DiscountCodesPage($id: ID!, $cursor: String) {
-    codeDiscountNode(id: $id) {
-      codeDiscount {
+    discountNode(id: $id) {
+      discount {
         __typename
         ... on DiscountCodeBasic { codes(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } edges { node { code asyncUsageCount } } } }
         ... on DiscountCodeBxgy { codes(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } edges { node { code asyncUsageCount } } } }
@@ -5683,8 +5683,8 @@ const Q_DISCOUNT_CODES_PAGE = `#graphql
 // whether codes added on the source since the copy are here.
 const Q_NEWEST_DISCOUNT_CODES = `#graphql
   query NewestDiscountCodes($id: ID!) {
-    codeDiscountNode(id: $id) {
-      codeDiscount {
+    discountNode(id: $id) {
+      discount {
         __typename
         ... on DiscountCodeBasic { codes(first: 250, reverse: true) { edges { node { code } } } }
         ... on DiscountCodeBxgy { codes(first: 250, reverse: true) { edges { node { code } } } }
@@ -5696,8 +5696,8 @@ const Q_NEWEST_DISCOUNT_CODES = `#graphql
 // The source's newest codes with their usage (one page, newest first).
 const Q_SOURCE_NEWEST_DISCOUNT_CODES = `#graphql
   query SourceNewestDiscountCodes($id: ID!) {
-    codeDiscountNode(id: $id) {
-      codeDiscount {
+    discountNode(id: $id) {
+      discount {
         __typename
         ... on DiscountCodeBasic { codes(first: 250, reverse: true) { edges { node { code asyncUsageCount } } } }
         ... on DiscountCodeBxgy { codes(first: 250, reverse: true) { edges { node { code asyncUsageCount } } } }
@@ -5757,7 +5757,7 @@ async function readRedeemCodes(ctx, admin, nodeId) {
   return collectRedeemCodeNodes(async (cursor) => {
     const r = await gql(admin, Q_DISCOUNT_CODES_PAGE, { id: nodeId, cursor });
     await sleep(150);
-    return r?.codeDiscountNode?.codeDiscount?.codes;
+    return r?.discountNode?.discount?.codes;
   });
 }
 
@@ -5794,9 +5794,9 @@ async function copyMayLackCodes(ctx, sourceNodeId, targetNodeId, d, targetCount)
     // the source's newest page read directly (reverse: true), not the tail of
     // the full list, which stops at its page cap on huge code sets
     const s = await gql(ctx.source, Q_SOURCE_NEWEST_DISCOUNT_CODES, { id: sourceNodeId });
-    const newest = newestFromReversedPage(s?.codeDiscountNode?.codeDiscount?.codes?.edges, d.usageLimit);
+    const newest = newestFromReversedPage(s?.discountNode?.discount?.codes?.edges, d.usageLimit);
     const r = await gql(ctx.target, Q_NEWEST_DISCOUNT_CODES, { id: targetNodeId });
-    const targetNewest = (r?.codeDiscountNode?.codeDiscount?.codes?.edges || []).map((e) => e?.node?.code).filter(Boolean);
+    const targetNewest = (r?.discountNode?.discount?.codes?.edges || []).map((e) => e?.node?.code).filter(Boolean);
     const missingNewest = newCodesMissing(newest, targetNewest);
     return {
       mayLack: codesNeedChecking(targetCount, codes.length, missingNewest),

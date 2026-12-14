@@ -4,6 +4,7 @@ import { setPlan } from "../credits.server";
 import { onAppUninstalled } from "../lifecycle.server";
 import { syncAffiliateAfterUninstall } from "../lib/affiliate.server";
 import { revokeAllPullingStores } from "../connection.server";
+import { ownerUninstallOps } from "../lib/uninstall-ops.js";
 
 export const action = async ({ request }) => {
   const { shop, topic } = await authenticateWebhook(request);
@@ -38,13 +39,11 @@ export const action = async ({ request }) => {
   // instant syncs, and forgets the code so a reinstall gets a fresh one.
   await revokeAllPullingStores(shop);
 
-  // Turn off this store's own schedules now. Left on, the next tick found the
-  // Free plan and emailed a "schedule paused" notice to someone who had just
-  // uninstalled.
-  await db.syncSchedule.updateMany({
-    where: { ownerShop: shop, enabled: true },
-    data: { enabled: false, lastError: "Paused — the app was uninstalled." },
-  });
+  // Turn off this store's own schedules, instant sync and live stock sync now.
+  // Left on, the next tick found the Free plan and emailed a "schedule paused"
+  // notice to someone who had just uninstalled, and a reinstall showed live
+  // stock sync as still on.
+  await db.$transaction(ownerUninstallOps(db, shop));
 
   return new Response();
 };

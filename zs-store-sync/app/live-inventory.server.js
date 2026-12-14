@@ -88,14 +88,27 @@ export function parseActivity(json) {
   }
 }
 
+// Paged: a store past one page would otherwise have its later locations
+// missing from the mapping table (and their stock never synced).
 const Q_LOCATIONS = `#graphql
-  query LiveLocations {
-    locations(first: 100) { edges { node { id name isActive } } }
+  query LiveLocations($cursor: String) {
+    locations(first: 250, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      edges { node { id name isActive } }
+    }
   }`;
 
 export async function readLocations(admin) {
-  const d = await gql(admin, Q_LOCATIONS);
-  return (d?.locations?.edges || []).map((e) => e.node).filter((l) => l.isActive !== false);
+  const all = [];
+  let cursor = null;
+  for (let page = 0; page < 40; page++) {
+    const conn = (await gql(admin, Q_LOCATIONS, { cursor }))?.locations;
+    for (const e of conn?.edges || []) all.push(e.node);
+    cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+    if (!cursor) break;
+    await sleep(250);
+  }
+  return all.filter((l) => l.isActive !== false);
 }
 
 export const LIVE_PAUSED_SUMMARY = "Paused by the safety check — nothing written.";
@@ -155,11 +168,14 @@ const Q_SOURCE_ITEMS = `#graphql
     nodes(ids: $ids) {
       ... on InventoryItem {
         id sku tracked
-        variant { barcode title displayName }
-        inventoryLevels(first: 50) { edges { node {
-          location { id }
-          quantities(names: ["available"]) { name quantity }
-        } } }
+        variants(first: 1) { nodes { barcode title displayName } }
+        inventoryLevels(first: 50) {
+          pageInfo { hasNextPage endCursor }
+          edges { node {
+            location { id }
+            quantities(names: ["available"]) { name quantity }
+          } }
+        }
       }
     }
   }`;
@@ -171,14 +187,45 @@ const Q_TARGET_VARIANTS = `#graphql
         id sku barcode
         inventoryItem {
           id tracked
-          inventoryLevels(first: 50) { nodes {
-            location { id }
-            quantities(names: ["available"]) { name quantity }
-          } }
+          inventoryLevels(first: 50) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              location { id }
+              quantities(names: ["available"]) { name quantity }
+            }
+          }
         }
       }
     }
   }`;
+
+// The rest of one item's stock levels, past the first 50 the batch reads
+// return: without it a location after the 50th looks "not stocked" — its
+// source stock is left out of the sum, or the target's level reads as empty.
+const Q_MORE_LEVELS = `#graphql
+  query LiveMoreLevels($id: ID!, $cursor: String) {
+    inventoryItem(id: $id) {
+      inventoryLevels(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          location { id }
+          quantities(names: ["available"]) { name quantity }
+        }
+      }
+    }
+  }`;
+
+// Returns every level node of an inventory item, given the first page.
+export async function allLevelNodes(admin, inventoryItemId, firstNodes, pageInfo) {
+  const all = [...(firstNodes || [])];
+  let cursor = pageInfo?.hasNextPage ? pageInfo.endCursor : null;
+  for (let page = 0; cursor && page < 50; page++) {
+    const conn = (await gql(admin, Q_MORE_LEVELS, { id: inventoryItemId, cursor }))?.inventoryItem?.inventoryLevels;
+    all.push(...(conn?.nodes || []));
+    cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+  }
+  return all;
+}
 
 const M_TRACK = `#graphql
   mutation LiveTrack($id: ID!, $input: InventoryItemInput!) {
@@ -296,28 +343,44 @@ export async function drainLivePair(settings, settledBefore) {
         items.push({ label: ids[k].split("/").pop(), sourceLevels: null });
         continue;
       }
-      const label = n.variant?.displayName || n.sku || ids[k].split("/").pop();
+      const variant = n.variants?.nodes?.[0];
+      const label = variant?.displayName || n.sku || ids[k].split("/").pop();
       if (!n.tracked) {
         items.push({ label, skip: "stock isn't tracked on the source store" });
         continue;
       }
-      const sourceLevels = (n.inventoryLevels?.edges || []).map(({ node: l }) => ({
+      let sourceNodes;
+      try {
+        sourceNodes = await allLevelNodes(
+          source,
+          n.id,
+          (n.inventoryLevels?.edges || []).map((e) => e.node),
+          n.inventoryLevels?.pageInfo,
+        );
+      } catch {
+        // a partial level list would under-count a merged location
+        items.push({ label, sourceLevels: null });
+        continue;
+      }
+      const sourceLevels = sourceNodes.map((l) => ({
         locationId: l.location?.id,
         available: l.quantities?.find((x) => x.name === "available")?.quantity ?? null,
       }));
       try {
-        const picked = await findTarget(target, n.sku, n.variant?.barcode);
+        const picked = await findTarget(target, n.sku, variant?.barcode);
         if (picked.skip) {
           items.push({ label, skip: picked.skip });
           continue;
         }
+        const inv = picked.match.inventoryItem;
+        const targetNodes = await allLevelNodes(target, inv.id, inv.inventoryLevels?.nodes, inv.inventoryLevels?.pageInfo);
         items.push({
           label,
           sourceLevels,
           target: {
-            inventoryItemId: picked.match.inventoryItem.id,
-            tracked: picked.match.inventoryItem.tracked,
-            levels: levelsOf(picked.match.inventoryItem.inventoryLevels?.nodes),
+            inventoryItemId: inv.id,
+            tracked: inv.tracked,
+            levels: levelsOf(targetNodes),
           },
         });
       } catch (err) {

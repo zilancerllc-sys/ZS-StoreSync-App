@@ -329,7 +329,7 @@ export async function setStoreMeta(shop, data) {
 // Read-only on the stores' side; the answer is kept in StoreMeta. A few at a
 // time -- each check may refresh the store's token first.
 const Q_SHOP = `#graphql
-  { shop { name plan { displayName partnerDevelopment } } }`;
+  { shop { name plan { publicDisplayName partnerDevelopment } } }`;
 
 async function probe(shop) {
   try {
@@ -338,7 +338,7 @@ async function probe(shop) {
     if (!s) return { storeState: "unknown" };
     return {
       storeName: s.name || null,
-      storePlan: s.plan?.displayName || null,
+      storePlan: s.plan?.publicDisplayName || null,
       storeState: s.plan?.partnerDevelopment ? "dev" : "open",
     };
   } catch (err) {
