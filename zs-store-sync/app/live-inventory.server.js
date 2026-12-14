@@ -139,7 +139,10 @@ export async function saveLiveSettings({ ownerShop, sourceShop, enabled, locatio
   });
   // Resuming after a safety pause: the "Paused by the safety check" summary
   // belongs to the pause, so it must not stay on screen once sync is back on.
-  const staleSummary = !!existing?.pausedAt || existing?.lastSummary === LIVE_PAUSED_SUMMARY;
+  const staleSummary = !!existing?.pausedAt || existing?.lastSummary === LIVE_PAUSED_SUMMARY
+    // Turning it back on: an old "Turned off — …" reason (uninstall, pairing
+    // removed, plan) is no longer true once sync is on again.
+    || (enabled && /^Turned off/.test(existing?.lastSummary || ""));
   const data = {
     enabled,
     locationMapJson: JSON.stringify(map),
@@ -169,7 +172,7 @@ const Q_SOURCE_ITEMS = `#graphql
       ... on InventoryItem {
         id sku tracked
         variants(first: 1) { nodes { barcode title displayName } }
-        inventoryLevels(first: 50) {
+        inventoryLevels(first: 20) {
           pageInfo { hasNextPage endCursor }
           edges { node {
             location { id }
@@ -187,7 +190,7 @@ const Q_TARGET_VARIANTS = `#graphql
         id sku barcode
         inventoryItem {
           id tracked
-          inventoryLevels(first: 50) {
+          inventoryLevels(first: 20) {
             pageInfo { hasNextPage endCursor }
             nodes {
               location { id }
@@ -199,7 +202,7 @@ const Q_TARGET_VARIANTS = `#graphql
     }
   }`;
 
-// The rest of one item's stock levels, past the first 50 the batch reads
+// The rest of one item's stock levels, past the first 20 the batch reads
 // return: without it a location after the 50th looks "not stocked" — its
 // source stock is left out of the sum, or the target's level reads as empty.
 const Q_MORE_LEVELS = `#graphql
@@ -221,9 +224,13 @@ export async function allLevelNodes(admin, inventoryItemId, firstNodes, pageInfo
   let cursor = pageInfo?.hasNextPage ? pageInfo.endCursor : null;
   for (let page = 0; cursor && page < 50; page++) {
     const conn = (await gql(admin, Q_MORE_LEVELS, { id: inventoryItemId, cursor }))?.inventoryItem?.inventoryLevels;
-    all.push(...(conn?.nodes || []));
-    cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+    // A missing page (item deleted mid-read) must not pass as a full list:
+    // the caller's catch then writes nothing for this item.
+    if (!conn) throw new Error("stock levels could not be read in full");
+    all.push(...(conn.nodes || []));
+    cursor = conn.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
   }
+  if (cursor) throw new Error("stock levels could not be read in full");
   return all;
 }
 

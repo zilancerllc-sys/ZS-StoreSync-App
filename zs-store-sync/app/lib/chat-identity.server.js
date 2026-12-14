@@ -44,14 +44,14 @@ async function shopFacts(admin, shop) {
   if (hit && Date.now() - hit.at < FACTS_TTL_MS) return hit.value;
   let value = {};
   try {
-    const res = await admin.graphql(`{ shop { name email currencyCode plan { displayName } billingAddress { countryCodeV2 } primaryDomain { url } } }`);
+    const res = await admin.graphql(`{ shop { name email currencyCode plan { publicDisplayName } shopAddress { countryCodeV2 } primaryDomain { url } } }`);
     const s = (await res.json())?.data?.shop || {};
     value = {
       name: s.name || null,
       email: s.email || null,
       currency: s.currencyCode || null,
-      shopifyPlan: s.plan?.displayName || null,
-      country: s.billingAddress?.countryCodeV2 || null,
+      shopifyPlan: s.plan?.publicDisplayName || null,
+      country: s.shopAddress?.countryCodeV2 || null,
       storeUrl: s.primaryDomain?.url || `https://${shop}`,
     };
   } catch {
