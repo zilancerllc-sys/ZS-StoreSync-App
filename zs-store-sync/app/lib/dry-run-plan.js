@@ -17,3 +17,16 @@ export function makeDryRunPlan(dryRun) {
     },
   };
 }
+
+// The error a dry run's write guard throws when a step tries to write. It is
+// the guard working, not a failure: a preview must not end "partial" for it.
+export const DRY_RUN_BLOCKED = "Dry run: nothing is written.";
+
+export function isDryRunBlocked(err) {
+  return String(err?.message || err || "").includes(DRY_RUN_BLOCKED);
+}
+
+// Should a step that stopped with this error count as a failed module?
+export function countsAsModuleFailure(err, dryRun) {
+  return !(dryRun && isDryRunBlocked(err));
+}

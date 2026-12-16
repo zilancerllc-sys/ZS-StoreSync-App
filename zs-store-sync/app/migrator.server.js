@@ -27,7 +27,7 @@ import { variantSellingFields } from "./lib/variant-selling.js";
 import { exactSkuHit } from "./lib/sku-match.js";
 import { pageRest, loadOnce } from "./lib/paging.js";
 import { classifyGqlError, TRANSIENT_RETRIES, transientDelayMs, isMutation, isSafeToResendMutation } from "./lib/gql-errors.js";
-import { orderCreateInput, orderFallbackInput, draftOrderInput, refundedQuantities } from "./lib/order-input.js";
+import { orderCreateInput, orderFallbackInput, draftOrderInput, refundedQuantities, needsRefundRead } from "./lib/order-input.js";
 import { customerCreateFields, customerUpdateFields, consentOptOuts } from "./lib/customer-input.js";
 import {
   metaobjectDefinitionExtras,
@@ -60,7 +60,7 @@ import {
 import { segmentStillUsed } from "./undo.server.js";
 import { giftCardNote, giftCardMarks } from "./lib/gift-card-note.js";
 import { pickUploadSource, mediaName, mediaToAdd, variantMediaLinks, pairAddedMedia } from "./lib/media-plan.js";
-import { makeDryRunPlan } from "./lib/dry-run-plan.js";
+import { makeDryRunPlan, DRY_RUN_BLOCKED, countsAsModuleFailure } from "./lib/dry-run-plan.js";
 import { makeWarnOnce } from "./lib/warn-once.js";
 import { inputUnchanged, metafieldsOf, PRODUCT_FIELDS, COLLECTION_FIELDS, ARTICLE_FIELDS, BLOG_FIELDS } from "./lib/sync-unchanged.js";
 import { mediaFailures, mediaTimeouts, mediaFailureKey } from "./lib/media-failures.js";
@@ -2970,6 +2970,12 @@ async function migrateMetaobjects(ctx) {
       } catch {
         n = 0;
       }
+      if (ctx.dryRun) {
+        // a preview can't make the definition: it and its entries would be created
+        counters.created += n;
+        onLog(`• Would create definition ${def.type} and its ${n} entr${n === 1 ? "y" : "ies"}`);
+        continue;
+      }
       counters.failed += Math.max(1, n);
       onLog(`✕ Definition unavailable on target: ${def.type} — ${n || "its"} entries skipped`);
       continue;
@@ -4041,11 +4047,10 @@ async function migrateOrders(ctx) {
       continue;
     }
 
-    // units refunded on the source (only orders with a refund are read)
+    // units refunded on the source (read when a refund or a line with fewer
+    // units than ordered shows; a cancelled order is copied as ordered)
     let refunded = new Map();
-    const hasRefund =
-      /REFUNDED/.test(o.displayFinancialStatus || "") || (o.transactions || []).some((t) => t?.kind === "REFUND");
-    if (hasRefund) {
+    if (needsRefundRead(o, lines)) {
       try {
         refunded = refundedQuantities((await gql(source, Q_ORDER_REFUNDS, { id: o.id }))?.order?.refunds);
       } catch (err) {
@@ -7748,7 +7753,7 @@ export async function runMigration({
     target = {
       graphql: (query, options) => {
         if (/^\s*(#graphql\s*)?mutation\b/.test(query)) {
-          throw new Error("Dry run: nothing is written.");
+          throw new Error(DRY_RUN_BLOCKED);
         }
         return realTarget.graphql(query, options);
       },
@@ -7882,10 +7887,15 @@ export async function runMigration({
     try {
       await RUNNERS[t](ctx);
     } catch (err) {
-      // a whole step that stopped is a failure: the run ends "partial"
-      moduleFailed = true;
-      counters.failed++;
-      onLog(`✕ ${t} module failed: ${String(err.message).slice(0, 160)}`);
+      if (countsAsModuleFailure(err, dryRun)) {
+        // a whole step that stopped is a failure: the run ends "partial"
+        moduleFailed = true;
+        counters.failed++;
+        onLog(`✕ ${t} module failed: ${String(err.message).slice(0, 160)}`);
+      } else {
+        // the dry run's write guard stopped this step: not a failure
+        onLog(`• ${t}: the preview stops here — this step would write to the store next.`);
+      }
     }
     statsByType[t] = typeStats(before, counters, moduleFailed);
   }

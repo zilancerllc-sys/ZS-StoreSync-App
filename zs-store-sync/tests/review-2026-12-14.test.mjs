@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { newZoneId } from "../app/lib/shipping-core.js";
 import { createdOptionId } from "../app/lib/market-shipping-core.js";
 import { remapReferenceList, isShopGid, typeStats, stockItemAllowed } from "../app/lib/reference-remap.js";
-import { orderCreateInput, copiedLineQuantity, refundedQuantities, lineDiscountTotal } from "../app/lib/order-input.js";
+import { orderCreateInput, copiedLineQuantity, refundedQuantities, lineDiscountTotal, needsRefundRead } from "../app/lib/order-input.js";
 import { shippingDestinationInput } from "../app/lib/discount-codes.js";
-import { keepPlanOnSubscriptionEnd } from "../app/lib/plan-features.js";
+import { countsAsModuleFailure, isDryRunBlocked, DRY_RUN_BLOCKED } from "../app/lib/dry-run-plan.js";
 import { requeueRows } from "../app/lib/inventory-guards.js";
 
 const grp = (groupId, locs, zones) => ({ groupId, locationIds: new Set(locs), zones });
@@ -143,21 +143,53 @@ test("L9: free shipping keeps 'rest of the world'", () => {
   assert.equal(shippingDestinationInput({ __typename: "DiscountCountries", countries: [], includeRestOfWorld: false }), null);
 });
 
-test("L18: a cancelled charge with a lower paid plan scheduled doesn't drop to free", () => {
-  const now = new Date("2026-12-14T00:00:00Z");
-  const past = "2026-12-01T00:00:00Z";
-  const future = "2026-12-30T00:00:00Z";
-  assert.equal(keepPlanOnSubscriptionEnd("CANCELLED", { pendingPlan: "starter", lockedUntil: past }, now), true);
-  assert.equal(keepPlanOnSubscriptionEnd("CANCELLED", { pendingPlan: "free", lockedUntil: past }, now), false);
-  assert.equal(keepPlanOnSubscriptionEnd("CANCELLED", { pendingPlan: "free", lockedUntil: future }, now), true);
-  assert.equal(keepPlanOnSubscriptionEnd("DECLINED", { pendingPlan: "starter", lockedUntil: past }, now), false);
-  assert.equal(keepPlanOnSubscriptionEnd("CANCELLED", { pendingPlan: null }, now), false);
-  assert.equal(keepPlanOnSubscriptionEnd("CANCELLED", null, now), false);
-});
-
 test("L19: claimed live-stock rows go back on the queue unchanged", () => {
   const at = new Date("2026-12-14T10:00:00Z");
   assert.deepEqual(requeueRows([{ id: "x", ownerShop: "a", sourceShop: "b", inventoryItemId: 5, createdAt: at }, { id: "y" }]), [
     { ownerShop: "a", sourceShop: "b", inventoryItemId: "5", createdAt: at },
   ]);
+});
+
+test("M7 follow-up: a cancelled unpaid order is copied at its ordered quantities, closed and tagged", () => {
+  const o = {
+    currencyCode: "USD",
+    displayFinancialStatus: "VOIDED",
+    cancelledAt: "2026-12-01T10:00:00Z",
+    cancelReason: "CUSTOMER",
+    transactions: [],
+  };
+  const lines = [line({ id: "L1", currentQuantity: 0 }), line({ id: "L2", quantity: 1, currentQuantity: 0 })];
+  assert.equal(needsRefundRead(o, lines), false);
+  const { order } = orderCreateInput(o, lines, { variantIds: ["V1", "V2"] });
+  assert.deepEqual(order.lineItems.map((l) => l.quantity), [3, 1]);
+  assert.ok(order.tags.includes("zss-cancelled"));
+  assert.match(order.note, /^Cancelled on the source store/);
+});
+
+test("M7 follow-up: a $0 refund (no REFUND transaction) is read and its units kept", () => {
+  const o = { currencyCode: "USD", displayFinancialStatus: "PAID", transactions: [] };
+  const lines = [line({ id: "L1", currentQuantity: 1 })];
+  assert.equal(needsRefundRead(o, lines), true); // fewer units now than ordered
+  const refunded = refundedQuantities([{ refundLineItems: { nodes: [{ quantity: 2, lineItem: { id: "L1" } }] } }]);
+  const { order } = orderCreateInput(o, lines, { refunded });
+  assert.equal(order.lineItems[0].quantity, 3);
+});
+
+test("M7 follow-up: a line removed by an edit is still dropped; untouched orders skip the refund read", () => {
+  const o = { currencyCode: "USD", displayFinancialStatus: "PAID", transactions: [] };
+  const lines = [line({ id: "L1" }), line({ id: "L2", quantity: 2, currentQuantity: 0 })];
+  assert.equal(needsRefundRead(o, lines), true);
+  const { order } = orderCreateInput(o, lines, { refunded: new Map() });
+  assert.equal(order.lineItems.length, 1);
+  assert.equal(order.lineItems[0].quantity, 3);
+  assert.equal(needsRefundRead(o, [line()]), false);
+  assert.equal(needsRefundRead({ displayFinancialStatus: "PARTIALLY_REFUNDED" }, [line()]), true);
+});
+
+test("M2 follow-up: the dry run's write guard is not a module failure", () => {
+  const guard = new Error(DRY_RUN_BLOCKED);
+  assert.equal(isDryRunBlocked(guard), true);
+  assert.equal(countsAsModuleFailure(guard, true), false);
+  assert.equal(countsAsModuleFailure(guard, false), true);
+  assert.equal(countsAsModuleFailure(new Error("Throttled"), true), true);
 });

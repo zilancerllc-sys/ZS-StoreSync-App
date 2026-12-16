@@ -67,6 +67,21 @@ export function copiedLineQuantity(li, refunded = 0) {
   return Math.max(0, Math.min(n, li.quantity == null ? n : Math.round(num(li.quantity))));
 }
 
+// the quantity the line was ordered with (a cancelled order's copy)
+export function orderedQuantity(li) {
+  return Math.round(num(li?.quantity)) || 1;
+}
+
+// Whether the source order's refunds must be read before its lines are
+// copied: a refund shows in its status or transactions, or a line has fewer
+// units now than ordered (a $0 refund, or an edit — told apart by the read).
+export function needsRefundRead(o, lines) {
+  if (o?.cancelledAt) return false; // copied at the ordered quantities
+  if (/REFUNDED/.test(o?.displayFinancialStatus || "")) return true;
+  if ((o?.transactions || []).some((t) => t?.kind === "REFUND")) return true;
+  return (lines || []).some((li) => li?.currentQuantity != null && num(li.currentQuantity) < num(li.quantity));
+}
+
 function money(set, fallbackCurrency) {
   const m = set?.shopMoney;
   if (m?.amount == null) return null;
@@ -169,10 +184,12 @@ export function orderCreateInput(o, lines, opts = {}) {
   const variantIds = opts.variantIds || [];
   const refunded = opts.refunded || new Map();
   // lines removed by an order edit (nothing left, nothing refunded) are not
-  // copied, nor is their discount
+  // copied, nor is their discount. A cancelled order is copied as it was
+  // ordered (every line at its ordered quantity), closed and tagged — its
+  // cancel takes the units off whether or not money went back.
   const kept = [];
   (lines || []).forEach((li, i) => {
-    const qty = copiedLineQuantity(li, refunded.get(li?.id) || 0);
+    const qty = o.cancelledAt ? orderedQuantity(li) : copiedLineQuantity(li, refunded.get(li?.id) || 0);
     if (qty > 0) kept.push({ li, qty, variantId: variantIds[i] || null });
   });
   if (kept.length < (lines || []).length) {

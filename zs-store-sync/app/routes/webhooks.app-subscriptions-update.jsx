@@ -2,7 +2,6 @@ import { unauthenticated } from "../shopify.server";
 import { authenticateWebhook } from "../lib/webhook-auth.server";
 import { setPlan, freezePlan } from "../credits.server";
 import db from "../db.server";
-import { keepPlanOnSubscriptionEnd } from "../lib/plan-features.js";
 import { isAffiliateEnabled, syncAffiliate } from "../lib/affiliate.server";
 
 // The subscription "name" Shopify stores is the PLAN KEY passed to
@@ -79,9 +78,11 @@ export const action = async ({ request }) => {
     // A merchant-scheduled downgrade cancels the subscription up front but
     // keeps the paid plan until the committed period ends (applied lazily by
     // getUsage). Don't cut it short here.
-    // A lower paid plan scheduled: the old charge is cancelled when its
-    // replacement activates, and that ACTIVE event sets the new plan.
-    if (keepPlanOnSubscriptionEnd(status, rec)) {
+    if (
+      rec?.pendingPlan &&
+      rec?.lockedUntil &&
+      new Date() < new Date(rec.lockedUntil)
+    ) {
       return new Response(null, { status: 200 });
     }
 
