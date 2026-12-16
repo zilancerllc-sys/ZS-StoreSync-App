@@ -96,8 +96,11 @@ export function extraCodeBatches(codes, primary, size = CODE_BATCH) {
 // source destinationSelection → DiscountShippingDestinationSelectionInput|null
 export function shippingDestinationInput(sel) {
   if (sel?.__typename === "DiscountCountryAll") return { all: true };
-  if (sel?.__typename === "DiscountCountries" && sel.countries?.length) {
-    return { countries: { add: [...sel.countries] } };
+  if (sel?.__typename === "DiscountCountries" && (sel.countries?.length || sel.includeRestOfWorld)) {
+    const countries = { add: [...(sel.countries || [])] };
+    // "rest of the world" is part of the selection, not a country code
+    if (sel.includeRestOfWorld != null) countries.includeRestOfWorld = !!sel.includeRestOfWorld;
+    return { countries };
   }
   return null;
 }

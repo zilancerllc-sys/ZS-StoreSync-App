@@ -29,6 +29,44 @@ const num = (v) => {
   return Number.isFinite(n) ? n : 0;
 };
 
+// Minor units of a currency (JPY 0, USD 2, KWD/BHD/JOD/OMR/TND 3).
+function decimalsOf(currencyCode) {
+  try {
+    return new Intl.NumberFormat("en", { style: "currency", currency: currencyCode || "USD" }).resolvedOptions()
+      .maximumFractionDigits;
+  } catch {
+    return 2;
+  }
+}
+
+// Source refunds → Map(lineItem id → units refunded).
+export function refundedQuantities(refunds) {
+  const out = new Map();
+  for (const r of refunds || []) {
+    const items = r?.refundLineItems?.nodes || (r?.refundLineItems?.edges || []).map((e) => e.node) || [];
+    for (const rli of items) {
+      const id = rli?.lineItem?.id;
+      if (!id) continue;
+      out.set(id, (out.get(id) || 0) + num(rli.quantity));
+    }
+  }
+  return out;
+}
+
+// How many units a copied line carries: what is on the order now
+// (currentQuantity — units taken off by an order edit are gone) plus the units
+// that were refunded, because the copy records the source's REFUND
+// transactions: the refunded units stay on the copy as sold-then-refunded, so
+// paid − refunded matches the source. 0 → the line isn't copied.
+export function copiedLineQuantity(li, refunded = 0) {
+  if (li?.currentQuantity == null) {
+    // older reads without currentQuantity: the ordered quantity
+    return li?.quantity == null ? 1 : Math.max(0, Math.round(num(li.quantity)));
+  }
+  const n = Math.round(num(li.currentQuantity) + num(refunded));
+  return Math.max(0, Math.min(n, li.quantity == null ? n : Math.round(num(li.quantity))));
+}
+
 function money(set, fallbackCurrency) {
   const m = set?.shopMoney;
   if (m?.amount == null) return null;
@@ -89,8 +127,8 @@ export function orderTransactionsInput(txs, currency) {
 }
 
 // One line item. `variantId`: the matching target variant, when one was found.
-export function orderLineItemInput(li, currency, variantId = null) {
-  const item = { title: li.title || "Item", quantity: li.quantity || 1 };
+export function orderLineItemInput(li, currency, variantId = null, quantity = null) {
+  const item = { title: li.title || "Item", quantity: quantity ?? copiedLineQuantity(li) };
   const price = money(li.originalUnitPriceSet, currency);
   if (price) item.priceSet = price;
   if (li.sku) item.sku = li.sku;
@@ -110,26 +148,38 @@ export function orderLineItemInput(li, currency, variantId = null) {
 }
 
 // Every discount allocated to the line items, as one amount.
-export function lineDiscountTotal(lines) {
+export function lineDiscountTotal(lines, currency = null) {
   let total = 0;
   for (const li of lines || []) {
     for (const a of li.discountAllocations || []) {
       total += num(a?.allocatedAmountSet?.shopMoney?.amount);
     }
   }
-  return Math.round(total * 100) / 100;
+  const f = 10 ** decimalsOf(currency || lines?.[0]?.discountAllocations?.[0]?.allocatedAmountSet?.shopMoney?.currencyCode);
+  return Math.round((total + Number.EPSILON) * f) / f;
 }
 
 // o: the source order; lines: its line item nodes (all pages);
-// opts: { customerId, variantIds: [id|null per line], sourceTag }
+// opts: { customerId, variantIds: [id|null per line], sourceTag,
+//         refunded: Map(lineItem id → units refunded) }
 // → { order, notes: [short English strings for the log] }
 export function orderCreateInput(o, lines, opts = {}) {
   const currency = o.currencyCode;
   const notes = [];
   const variantIds = opts.variantIds || [];
-  const lineItems = (lines || []).map((li, i) =>
-    orderLineItemInput(li, currency, variantIds[i] || null),
-  );
+  const refunded = opts.refunded || new Map();
+  // lines removed by an order edit (nothing left, nothing refunded) are not
+  // copied, nor is their discount
+  const kept = [];
+  (lines || []).forEach((li, i) => {
+    const qty = copiedLineQuantity(li, refunded.get(li?.id) || 0);
+    if (qty > 0) kept.push({ li, qty, variantId: variantIds[i] || null });
+  });
+  if (kept.length < (lines || []).length) {
+    notes.push(`${(lines || []).length - kept.length} line(s) removed on the source store, not copied`);
+  }
+  lines = kept.map((k) => k.li);
+  const lineItems = kept.map((k) => orderLineItemInput(k.li, currency, k.variantId, k.qty));
 
   const tags = [...(o.tags || [])];
   if (opts.sourceTag) tags.push(opts.sourceTag);
@@ -218,12 +268,12 @@ export function orderCreateInput(o, lines, opts = {}) {
   // One discount, as a fixed amount: the sum of what was taken off the items,
   // so the copy's total matches the original whatever kind of discount it was.
   const code = (o.discountCodes || [])[0] || o.discountCode || null;
-  const itemDiscount = lineDiscountTotal(lines);
+  const itemDiscount = lineDiscountTotal(lines, currency);
   if (itemDiscount > 0) {
     order.discountCode = {
       itemFixedDiscountCode: {
         code: code || "Discount",
-        amountSet: { shopMoney: { amount: itemDiscount.toFixed(2), currencyCode: currency } },
+        amountSet: { shopMoney: { amount: itemDiscount.toFixed(decimalsOf(currency)), currencyCode: currency } },
       },
     };
   } else if (code && shipping.length && shipping.every((s) => num(s.priceSet.shopMoney.amount) === 0)) {

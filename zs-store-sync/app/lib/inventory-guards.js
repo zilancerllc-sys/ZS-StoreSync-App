@@ -149,3 +149,16 @@ export function cleanLocationMap(map, sourceLocations, targetLocations) {
   }
   return out;
 }
+
+// Claimed live-stock queue rows to put back (same item, same queue time) when
+// the tick can't go on — e.g. no admin token for one of the stores.
+export function requeueRows(rows) {
+  return (rows || [])
+    .filter((r) => r?.ownerShop && r.sourceShop && r.inventoryItemId != null)
+    .map((r) => ({
+      ownerShop: r.ownerShop,
+      sourceShop: r.sourceShop,
+      inventoryItemId: String(r.inventoryItemId),
+      ...(r.createdAt ? { createdAt: r.createdAt } : {}),
+    }));
+}

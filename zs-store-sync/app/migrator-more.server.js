@@ -22,7 +22,7 @@ import {
 } from "./migrator.server.js";
 import { locationSkipReason, findTargetLocation, locationAddInput, pickupInput } from "./lib/locations-core.js";
 import { exactSkuHit } from "./lib/sku-match.js";
-import { zoneInput, mapLocationIds, carrierKey, variantKeys } from "./lib/shipping-core.js";
+import { zoneInput, mapLocationIds, carrierKey, variantKeys, newZoneId } from "./lib/shipping-core.js";
 import {
   optionCreateInput,
   optionKey,
@@ -33,6 +33,7 @@ import {
   zoneMethodsToOptions,
   marketToZoneInput,
   optionUndoGid,
+  createdOptionId,
 } from "./lib/market-shipping-core.js";
 import {
   COPYABLE_MARKET_TYPES,
@@ -577,10 +578,11 @@ async function migrateShippingLegacy(ctx) {
 
     // an existing profile (General, or a custom one with the same name):
     // add only the zones it doesn't have yet
-    const tGroups = groupsOf(tDetail);
+    let tGroups = groupsOf(tDetail);
     let added = 0;
     for (const g of groups) {
       if (!g.ids.length) continue;
+      // "already there" is per the target group these locations are in
       const tg = tGroups.find((x) => g.ids.some((id) => x.locationIds.has(id)));
       const have = new Set((tg?.zones || []).map((z) => lc(z.name)));
       const todo = [];
@@ -608,10 +610,14 @@ async function migrateShippingLegacy(ctx) {
           }
           added++;
           counters.created++;
-          // find the new zone's id for Undo
+          // find the new zone's id for Undo: only an id that wasn't there
+          // before, inside the group the zone went into — never a same-name
+          // zone of the merchant's in another group
           const fresh = await readProfileDetail(target, tDetail.id);
-          const zone = groupsOf(fresh).flatMap((x) => x.zones).find((x) => lc(x.name) === lc(z.name));
-          ctx.consume(zone ? `${zone.id}?profile=${encodeURIComponent(tDetail.id)}` : null);
+          const freshGroups = groupsOf(fresh);
+          const zoneId = newZoneId(tGroups, freshGroups, { groupId: tg?.groupId || null, locationIds: g.ids, name: z.name });
+          if (fresh) tGroups = freshGroups;
+          ctx.consume(zoneId ? `${zoneId}?profile=${encodeURIComponent(tDetail.id)}` : null);
           onLog(`✓ ${label} › zone ${z.name} (${z.methodDefinitionsToCreate.length} rate(s))`);
           if (!tg) break; // the new group exists now; next zones go in on a re-run
         } catch (err) {
@@ -672,13 +678,14 @@ const TRANSIT = `transitTimeMinSeconds transitTimeMaxSeconds`;
 
 // Kept under Shopify's 1000-point single query cost limit.
 const Q_MARKET_SHIPPING = `#graphql
-  query MoreMarketShipping($id: ID!) {
+  query MoreMarketShipping($id: ID!, $cursor: String) {
     market(id: $id) {
       id
       delivery {
         shipping {
           isEnabled
-          optionDefinitions(first: 40) {
+          optionDefinitions(first: 40, after: $cursor) {
+            pageInfo { hasNextPage endCursor }
             nodes {
               __typename id currency description isActive
               freeDeliveryMinimumValue { ${MONEY} }
@@ -807,8 +814,19 @@ async function targetCarriers(ctx) {
   return carriers;
 }
 
+// every option of the market, all pages (re-runs must see every existing one)
 async function marketShipping(admin, id) {
-  return (await gql(admin, Q_MARKET_SHIPPING, { id }))?.market?.delivery?.shipping || null;
+  const shipping = (await gql(admin, Q_MARKET_SHIPPING, { id }))?.market?.delivery?.shipping || null;
+  const defs = shipping?.optionDefinitions;
+  if (!defs) return shipping;
+  defs.nodes = defs.nodes || [];
+  let cursor = defs.pageInfo?.hasNextPage ? defs.pageInfo.endCursor : null;
+  for (let pages = 0; cursor && pages < 50; pages++) {
+    const more = (await gql(admin, Q_MARKET_SHIPPING, { id, cursor }))?.market?.delivery?.shipping?.optionDefinitions;
+    defs.nodes.push(...nodes(more));
+    cursor = more?.pageInfo?.hasNextPage && nodes(more).length ? more.pageInfo.endCursor : null;
+  }
+  return shipping;
 }
 
 // Add option inputs to one market of this store, one option per call so one
@@ -845,9 +863,17 @@ async function addMarketOptions(ctx, market, inputs, { label, enable } = {}) {
       added++;
       counters.created++;
       have.add(key);
-      const after = nodes(data?.market?.delivery?.shipping?.optionDefinitions);
-      const created = after.find((o) => !before.has(o.id));
-      ctx.consume(created ? optionUndoGid(created.id, market.id) : null);
+      // the new option is the id that wasn't there before, over the fully
+      // read list (the mutation's own list stops at 100)
+      let after = null;
+      try {
+        after = nodes((await marketShipping(ctx.target, market.id))?.optionDefinitions);
+      } catch {
+        after = null;
+      }
+      if (!after) after = nodes(data?.market?.delivery?.shipping?.optionDefinitions);
+      const createdId = createdOptionId(before, after, key);
+      ctx.consume(createdId ? optionUndoGid(createdId, market.id) : null);
       shipping = { optionDefinitions: { nodes: after } };
       onLog(`✓ ${label} › shipping option ${name}`);
     } catch (err) {

@@ -133,3 +133,23 @@ export function variantKeys(v) {
   if (v?.sku) keys.push(`s:${v.sku}`);
   return keys;
 }
+
+// The id of the zone a deliveryProfileUpdate just made, for Undo. Only a zone
+// id that was not in the profile before, inside the group the zone went into
+// (the existing group by id, or the new group holding these locations), counts
+// — a same-name zone in another group is the merchant's own and is never
+// recorded. Returns null when it can't be told apart.
+export function newZoneId(beforeGroups, afterGroups, { groupId = null, locationIds = [], name = "" } = {}) {
+  const had = new Set((beforeGroups || []).flatMap((g) => (g.zones || []).map((z) => z.id)));
+  const hadGroups = new Set((beforeGroups || []).map((g) => g.groupId));
+  const holds = (g) => (locationIds || []).some((id) => g.locationIds?.has?.(id));
+  let group = null;
+  if (groupId) group = (afterGroups || []).find((g) => g.groupId === groupId);
+  else group = (afterGroups || []).find((g) => !hadGroups.has(g.groupId) && holds(g));
+  if (!group) return null;
+  const fresh = (group.zones || []).filter((z) => z.id && !had.has(z.id));
+  const named = fresh.filter((z) => lc(z.name) === lc(name));
+  if (named.length === 1) return named[0].id;
+  if (!named.length && fresh.length === 1) return fresh[0].id;
+  return null;
+}

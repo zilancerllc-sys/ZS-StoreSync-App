@@ -25,3 +25,16 @@ export function paidFeaturesToTurnOff(plan) {
     liveInventory: !planHas(plan, "liveInventory"),
   };
 }
+
+// A subscription that ended (CANCELLED / EXPIRED / DECLINED webhook) for the
+// subscription this shop still tracks: should the shop stay on its plan?
+// - a scheduled downgrade still inside the paid period: yes (applied lazily)
+// - CANCELLED with a lower PAID plan scheduled: yes — Shopify cancels the old
+//   charge when the approved replacement takes over, and that ACTIVE event
+//   sets the new plan (it may arrive after this one, past the period end)
+// - anything else: no, back to free
+export function keepPlanOnSubscriptionEnd(status, rec, now = new Date()) {
+  if (!rec?.pendingPlan) return false;
+  if (rec.lockedUntil && now < new Date(rec.lockedUntil)) return true;
+  return status === "CANCELLED" && rec.pendingPlan !== "free";
+}

@@ -355,3 +355,17 @@ export function optionUndoVariables(gid) {
   const market = new URLSearchParams(query).get("market") || "";
   return { id: market, input: { delivery: { shipping: { optionDefinitionsToDelete: [option] } } } };
 }
+
+// The option a marketUpdate just made, for Undo: an id that wasn't in the
+// market's fully read option list before. When more than one id is new (another
+// change landed at the same time), only the one whose kind + name matches the
+// input counts; when none can be told apart, null.
+export function createdOptionId(beforeIds, afterOptions, key) {
+  const had = beforeIds instanceof Set ? beforeIds : new Set(beforeIds || []);
+  const fresh = (afterOptions || []).filter((o) => o?.id && !had.has(o.id));
+  if (!fresh.length) return null;
+  const named = fresh.filter((o) => o.__typename && optionKey(o) === key);
+  if (named.length === 1) return named[0].id;
+  if (fresh.length === 1) return fresh[0].id;
+  return null;
+}

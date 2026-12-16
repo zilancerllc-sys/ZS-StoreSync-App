@@ -21,6 +21,7 @@ import {
   planInventoryWrites,
   normalizeGuards,
   cleanLocationMap,
+  requeueRows,
 } from "./lib/inventory-guards.js";
 
 const SETTLE_MS = 20 * 1000;
@@ -330,8 +331,20 @@ export async function drainLivePair(settings, settledBefore) {
   rows = rows.filter((r) => claimedIds.has(r.id));
   if (!rows.length) return "none";
 
-  const { admin: source } = await unauthenticated.admin(sourceShop);
-  const { admin: target } = await unauthenticated.admin(ownerShop);
+  let source;
+  let target;
+  try {
+    ({ admin: source } = await unauthenticated.admin(sourceShop));
+    ({ admin: target } = await unauthenticated.admin(ownerShop));
+  } catch (err) {
+    // no token right now: the claimed items go back on the queue (an item
+    // queued again meanwhile is already there), so the change isn't lost
+    await db.pendingInventorySync.createMany({
+      data: requeueRows(rows),
+      skipDuplicates: true,
+    }).catch((e) => console.error("[live-stock] requeue failed:", e?.message));
+    throw err;
+  }
   const locationMap = parseLocationMap(settings.locationMapJson);
 
   const items = [];
