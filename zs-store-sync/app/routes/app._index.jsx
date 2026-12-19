@@ -6,7 +6,7 @@ import { authenticate } from "../shopify.server";
 import db from "../db.server";
 import { getUsage, PLAN_LABEL } from "../credits.server";
 import { failStaleJobs } from "../jobs.server";
-import { recordFeedback } from "../feedback.server";
+import { recordFeedback, requestSetupHelp } from "../feedback.server";
 import { listConnections, listPullingStores } from "../connection.server";
 import { brandStyles } from "./zs-styles.js";
 import { RECOMMENDED_APPS } from "../recommended-apps";
@@ -110,7 +110,13 @@ export const loader = async ({ request }) => {
     });
   }
 
+  // The last "Set it up for me" press: the card says it is on its way for a day.
+  const setupHelp = readyConnections === 0
+    ? await db.appEvent.findFirst({ where: { shop, type: "setup_help" }, orderBy: { createdAt: "desc" }, select: { createdAt: true } }).catch(() => null)
+    : null;
+
   return {
+    setupHelpAt: setupHelp?.createdAt ? setupHelp.createdAt.toISOString() : null,
     reviewAsk: finishedRuns > 0,
     reviewPrompt,
     needsSetup: readyConnections === 0 && pullingStores.length === 0,
@@ -151,6 +157,11 @@ export const action = async ({ request }) => {
     return { ok: true };
   }
 
+  if (form.get("intent") === "setupHelp") {
+    // "Set it up for me, free": the team is told, at most once a day per store.
+    return requestSetupHelp({ shop: session.shop, note: form.get("note") || "" });
+  }
+
   if (form.get("intent") === "feedback") {
     const rating = Number(form.get("rating"));
     const message = form.get("message") || "";
@@ -185,6 +196,10 @@ const pageStyles = `
   .zs-setup-cta{display:flex;align-items:center;gap:16px;background:var(--zs-clay-soft);border:1px solid var(--zs-clay);border-radius:var(--zs-r-lg,20px);padding:18px 22px;flex-wrap:wrap;}
   .zs-setup-ico{width:42px;height:42px;border-radius:12px;background:var(--zs-clay);color:#fff;display:flex;align-items:center;justify-content:center;flex-shrink:0;}
   .zs-setup-txt{flex:1;min-width:230px;}
+  .zs-setup-help{flex-basis:100%;display:flex;align-items:center;gap:12px;flex-wrap:wrap;border-top:1px dashed var(--zs-clay);padding-top:12px;}
+  .zs-setup-help p{flex:1;min-width:220px;font-size:13px;color:var(--zs-clay-deep);margin:0;line-height:1.55;}
+  .zs-setup-help-btn{padding:10px 18px;border-radius:var(--zs-r-sm);font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;}
+  .zs-setup-help-btn:disabled{opacity:.6;cursor:default;}
   .zs-setup-txt h3{font-family:var(--zs-font-display);font-size:17px;font-weight:600;margin:0 0 3px;color:var(--zs-clay-deep);}
   .zs-setup-txt p{font-size:13px;color:var(--zs-clay-deep);margin:0;line-height:1.55;opacity:.85;}
   @keyframes zsFadeUp{from{opacity:0;transform:translateY(14px);}to{opacity:1;transform:translateY(0);}}
@@ -720,7 +735,11 @@ const TYPE_LABEL = {
 
 export default function Index() {
   const t = useT();
-  const { stats, plan, jobs, needsSetup, reviewAsk, reviewPrompt, sourceFor } = useLoaderData();
+  const { stats, plan, jobs, needsSetup, reviewAsk, reviewPrompt, sourceFor, setupHelpAt } = useLoaderData();
+  // "Set it up for me, free" (lib/setup-help.js): pressed, or pressed in the last day.
+  const setupHelpFetcher = useFetcher();
+  const setupHelpRecent = !!setupHelpAt && Date.now() - Date.parse(setupHelpAt) < 24 * 60 * 60 * 1000;
+  const setupHelpDone = setupHelpRecent || !!setupHelpFetcher.data?.ok;
   // Shopify's own review prompt, only when the loader says it is due. Shopify decides
   // whether it opens (it has its own limits); its answer is recorded so the next
   // visits within 30 days do not ask again.
@@ -891,6 +910,23 @@ export default function Index() {
                 </div>
                 <RouterLink to="/app/start?role=from" className="zs-btn-primary">{t("This store has the data")} <span>→</span></RouterLink>
                 <RouterLink to="/app/start?role=to" className="zs-btn-primary">{t("This store receives the data")} <span>→</span></RouterLink>
+                <div className="zs-setup-help">
+                  {setupHelpDone ? (
+                    <p role="status">{t("Thanks! We'll email you within a few hours. We'll send a collaborator access request from Zilancer LLC — just approve it, no password needed.")}</p>
+                  ) : (
+                    <>
+                      <p>{t("Prefer we do it? We connect your stores and run your first migration for you, free.")}</p>
+                      <button
+                        type="button"
+                        className="zs-btn zs-btn-ghost zs-setup-help-btn"
+                        disabled={setupHelpFetcher.state !== "idle"}
+                        onClick={() => setupHelpFetcher.submit({ intent: "setupHelp" }, { method: "post" })}
+                      >
+                        {setupHelpFetcher.state !== "idle" ? t("Sending…") : t("Set it up for me, free")}
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
             )}
             {!needsSetup && sourceFor?.length > 0 && (

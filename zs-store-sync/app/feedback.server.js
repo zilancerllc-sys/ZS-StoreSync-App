@@ -13,6 +13,8 @@ import db from "./db.server";
 // One Resend call site for the whole app, so sender config and error handling
 // don't drift between team mail and merchant mail.
 import { sendEmail, esc } from "./notify.server";
+import { setupHelpAllowed } from "./lib/setup-help";
+import { logAppEvent } from "./lib/app-events.server";
 
 const FEEDBACK_TO = process.env.FEEDBACK_TO || "contact@zilancer.com";
 
@@ -71,3 +73,52 @@ export async function recordFeedback({ shop, rating, message }) {
 
   return { ok: true, emailed };
 }
+
+// ── "Set it up for me" from the dashboard ────────────────────────────────────
+// A store that has not connected its stores asks us to do the setup and the
+// first migration. The team gets the store, the address on file and where the
+// store is in setup; at most once a day per store (lib/setup-help.js).
+
+export async function requestSetupHelp({ shop, note = "" }) {
+  const last = await db.appEvent.findFirst({
+    where: { shop, type: "setup_help" },
+    orderBy: { createdAt: "desc" },
+    select: { createdAt: true },
+  });
+  if (!setupHelpAllowed(last?.createdAt)) return { ok: true, already: true };
+  const [contact, owns, pulls, runs] = await Promise.all([
+    db.merchantContact.findUnique({ where: { shop }, select: { email: true, installedAt: true } }).catch(() => null),
+    db.storeConnection.findMany({ where: { ownerShop: shop }, select: { sourceShop: true } }).catch(() => []),
+    db.storeConnection.findMany({ where: { sourceShop: shop }, select: { ownerShop: true } }).catch(() => []),
+    db.migrationJob.count({ where: { shop } }).catch(() => 0),
+  ]);
+  const text = String(note || "").trim().slice(0, 2000);
+  const rows = [
+    ["Store", shop],
+    ["Email on file", contact?.email || "none"],
+    ["Installed", contact?.installedAt ? contact.installedAt.toISOString().slice(0, 16).replace("T", " ") + " UTC" : "unknown"],
+    ["Copies from", owns.map((c) => c.sourceShop).join(", ") || "no store connected"],
+    ["Copied into", pulls.map((c) => c.ownerShop).join(", ") || "none"],
+    ["Runs so far", String(runs)],
+  ];
+  const html = `
+    <div style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;color:#3a3128;">
+      <h2 style="margin:0 0 10px;">Free setup requested</h2>
+      <p style="margin:0 0 14px;">A store pressed "Set it up for me" in ZS StoreSync. Reply within a few hours: send the collaborator request from the Zilancer LLC Partner account, then run the first migration.</p>
+      <table style="border-collapse:collapse;font-size:14px;">${rows
+        .map(([k, v]) => `<tr><td style="padding:3px 12px 3px 0;color:#8a7d70;">${esc(k)}</td><td style="padding:3px 0;"><strong>${esc(v)}</strong></td></tr>`)
+        .join("")}</table>
+      ${text ? `<div style="margin-top:14px;border-left:3px solid #a98b76;padding:6px 0 6px 14px;white-space:pre-wrap;">${esc(text)}</div>` : ""}
+    </div>`;
+  const sent = await sendEmail({
+    to: FEEDBACK_TO,
+    replyTo: contact?.email || FEEDBACK_TO,
+    subject: `ZS StoreSync: free setup requested by ${shop}`,
+    html,
+    type: "team",
+    shop,
+  }).catch(() => false);
+  logAppEvent(shop, "setup_help", sent ? "emailed" : "not emailed");
+  return { ok: true, sent: !!sent };
+}
+

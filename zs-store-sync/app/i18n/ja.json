@@ -881,5 +881,8 @@
   "Instant sync can't be turned on: through your other stores' instant sync, changes would come back to this store and be copied around forever. Turn instant sync off on one store in that loop first.": "インスタント同期をオンにできません。他のストアのインスタント同期を経由して変更がこのストアに戻り、際限なくコピーされてしまいます。先にそのループ内のいずれかのストアでオフにしてください。",
   "Item-by-item check covers Products, Collections, Pages, Blog posts, Discounts, Redirects, Menus, Locations, Shipping, Markets, B2B companies, Selling plans and Gift cards.": "項目ごとのチェックの対象は、商品、コレクション、ページ、ブログ記事、ディスカウント、リダイレクト、メニュー、ロケーション、配送、マーケット、B2B企業、販売プラン、ギフトカードです。",
   "Not checked item by item (a dry run can't preview them): {types}. They are counted with “Compare Counts” and copied in a real run.": "項目ごとにはチェックされません（テスト実行ではプレビューできません）: {types}。これらは「件数を比較」で数えられ、本番の実行でコピーされます。",
-  "Turned off — the app was uninstalled.": "オフ — アプリがアンインストールされました。"
+  "Turned off — the app was uninstalled.": "オフ — アプリがアンインストールされました。",
+  "Prefer we do it? We connect your stores and run your first migration for you, free.": "私たちに任せませんか？ストアの接続と最初の移行を無料で代行します。",
+  "Set it up for me, free": "無料で設定を代行してもらう",
+  "Thanks! We'll email you within a few hours. We'll send a collaborator access request from Zilancer LLC — just approve it, no password needed.": "ありがとうございます！数時間以内にメールでご連絡します。Zilancer LLC からコラボレーターアクセスのリクエストを送りますので、承認するだけで完了です。パスワードは不要です。"
 }

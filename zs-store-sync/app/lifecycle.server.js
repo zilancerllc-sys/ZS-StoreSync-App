@@ -34,6 +34,7 @@ import {
 import { logAppEvent } from "./lib/app-events.server";
 import { isOwnerShop } from "./lib/owner.server";
 import { isNoEmail } from "./lib/no-email";
+import { finishedRunWhere, twoDayEmailKind } from "./lib/setup-help";
 
 // ╔═══════════════════════════════════════════════════════════════════════════╗
 // ║  COPY — the only part that differs per app. Everything else in this file  ║
@@ -365,6 +366,26 @@ export async function runDueLifecycleEmails(now = new Date()) {
     });
     if (claimed.count !== 1) continue;
 
+    // Nothing copied yet: "how did your migration go?" would ask about a
+    // migration that never happened. The free-setup offer goes instead.
+    let kind = "feedback";
+    try {
+      const [finishedRuns, pulls, owns] = await Promise.all([
+        db.migrationJob.count({ where: finishedRunWhere(c.shop) }),
+        db.storeConnection.count({ where: { sourceShop: c.shop } }),
+        db.storeConnection.count({ where: { ownerShop: c.shop } }),
+      ]);
+      kind = twoDayEmailKind({ finishedRuns, isSourceOnly: pulls > 0 && owns === 0 });
+    } catch (e) {
+      console.error("[lifecycle] two-day check failed:", e?.message || e);
+    }
+    if (kind === "none") continue;
+    if (kind === "setup") {
+      const r = await offerSetupByHand(c.shop).catch(() => ({ ok: false }));
+      results.push({ shop: c.shop, kind: "setup-offer", sent: !!r.ok });
+      continue;
+    }
+
     const sent = await sendFeedbackEmail({
       to: c.email, shop: c.shop,
       token: c.unsubscribeToken,
@@ -415,6 +436,9 @@ export async function requestReview(shop) {
   if (isNoEmail({ shop, email: c.email })) return { ok: false, reason: "the store is on the owner's no-email list" };
   if (c.uninstalledAt) return { ok: false, reason: "the store has uninstalled" };
   if (!c.optedIn || c.unsubscribedAt) return { ok: false, reason: "the store unsubscribed from email" };
+  // Asked only after the app did its job for the store (lib/setup-help.js).
+  const finished = await db.migrationJob.count({ where: finishedRunWhere(shop) });
+  if (!finished) return { ok: false, reason: "the store has not finished a migration or sync yet, so there is nothing to review" };
   const sent = await sendReviewRequestEmail({ to: c.email, shop: c.shop, token: c.unsubscribeToken }).catch(() => false);
   if (!sent) return { ok: false, reason: "the email could not be sent" };
   await db.merchantContact.update({ where: { shop }, data: { reviewAskSentAt: new Date() } });

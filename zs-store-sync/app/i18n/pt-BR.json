@@ -881,5 +881,8 @@
   "Instant sync can't be turned on: through your other stores' instant sync, changes would come back to this store and be copied around forever. Turn instant sync off on one store in that loop first.": "Não é possível ativar a sincronização instantânea: pela sincronização instantânea das suas outras lojas, as alterações voltariam para esta loja e seriam copiadas sem fim. Desative-a primeiro em uma loja desse ciclo.",
   "Item-by-item check covers Products, Collections, Pages, Blog posts, Discounts, Redirects, Menus, Locations, Shipping, Markets, B2B companies, Selling plans and Gift cards.": "A verificação item por item cobre Produtos, Coleções, Páginas, Posts de blog, Descontos, Redirecionamentos, Menus, Locais, Frete, Mercados, Empresas B2B, Planos de venda e Cartões-presente.",
   "Not checked item by item (a dry run can't preview them): {types}. They are counted with “Compare Counts” and copied in a real run.": "Não verificados item por item (um teste não consegue pré-visualizá-los): {types}. Eles são contados em “Comparar contagens” e copiados em uma execução real.",
-  "Turned off — the app was uninstalled.": "Desativada — o app foi desinstalado."
+  "Turned off — the app was uninstalled.": "Desativada — o app foi desinstalado.",
+  "Prefer we do it? We connect your stores and run your first migration for you, free.": "Prefere que a gente faça? Conectamos suas lojas e fazemos sua primeira migração para você, grátis.",
+  "Set it up for me, free": "Configure para mim, grátis",
+  "Thanks! We'll email you within a few hours. We'll send a collaborator access request from Zilancer LLC — just approve it, no password needed.": "Obrigado! Vamos enviar um e-mail em poucas horas. Enviaremos uma solicitação de acesso de colaborador da Zilancer LLC — é só aprovar, sem precisar de senha."
 }
