@@ -5,6 +5,7 @@ import { onAppUninstalled } from "../lifecycle.server";
 import { syncAffiliateAfterUninstall } from "../lib/affiliate.server";
 import { revokeAllPullingStores } from "../connection.server";
 import { ownerUninstallOps } from "../lib/uninstall-ops.js";
+import { cancelOpenQuotesOp } from "../migration-quote.server";
 
 export const action = async ({ request }) => {
   const { shop, topic } = await authenticateWebhook(request);
@@ -44,6 +45,10 @@ export const action = async ({ request }) => {
   // notice to someone who had just uninstalled, and a reinstall showed live
   // stock sync as still on.
   await db.$transaction(ownerUninstallOps(db, shop));
+
+  // An open migration quote can't be paid by a store that has left (Shopify
+  // charges need an install); the row itself goes with shop/redact.
+  await cancelOpenQuotesOp(shop).catch((e) => console.error("[quotes] uninstall cancel failed:", e?.message || e));
 
   return new Response();
 };

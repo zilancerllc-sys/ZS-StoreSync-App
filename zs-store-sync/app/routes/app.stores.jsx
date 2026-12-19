@@ -21,6 +21,8 @@ import { SEARCH_VOLUME, VOLUME_AS_OF } from "../lib/app-store-search-volume";
 import AppStoreRank from "../components/AppStoreRank";
 import EmailStats from "../components/EmailStats";
 import { loadEmailStats } from "../lib/email-stats.server";
+import { listQuotesForOwner, ownerCancelQuote, setQuotePrice } from "../migration-quote.server";
+import OwnerQuotes from "../components/OwnerQuotes";
 
 // This app's App Store listing, where reviews are read from.
 const APP_HANDLE = "zs-storesync";
@@ -69,8 +71,13 @@ export const loader = async ({ request }) => {
   });
   // Email delivery / open / click numbers, recorded by ZS Bundles from Resend.
   const emailsP = loadEmailStats("zs-storesync");
-  const [traffic, rank, emails, revenue] = await Promise.all([trafficP, rankP, emailsP, revenueP]);
-  return { ...data, traffic, rank, emails, revenue };
+  // One-time migration quotes stores asked for (migration-quote.server.js).
+  const quotesP = listQuotesForOwner().catch((e) => {
+    console.error("[quotes] load failed:", e?.message || e);
+    return [];
+  });
+  const [traffic, rank, emails, revenue, quotes] = await Promise.all([trafficP, rankP, emailsP, revenueP, quotesP]);
+  return { ...data, traffic, rank, emails, revenue, quotes };
 };
 
 export const action = async ({ request }) => {
@@ -105,6 +112,16 @@ export const action = async ({ request }) => {
   }
   if (intent === "rank-remove") {
     return { ...(await removeTarget(String(form.get("kind")), String(form.get("key") || ""))), rank: true };
+  }
+  // Migration quotes card (components/OwnerQuotes.jsx): price a request, or
+  // close one. The quote id picks the row; no store is needed.
+  if (intent === "quote-price") {
+    const r = await setQuotePrice({ id: form.get("id"), price: form.get("price"), message: form.get("message") });
+    return { ok: r.ok, quote: true, message: r.ok ? r.message : r.error };
+  }
+  if (intent === "quote-cancel") {
+    const r = await ownerCancelQuote({ id: form.get("id") });
+    return { ok: r.ok, quote: true, message: r.ok ? r.message : r.error };
   }
   if (!shop) return { ok: false, message: "No store given." };
 
@@ -215,6 +232,8 @@ const EVENT_TEXT = {
   uninstall: () => "uninstalled",
   plan: (e) => `plan → ${e.detail}`,
   review_request: () => "review requested",
+  // Logged by migration-quote.server.js.
+  quote: (e) => `migration quote ${e.detail || ""}`,
   // Logged by offerSetupByHand (lifecycle.server.js).
   setup_offer: (e) => (e.detail === "more" ? "offered more help" : "free setup offered"),
   setup: (e) => `setup · ${e.detail || ""}`,
@@ -483,6 +502,8 @@ export default function OwnerDashboard() {
         </div>
 
         <OwnerMoney r={d.revenue} paidByPlan={s.paid} />
+
+        <OwnerQuotes quotes={d.quotes} />
 
         <div className="od-card">
           <div className="od-card-h">

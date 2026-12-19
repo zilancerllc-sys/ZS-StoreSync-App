@@ -11,6 +11,7 @@ import { listConnections, listPullingStores } from "../connection.server";
 import { brandStyles } from "./zs-styles.js";
 import { RECOMMENDED_APPS } from "../recommended-apps";
 import { useT } from "../i18n";
+import MigrationQuoteCard from "../components/MigrationQuoteCard";
 import { isNoEmail } from "../lib/no-email.js";
 import { reviewPromptDue, reviewPromptCode, PROMPT_GAP_DAYS } from "../lib/review-ask.js";
 import { logAppEvent } from "../lib/app-events.server";
@@ -941,6 +942,10 @@ export default function Index() {
                 <RouterLink to="/app/start?role=from" className="zs-btn-primary">{t("See connection")} <span>→</span></RouterLink>
               </div>
             )}
+
+            {/* Next to the free setup help: a full one-time migration done by
+                the team, quoted by the owner and paid through Shopify. */}
+            <div className="zs-reveal zs-d2"><MigrationQuoteCard /></div>
 
             <div className="zs-reveal zs-d2">
               <div className="zs-sec-head"><div><div className="zs-sec-eyebrow">{t("How It Works")}</div><h2 className="zs-sec-title">{t("Migrate in 4 Steps")}</h2></div></div>

@@ -412,3 +412,36 @@ model PendingInventorySync {
   @@unique([ownerShop, sourceShop, inventoryItemId])
   @@index([createdAt])
 }
+
+// A store's request for a one-time migration done by the team, the owner's
+// price, and the Shopify one-time charge that paid it (lib/migration-quote.js).
+// status: requested | quoted | paid | declined | cancelled. Deleted by the
+// shop/redact webhook with the rest of the shop's data.
+model MigrationQuote {
+  id           String    @id @default(cuid())
+  shop         String
+  status       String    @default("requested")
+  // What the merchant asked for: a free-text note and ticked data types.
+  note         String    @default("") @db.Text
+  dataTypes    String    @default("") // comma-separated ids
+  sourceStore  String?   // the other store's address, if the merchant gave one
+  // The owner's price in US cents, and an optional message to the merchant.
+  amountCents  Int?
+  ownerMessage String?   @db.Text
+  // The AppPurchaseOneTime GID of the last charge offered, and whether it was
+  // a test charge (development store / BILLING_TEST).
+  purchaseId   String?
+  testCharge   Boolean   @default(false)
+  quotedAt     DateTime?
+  paidAt       DateTime?
+  closedAt     DateTime? // declined or cancelled
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([shop, createdAt])
+  @@index([status, createdAt])
+  // NOTE: migration 20261219120000_migration_quote also creates a PARTIAL
+  // unique index, `MigrationQuote_one_open_per_shop` on (shop) WHERE status IN
+  // ('requested', 'quoted'): one open quote per store. Prisma cannot express a
+  // partial index, so it does not appear here — do not drop it as drift.
+}

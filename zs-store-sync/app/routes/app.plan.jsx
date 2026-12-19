@@ -16,6 +16,8 @@ import { useT } from "../i18n";
 import { Lock, Undo, Zap, MessageCircle, Check } from "lucide-react";
 import { planHas } from "../lib/plan-features.js";
 import { billingIsTest } from "../lib/billing-test.js";
+import { isDevelopmentStore } from "../lib/billing-store.server.js";
+import MigrationQuoteCard from "../components/MigrationQuoteCard";
 import AffiliateReferralCard from "../components/AffiliateReferralCard";
 
 const APP_HANDLE = "zs-storesync";
@@ -141,19 +143,9 @@ export const loader = async ({ request }) => {
 //     take effect when the current billing period ends. Free = cancel the
 //     subscription now (no renewal, no refund) but keep the plan until the
 //     period ends. Lower paid tier = Shopify's APPLY_ON_NEXT_BILLING_CYCLE.
-const Q_SHOP_PLAN = `#graphql
-  query BillingShopPlan { shop { plan { partnerDevelopment } } }`;
-
 // Development stores (incl. the ones App Review uses) can't be charged real
-// money. A failed lookup counts as "not a dev store".
-async function isDevelopmentStore(admin) {
-  try {
-    const res = await admin.graphql(Q_SHOP_PLAN);
-    return (await res.json())?.data?.shop?.plan?.partnerDevelopment === true;
-  } catch {
-    return false;
-  }
-}
+// money: isDevelopmentStore lives in lib/billing-store.server.js, shared with
+// the one-time migration quote.
 
 export const action = async ({ request }) => {
   const { billing, session, admin } = await authenticate.admin(request);
@@ -907,6 +899,9 @@ export default function Plan() {
             </div>
 
             <AffiliateReferralCard />
+
+            {/* One-time migration done by the team, quoted and paid through Shopify. */}
+            <MigrationQuoteCard />
 
             {/* Trust strip */}
             <div className="zs-trust zs-reveal zs-d3">

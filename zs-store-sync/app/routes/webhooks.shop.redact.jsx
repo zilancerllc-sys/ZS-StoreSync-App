@@ -39,6 +39,8 @@ export const action = async ({ request }) => {
   // Store name/plan and the install/uninstall history are about the shop too.
   await db.storeMeta.deleteMany({ where: { shop } });
   await db.appEvent.deleteMany({ where: { shop } });
+  // Migration quote requests hold the merchant's notes and the other store's address.
+  await db.migrationQuote.deleteMany({ where: { shop } });
 
   // Jobs where this shop was the SOURCE belong to a different merchant, so the
   // rows stay (that merchant's own migration history). Their logs, however,
