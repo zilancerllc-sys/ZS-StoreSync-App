@@ -881,7 +881,7 @@ export default function Index() {
             <div className="zs-hero zs-reveal zs-d1">
               <HeroWave />
               <div className="zs-hero-left">
-                <span className="zs-hero-chip"><span className="zs-hero-chip-dot" />{t("Store → Store · Nothing stored on our servers")}</span>
+                <span className="zs-hero-chip"><span className="zs-hero-chip-dot" />{t("Store → Store · Backup & one-click restore")}</span>
                 <h1>{t("Move your store's {content},{br}store to store.", { content: <em>{t("content")}</em>, br: <br /> })}</h1>
                 <p className="zs-hero-lead">{t("Copy products, collections, pages, discounts, files, menus, redirects, blog posts, metaobjects & metafields from one Shopify store into another — duplicates skipped, changes synced, no spreadsheets, no developer.")}</p>
                 <div className="zs-hero-btns">

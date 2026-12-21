@@ -42,7 +42,7 @@ export default function App() {
         <p className={styles.text}>
           Move your store&apos;s content, store to store — copy products,
           collections, pages, files, blogs and more from one Shopify store into
-          another. Duplicates skipped, nothing stored on our servers.
+          another. Duplicates skipped, and daily product backups with one-click restore.
         </p>
         {showForm && (
           <Form className={styles.form} method="post" action="/auth/login">

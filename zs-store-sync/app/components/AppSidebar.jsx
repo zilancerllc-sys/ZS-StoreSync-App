@@ -470,7 +470,7 @@ body{margin:0}
 .zs-nav-logo svg{width:20px; height:20px; fill:none; stroke:#fff; stroke-width:2.2; stroke-linecap:round; stroke-linejoin:round}
 .zs-nav-brand{flex:1; min-width:0; display:flex; flex-direction:column}
 .zs-nav-name{font-family:'Fraunces',Georgia,serif; font-size:16px; font-weight:600; color:#fff; letter-spacing:-.01em; line-height:1.2}
-.zs-nav-tagline{font-size:10.5px; font-weight:600; letter-spacing:.12em; text-transform:uppercase; color:var(--zsn-camel); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.zs-nav-tagline{font-size:10.5px; font-weight:600; letter-spacing:.12em; text-transform:uppercase; color:var(--zsn-camel); margin-top:2px; line-height:1.35}
 .zs-nav-close{all:unset; display:none; cursor:pointer; font-size:24px; line-height:1; padding:2px 8px; border-radius:8px; color:var(--zsn-tx)}
 .zs-nav-close:hover{background:rgba(239,230,216,.1)}
 .zs-nav-grp{margin-bottom:14px}
