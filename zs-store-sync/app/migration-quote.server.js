@@ -28,6 +28,7 @@ import {
   purchasePaysQuote,
   validateRequest,
 } from "./lib/migration-quote.js";
+import { LATE_PAY_STATUSES, LATE_PAY_WINDOW_MS, isLatePayCandidate, latePaidCents } from "./lib/late-quote-payment.js";
 
 const TEAM_TO = process.env.FEEDBACK_TO || "contact@zilancer.com";
 const APP_HANDLE = "zs-storesync";
@@ -318,6 +319,74 @@ async function recordMismatchedPayment({ shop, q, gid, node, paidCents }) {
     replyTo: email,
   });
   return true;
+}
+
+// A quote closed (owner cancelled it, or it was declined in another tab) while
+// the merchant was on Shopify's approval page: if the merchant approved the
+// charge offered for it after all, the money is taken. Record it as paid for
+// the amount charged and tell the team, so it is never lost. Checks the
+// store's recently closed quotes that had a charge offered (see
+// lib/late-quote-payment.js); same token and name checks as verifyPayment.
+// → true when a payment was recorded.
+export async function verifyLatePayment({ shop, admin, chargeId }) {
+  const rows = await db.migrationQuote.findMany({
+    where: {
+      shop,
+      status: { in: LATE_PAY_STATUSES },
+      purchaseId: { not: null },
+      closedAt: { gt: new Date(Date.now() - LATE_PAY_WINDOW_MS) },
+    },
+    orderBy: { createdAt: "desc" },
+    take: 5,
+  });
+  const returned = purchaseGid(chargeId);
+  const nodeCache = new Map();
+  for (const q of rows) {
+    if (!isLatePayCandidate(q)) continue;
+    for (const gid of [...new Set([returned, q.purchaseId].filter(Boolean))]) {
+      let node = nodeCache.get(gid);
+      if (node === undefined) {
+        try {
+          const res = await admin.graphql(Q_PURCHASE, { variables: { id: gid } });
+          node = (await res.json())?.data?.node || null;
+        } catch (err) {
+          console.error("[quote] late purchase check failed:", err?.message || err);
+          node = null;
+        }
+        nodeCache.set(gid, node);
+      }
+      const paidCents = latePaidCents(node, q);
+      if (paidCents == null) continue;
+      if (node.test && !q.testCharge) continue;
+      const r = await db.migrationQuote.updateMany({
+        where: { id: q.id, shop, status: q.status },
+        data: { status: "paid", paidAt: new Date(), purchaseId: gid, testCharge: !!node.test, amountCents: paidCents },
+      });
+      if (r.count !== 1) return false;
+      logAppEvent(shop, "quote", "paid");
+      const email = await contactEmail(shop);
+      await teamMail({
+        shop,
+        subject: `ZS Store Sync & Backup: migration quote PAID by ${shop} AFTER it was ${q.status}${node.test ? " (test charge)" : ""}`,
+        heading: `Migration quote paid after it was closed${node.test ? " (test charge, no money)" : ""}`,
+        intro: `The store approved the Shopify charge of a quote that had been ${q.status}. The money is taken, so the quote is now marked paid for the amount charged. Start the migration, or refund the store.`,
+        rows: [
+          ["Store", shop],
+          ["Email on file", email || "none"],
+          ["Charged", formatUsd(paidCents)],
+          ["Quoted price", q.amountCents != null ? formatUsd(q.amountCents) : "?"],
+          ["Shopify charge", gid],
+          ["Copy", (q.dataTypes || "").split(",").filter(Boolean).map((t) => TYPE_NAME[t] || t).join(", ") || "see note"],
+          ["Other store", q.sourceStore || "not given"],
+          ["Quote id", q.id],
+        ],
+        note: q.note,
+        replyTo: email,
+      });
+      return true;
+    }
+  }
+  return false;
 }
 
 // ── Owner dashboard (callers MUST have passed requireOwnerShop) ──────────────
