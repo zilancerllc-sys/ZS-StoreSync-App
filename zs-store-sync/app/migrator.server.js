@@ -110,6 +110,8 @@ import {
 import { remapReferenceList, isShopGid, typeStats, stockItemAllowed } from "./lib/reference-remap.js";
 import { keepGoodMetafields, metafieldErrorIndexes, mentionsMetafields } from "./lib/metafield-errors.js";
 import { missingAddresses, defaultAddressIndex } from "./lib/address-diff.js";
+import { renamedCopyKey } from "./lib/file-renamed-copy.js";
+import { accountItemPool, accountItemInput, takeAccountItem } from "./lib/menu-account-items.js";
 import { automaticDiscountDecision } from "./lib/discount-dedupe.js";
 import { sameDraftLines } from "./lib/draft-match.js";
 import { isSalesChannelPublication } from "./lib/publication-filter.js";
@@ -2398,7 +2400,9 @@ async function createDeferredMetaobject(ctx, entry, refs, state) {
     onLog(`↪︎ Skipped (quota reached, not created): ${entry.label}`);
     return "skipped";
   }
-  const fields = [...entry.fields];
+  // entry.fields can already hold the partly resolved value of a list
+  // reference field; the full value replaces it (a key sent twice is rejected)
+  const fields = entry.fields.filter((f) => !refs.some((r) => r.key === f.key));
   for (const r of refs) {
     const { value, unresolved } = await remapReferenceValue(ctx, r.type, r.value);
     if (value) fields.push({ key: r.key, value });
@@ -2770,12 +2774,13 @@ const Q_FILES_USED_IN_PRODUCTS = `#graphql
   }`;
 
 // media of the products a narrowed run copies (product media ids are the
-// same gids as their Files entries)
+// same gids as their Files entries). A product holds at most 250 media, so
+// one page covers all of it; 3 products a page keeps the query cost low.
 const Q_FILTERED_PRODUCT_MEDIA = `#graphql
   query FilteredProductMedia($query: String, $cursor: String) {
-    products(first: 10, after: $cursor, query: $query) {
+    products(first: 3, after: $cursor, query: $query) {
       pageInfo { hasNextPage endCursor }
-      edges { node { media(first: 50) { nodes { id } } } }
+      edges { node { media(first: 250) { nodes { id } } } }
     }
   }`;
 
@@ -2844,6 +2849,13 @@ async function migrateFiles(ctx) {
       if (!sameNameDifferentFile(ctx._fileMeta?.get(key), contentType, f.originalFileSize ?? null)) {
         counters.skipped++;
         onLog(`↪︎ Skipped (exists): ${key}`);
+        continue;
+      }
+      // copied by an earlier run under the name Shopify gave it
+      const copy = renamedCopyKey(key, ctx._fileMeta, contentType, f.originalFileSize ?? null);
+      if (copy) {
+        counters.skipped++;
+        onLog(`↪︎ Skipped (exists as ${copy}): ${key}`);
         continue;
       }
       onLog(`  ⚠ ${key}: a different file with this name is already here — uploading this one too (Shopify gives it a new name).`);
@@ -3859,8 +3871,13 @@ async function migrateCustomers(ctx) {
         const byMail = await gql(target, Q_TARGET_CUSTOMER_STATE_BY_EMAIL, { identifier: { emailAddress: String(c.email).trim() } });
         existing = byMail?.customerByIdentifier || null;
       }
-    } catch {
-      /* ignore lookup errors, attempt create */
+    } catch (err) {
+      // unknown whether this customer is here: a create could duplicate one
+      // (no email/phone), and a sync would skip one it should update
+      counters.failed++;
+      onLog(`✕ ${customerRef(c)} — couldn't check whether this customer is already here — ${String(err.message).slice(0, 100)}`);
+      await sleep(200);
+      continue;
     }
     let mf = [];
     try {
@@ -4983,6 +5000,17 @@ async function migrateBlogPosts(ctx) {
     if (!targetBlogId && ctx.dryRun) {
       blogWouldBeCreated = true;
       onLog(`• Would create blog: ${blog.title}`);
+    } else if (!targetBlogId && !ctx.canCreate()) {
+      // no posts can be created (quota): an empty blog isn't made either
+      let n = 0;
+      try {
+        n = (await fetchAllArticles(source, blog.id)).length;
+      } catch {
+        n = 0;
+      }
+      counters.skipped += Math.max(1, n);
+      onLog(`↪︎ Skipped (quota reached, not created): blog ${blog.title}${n ? ` and its ${n} article(s)` : ""}`);
+      continue;
     } else if (!targetBlogId) {
       try {
         const { id: createdId, errs: berrs } = await writeBlog(
@@ -5311,12 +5339,18 @@ function relativizeUrl(url) {
 
 // Links to customer account pages (Orders, Profile) point at the source
 // store's own account pages by id; the target has its own and Shopify
-// rejects any other. Such links are dropped rather than failing the menu.
-async function mapMenuItems(ctx, items) {
+// rejects any other. Such links are dropped rather than failing the menu,
+// unless `acct` (a sync: this store's own account links in the menu being
+// replaced, lib/menu-account-items.js) has the same link.
+async function mapMenuItems(ctx, items, acct = null) {
   const out = [];
   for (const i of items || []) {
-    if (i.type === "CUSTOMER_ACCOUNT_PAGE") continue;
-    const node = await mapMenuItem(ctx, i);
+    if (i.type === "CUSTOMER_ACCOUNT_PAGE") {
+      const own = takeAccountItem(acct, i);
+      if (own) out.push(own);
+      continue;
+    }
+    const node = await mapMenuItem(ctx, i, acct);
     if (node) out.push(node);
   }
   return out;
@@ -5344,7 +5378,7 @@ async function targetBlogIdForMenu(ctx, url) {
   return ctx._menuBlogs.get(decodeURIComponent(handle)) || null;
 }
 
-async function mapMenuItem(ctx, item) {
+async function mapMenuItem(ctx, item, acct = null) {
   // Point the link at this store's own product/collection/page/blog/article/
   // metaobject when it is here, so it keeps working if the handle changes.
   let resourceId = null;
@@ -5377,7 +5411,7 @@ async function mapMenuItem(ctx, item) {
     node.url = isResource ? relativizeUrl(item.url) : item.url || "/";
   }
   if (item.items?.length) {
-    node.items = await mapMenuItems(ctx, item.items);
+    node.items = await mapMenuItems(ctx, item.items, acct);
   }
   return node;
 }
@@ -5424,11 +5458,23 @@ async function migrateMenus(ctx) {
       }
       if (ctx.backup) await ctx.backup.menu(existingMenuId, m.title);
       try {
+        // this store's own account links (Orders, Profile) in the menu being
+        // replaced: kept, since the source's can't be sent here
+        let acct = [];
+        try {
+          const cur = await gql(target, Q_BACKUP_MENU, { id: existingMenuId });
+          acct = accountItemPool(cur?.menu?.items);
+        } catch (err) {
+          onLog(`  ⚠ ${m.title}: couldn't read this store's account links — ${String(err.message).slice(0, 100)}`);
+        }
+        const items = await mapMenuItems(ctx, m.items, acct);
+        // ones the source menu doesn't have go at the end
+        for (const left of acct) items.push(accountItemInput(left));
         const data = await gql(target, M_MENU_UPDATE, {
           id: existingMenuId,
           title: m.title,
           handle: m.handle,
-          items: await mapMenuItems(ctx, m.items),
+          items,
         });
         const errs = data?.menuUpdate?.userErrors;
         if (errs?.length) {
@@ -6951,6 +6997,24 @@ async function waitForTheme(ctx, themeId) {
   return "slow";
 }
 
+const M_THEME_DELETE = `#graphql
+  mutation ThemeDelete($id: ID!) {
+    themeDelete(id: $id) {
+      deletedThemeId
+      userErrors { field message }
+    }
+  }`;
+
+// true when the theme is gone
+async function deleteTheme(ctx, themeId) {
+  try {
+    const d = await gql(ctx.target, M_THEME_DELETE, { id: themeId });
+    return !d?.themeDelete?.userErrors?.length && !!d?.themeDelete?.deletedThemeId;
+  } catch {
+    return false;
+  }
+}
+
 async function upsertThemeFiles(ctx, themeId, files) {
   let written = 0;
   for (const batch of chunk(files, THEME_LIMITS.upsertBatch)) {
@@ -7041,13 +7105,26 @@ async function migrateTheme(ctx) {
       if (errs.length) throw new Error(errText(errs));
       newTheme = d?.themeDuplicate?.newTheme;
       if (!newTheme?.id) throw new Error("Shopify didn't return the new theme");
+      let written;
+      try {
+        await waitForTheme(ctx, newTheme.id);
+        written = await upsertThemeFiles(
+          ctx,
+          newTheme.id,
+          prepared.map((f) => ({ filename: f.name, body: { type: "BASE64", value: f.data.toString("base64") } })),
+        );
+      } catch (err) {
+        // theme files can't be written yet (write_themes approval): the
+        // untouched copy is removed and not billed, so "Nothing was changed"
+        // holds and each retry doesn't leave another copy behind
+        if (isThemeApprovalError(err.message) && (await deleteTheme(ctx, newTheme.id))) throw err;
+        consume(newTheme.id); // left on the store: Undo removes it
+        if (isThemeApprovalError(err.message)) {
+          onLog(`  ⚠ An unpublished copy ${newTheme.name} was left in Online Store › Themes — Undo removes it.`);
+        }
+        throw err;
+      }
       consume(newTheme.id);
-      await waitForTheme(ctx, newTheme.id);
-      const written = await upsertThemeFiles(
-        ctx,
-        newTheme.id,
-        prepared.map((f) => ({ filename: f.name, body: { type: "BASE64", value: f.data.toString("base64") } })),
-      );
       counters.created++;
       onLog(`✓ Theme: ${newTheme.name} — a copy of this store's ${same.name} with your ${written} customized templates and settings. It's unpublished: preview it in Online Store › Themes.`);
     } else {
