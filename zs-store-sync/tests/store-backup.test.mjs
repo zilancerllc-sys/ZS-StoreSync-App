@@ -180,3 +180,25 @@ test("packing, file names and keys", () => {
   assert.equal(versionKey("Shop.myshopify.com", P, "ab".repeat(32)), `shops/shop.myshopify.com/v/1/${"ab".repeat(12)}.json.gz`);
   assert.match(imageKey("s", "f".repeat(64), "a b?.jpg"), /^shops\/s\/img\/f{32}\/a-b-.jpg$/);
 });
+
+test("diff shows a changed variant metafield under the variant's name", () => {
+  const base = { title: "T", handle: "t", variants: [{ title: "Small", sku: "A", price: "1.00", selectedOptions: [{ name: "Size", value: "Small" }], metafields: [{ namespace: "ztv", key: "k1", value: "a" }] }] };
+  const changed = JSON.parse(JSON.stringify(base));
+  changed.variants[0].metafields[0].value = "b";
+  const rows = diffSnapshots(base, changed);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].field, "Small: Metafields");
+  assert.match(rows[0].after, /ztv\.k1/);
+  assert.deepEqual(changedFields(base, changed), ["Metafields"]);
+});
+
+test("diff of 300 identical variants is empty, and a late variant's price shows", () => {
+  const mk = (n, price) => ({ title: `V${n}`, sku: `S${n}`, price, selectedOptions: [{ name: "N", value: String(n) }], metafields: [] });
+  const a = { title: "T", handle: "t", variants: Array.from({ length: 300 }, (_, i) => mk(i + 1, "1.00")) };
+  const b = JSON.parse(JSON.stringify(a));
+  assert.deepEqual(diffSnapshots(a, b), []);
+  b.variants[279].price = "9.99";
+  const rows = diffSnapshots(a, b);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].field, "V280: Price");
+});

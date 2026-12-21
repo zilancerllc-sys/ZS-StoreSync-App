@@ -386,6 +386,10 @@ export function diffSnapshots(from, to) {
     add(`${label}Barcode`, o.barcode, v.barcode);
     add(`${label}Cost`, o.inventoryItem?.cost, v.inventoryItem?.cost);
     add(`${label}Weight`, o.inventoryItem?.weight ? `${o.inventoryItem.weight.value} ${o.inventoryItem.weight.unit}` : "", v.inventoryItem?.weight ? `${v.inventoryItem.weight.value} ${v.inventoryItem.weight.unit}` : "");
+    const vfm = new Set(mfText(o.metafields));
+    const vtm = new Set(mfText(v.metafields));
+    const vChanged = [...new Set([...vfm, ...vtm].filter((x) => !(vfm.has(x) && vtm.has(x))).map((x) => x.split("=")[0]))];
+    if (vChanged.length) rows.push({ field: `${label}Metafields`, before: "", after: short(vChanged.join(", ")) });
   }
   for (const [k, o] of fv) {
     if (!tv.has(k)) rows.push({ field: "Variant", before: `${o.title} (${o.sku || "no SKU"}, ${o.price})`, after: "" });

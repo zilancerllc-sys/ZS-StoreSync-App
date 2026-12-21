@@ -476,7 +476,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       for (let i = 0; i < gone.length; i += 500) {
         await db.backupProduct.updateMany({
           where: { shop, productGid: { in: gone.slice(i, i + 500) }, deletedAt: null },
-          data: { deletedAt: startedAt, deletedVia: "check" },
+          data: { deletedAt: startedAt, deletedVia: "check", restoredAt: null, restoredAs: null },
         });
       }
       stats.deletedFound = gone.length;
@@ -582,7 +582,7 @@ export async function recordDeletion(shop, numericId) {
   await db.productDeletion.create({ data: { shop, productGid: gid } });
   await db.backupProduct.updateMany({
     where: { shop, productGid: gid, deletedAt: null },
-    data: { deletedAt: new Date(), deletedVia: "webhook" },
+    data: { deletedAt: new Date(), deletedVia: "webhook", restoredAt: null, restoredAs: null },
   });
   const since = new Date(Date.now() - DELETE_ALERT.windowMinutes * 60 * 1000);
   const recentDeletes = await db.productDeletion.count({ where: { shop, deletedAt: { gte: since } } });
@@ -968,14 +968,17 @@ async function restoreOne(admin, shop, item, ctx) {
           db.backupProduct.deleteMany({ where: { shop, productGid: newId } }),
           db.backupProduct.update({
             where: { id: bp.id },
-            data: { productGid: newId, deletedAt: null, deletedVia: null, restoredAt: new Date(), restoredAs: newId },
+            data: { productGid: newId, title: snap.title, handle: snap.handle, deletedAt: null, deletedVia: null, restoredAt: new Date(), restoredAs: newId },
           }),
         ]);
       } else {
-        await db.backupProduct.update({ where: { id: bp.id }, data: { deletedAt: null, deletedVia: null, restoredAt: new Date() } });
+        await db.backupProduct.update({
+          where: { id: bp.id },
+          data: { title: snap.title, handle: snap.handle, deletedAt: null, deletedVia: null, restoredAt: new Date() },
+        });
       }
       const note = [fallbackNote(skip), ...notes, stockNote].filter(Boolean).join("; ");
-      return { status: "restored", note, newId };
+      return { status: "restored", note, newId, title: snap.title };
     }
     lastErr = errs(ue) || "Shopify returned no product";
   }
@@ -1061,7 +1064,7 @@ export async function runRestore(id, { claimed = false } = {}) {
       where: { shop, productGid: { in: [items[i].productGid, r.newId].filter(Boolean) } },
       select: { title: true },
     });
-    log.push({ t: bp?.title || items[i].productGid, s: r.status, m: r.error || r.note || "" });
+    log.push({ t: r.title || bp?.title || items[i].productGid, s: r.status, m: r.error || r.note || "" });
     if (counts.done % 5 === 0 || counts.done === items.length) {
       await db.backupRestore.update({ where: { id }, data: { ...counts, logJson: JSON.stringify(log.slice(-500)) } });
     }
