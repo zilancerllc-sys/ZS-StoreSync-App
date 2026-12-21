@@ -1,5 +1,6 @@
 import db from "./db.server";
 import { paidFeaturesToTurnOff } from "./lib/plan-features.js";
+import { effectivePlan } from "./lib/plan-state.js";
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  ZS Store Sync & Backup — Per-type plan limits, overage & usage tracking
@@ -241,8 +242,11 @@ export async function getUsage(shop) {
     sub.lockedUntil &&
     Date.now() >= new Date(sub.lockedUntil).getTime()
   ) {
-    sub = await db.subscription.update({
-      where: { shop },
+    // Conditional on the row we read: if a webhook set a new plan (or another
+    // machine already applied the change) meanwhile, this matches nothing and
+    // we re-read the truth instead of overwriting it.
+    const applied = await db.subscription.updateMany({
+      where: { shop, pendingPlan: sub.pendingPlan, lockedUntil: sub.lockedUntil },
       data: {
         plan: sub.pendingPlan,
         pendingPlan: null,
@@ -250,23 +254,27 @@ export async function getUsage(shop) {
         ...(sub.pendingPlan === "free" ? { shopifyChargeId: null } : {}),
       },
     });
-    await turnOffPaidFeatures(shop, sub.plan);
+    sub = (await db.subscription.findUnique({ where: { shop } })) || sub;
+    if (applied.count === 1) await turnOffPaidFeatures(shop, sub.plan);
   }
 
-  // roll the 30-day window if it has elapsed
+  // roll the 30-day window if it has elapsed — conditional on the
+  // periodStart we read, so two machines can't both reset it (the second
+  // reset would wipe usage recorded after the first).
   const now = Date.now();
   if (now - new Date(sub.periodStart).getTime() >= PERIOD_MS) {
-    sub = await db.subscription.update({
-      where: { shop },
+    await db.subscription.updateMany({
+      where: { shop, periodStart: sub.periodStart },
       data: { monthlyUsed: 0, usageJson: "{}", periodStart: new Date() },
     });
+    sub = (await db.subscription.findUnique({ where: { shop } })) || sub;
   }
 
   const usage = parseUsage(sub.usageJson);
   // A FROZEN subscription (Shopify could not collect payment) gets the free
   // features until Shopify reactivates it; the ACTIVE webhook sets "active".
   const frozen = sub.status === "frozen";
-  const plan = isCompShop(shop) ? "pro" : frozen ? "free" : sub.plan;
+  const plan = effectivePlan(sub, { comp: isCompShop(shop) });
   const limits = PLAN_LIMITS[plan] || PLAN_LIMITS.free;
 
   // remaining per type
@@ -309,23 +317,34 @@ export async function schedulePlanChange(shop, pendingPlan, effectiveAt = null) 
 // consumedByType: { products: 5, collections: 3, ... }
 export async function consumeQuota(shop, consumedByType) {
   if (!consumedByType || typeof consumedByType !== "object") return;
-  const sub = await db.subscription.findUnique({ where: { shop } });
-  if (!sub) return;
-
-  const usage = parseUsage(sub.usageJson);
+  const add = {};
   let total = 0;
   for (const [type, count] of Object.entries(consumedByType)) {
     if (!count || count <= 0) continue;
-    usage[type] = (usage[type] || 0) + count;
+    add[type] = (add[type] || 0) + count;
     total += count;
   }
+  if (!total) return;
 
-  await db.subscription.update({
-    where: { shop },
-    data: {
-      usageJson: JSON.stringify(usage),
-      monthlyUsed: { increment: total },
-    },
+  // Read-modify-write of usageJson under a row lock: two runs finishing
+  // together (on two machines) would otherwise each write their own total and
+  // one run's items would drop out of the count.
+  await db.$transaction(async (tx) => {
+    const locked = await tx.$queryRaw`SELECT 1 FROM "Subscription" WHERE "shop" = ${shop} FOR UPDATE`;
+    if (!locked?.length) return;
+    const sub = await tx.subscription.findUnique({ where: { shop } });
+    if (!sub) return;
+    const usage = parseUsage(sub.usageJson);
+    for (const [type, count] of Object.entries(add)) {
+      usage[type] = (usage[type] || 0) + count;
+    }
+    await tx.subscription.update({
+      where: { shop },
+      data: {
+        usageJson: JSON.stringify(usage),
+        monthlyUsed: { increment: total },
+      },
+    });
   });
 }
 

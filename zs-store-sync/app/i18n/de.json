@@ -1001,5 +1001,7 @@
   "Weight": "Gewicht",
   "First backup": "Erstes Backup",
   "This saved copy could not be read. Try another version.": "Diese gespeicherte Kopie konnte nicht gelesen werden. Versuchen Sie eine andere Version.",
-  "Store → Store · Backup & one-click restore": "Shop → Shop · Backup & Wiederherstellung per Klick"
+  "Store → Store · Backup & one-click restore": "Shop → Shop · Backup & Wiederherstellung per Klick",
+  "Keep {plan}": "{plan} behalten",
+  "Cancel subscription": "Abo kündigen"
 }

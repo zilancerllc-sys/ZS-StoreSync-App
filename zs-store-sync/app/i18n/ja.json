@@ -1001,5 +1001,7 @@
   "Weight": "重量",
   "First backup": "最初のバックアップ",
   "This saved copy could not be read. Try another version.": "この保存コピーを読み込めませんでした。別のバージョンをお試しください。",
-  "Store → Store · Backup & one-click restore": "ストア → ストア · バックアップとワンクリック復元"
+  "Store → Store · Backup & one-click restore": "ストア → ストア · バックアップとワンクリック復元",
+  "Keep {plan}": "{plan}を継続",
+  "Cancel subscription": "サブスクリプションを解約"
 }
