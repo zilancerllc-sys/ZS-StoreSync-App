@@ -940,8 +940,12 @@ async function restoreOne(admin, shop, item, ctx) {
   for (const m of snap.media || []) {
     if (m.type === "IMAGE" && m.key && !existing?.mediaIds?.has(m.id)) urls.set(m.id, await store.signedUrl(m.key));
   }
-  const stock = !existing && ctx.restoreStock ? (await ctx.stockSheet(bp))?.[item.productGid] || null : null;
-  const stockNote = !existing && ctx.restoreStock && !stock ? "no stock levels saved for this product, stock left at 0" : "";
+  // The product is gone, so its variants are created again (also when another
+  // product's URL is overwritten): give them the saved stock. Variants that
+  // already exist keep their live stock (productSetInput sets new ones only).
+  const recreated = !live;
+  const stock = recreated && ctx.restoreStock ? (await ctx.stockSheet(bp))?.[item.productGid] || null : null;
+  const stockNote = recreated && ctx.restoreStock && !stock ? "no stock levels saved for this product, stock left at 0" : "";
 
   let lastErr = "";
   for (const skip of RESTORE_FALLBACKS) {
@@ -1007,7 +1011,14 @@ export async function runRestore(id, { claimed = false } = {}) {
   if (!job || job.status !== "running") return;
   const shop = job.shop;
   const items = JSON.parse(job.itemsJson);
-  const log = [];
+  // a restore taken over after a restart keeps the log of the items already done
+  const log = (() => {
+    try {
+      return JSON.parse(job.logJson || "[]");
+    } catch {
+      return [];
+    }
+  })();
   const admin = adminFor(shop);
   let sheets;
   const sheetCache = new Map();
