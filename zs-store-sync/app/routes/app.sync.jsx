@@ -28,6 +28,7 @@ import { setInstantSync } from "../instant-sync.server";
 import { StopRunButton } from "../components/StopRunButton";
 import { productFilterFromForm } from "../lib/product-filter";
 import { tStatus } from "../lib/status-text.js";
+import { pickedForSource, frequencyForSchedule } from "../lib/sync-schedule-ui.js";
 import {
   Zap,
   Loader2,
@@ -395,7 +396,11 @@ export default function Sync() {
   jobFetcherRef.current = jobFetcher;
   const revalidator = useRevalidator();
   const [src, setSrc] = useState(connections[0]?.sourceShop || "");
-  const [picked, setPicked] = useState(["products"]);
+  // A source with a schedule starts from the schedule's own data types, so
+  // "Update schedule" (which sends these) doesn't silently narrow it.
+  const [picked, setPicked] = useState(() =>
+    pickedForSource(schedules, connections[0]?.sourceShop || "", allowedTypes),
+  );
   const [activeJobId, setActiveJobId] = useState(null);
   const data = fetcher.data;
 
@@ -458,7 +463,10 @@ export default function Sync() {
                   <select
                     className="zs-select" name="sourceShop"
                     aria-label={t("Source store")}
-                    value={src} onChange={(e) => setSrc(e.target.value)}
+                    value={src} onChange={(e) => {
+                      setSrc(e.target.value);
+                      setPicked(pickedForSource(schedules, e.target.value, allowedTypes));
+                    }}
                   >
                     {connections.map((c) => (
                       <option key={c.sourceShop} value={c.sourceShop}>{c.sourceShop}</option>
@@ -552,10 +560,10 @@ export default function Sync() {
               <OrphanSchedules items={orphanSchedules} />
             )}
             {connections.length > 0 && (
-              <InstantSyncCard key={src} src={src} canUse={canSchedule} on={instantSources.includes(src)} />
+              <InstantSyncCard key={`i-${src}`} src={src} canUse={canSchedule} on={instantSources.includes(src)} />
             )}
             <AutoSyncCard
-              key={src}
+              key={`a-${src}`}
               src={src}
               picked={picked}
               connections={connections}
@@ -669,7 +677,7 @@ function AutoSyncCard({
   const existing = schedules.find((s) => s.sourceShop === src) || null;
 
   const [frequency, setFrequency] = useState(
-    existing?.frequency || allowedFrequencies[0] || "daily",
+    frequencyForSchedule(existing, allowedFrequencies),
   );
   const [hourUtc, setHourUtc] = useState(existing?.hourUtc ?? 3);
   const [dayOfWeek, setDayOfWeek] = useState(existing?.dayOfWeek ?? 1);
@@ -678,7 +686,7 @@ function AutoSyncCard({
 
   // Switching source store swaps which schedule is being edited.
   useEffect(() => {
-    setFrequency(existing?.frequency || allowedFrequencies[0] || "daily");
+    setFrequency(frequencyForSchedule(existing, allowedFrequencies));
     setHourUtc(existing?.hourUtc ?? 3);
     setDayOfWeek(existing?.dayOfWeek ?? 1);
     setNotify(existing?.notify ?? true);
