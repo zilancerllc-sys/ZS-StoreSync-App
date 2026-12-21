@@ -108,6 +108,11 @@ import {
   translationsToRegister,
 } from "./lib/translation-match.js";
 import { remapReferenceList, isShopGid, typeStats, stockItemAllowed } from "./lib/reference-remap.js";
+import { keepGoodMetafields, metafieldErrorIndexes, mentionsMetafields } from "./lib/metafield-errors.js";
+import { missingAddresses, defaultAddressIndex } from "./lib/address-diff.js";
+import { automaticDiscountDecision } from "./lib/discount-dedupe.js";
+import { isSalesChannelPublication } from "./lib/publication-filter.js";
+import { updateIsBilled } from "./lib/sync-billing.js";
 
 // Namespaces (metafields) and types (metaobjects) that Shopify or another app
 // owns. They already exist on every store and creating them is always refused
@@ -232,6 +237,78 @@ function qv(value) {
   return `"${String(value).replace(/[\\"]/g, "\\$&")}"`;
 }
 
+// A create/update whose input carries `metafields`: one metafield this store
+// won't take rejects the whole write. Retry without only the offending ones
+// (named by index in userErrors, lib/metafield-errors.js); if they can't be
+// pinned down, or the retry still fails, send it once more with no metafields.
+//   send(input) → Promise<{ data, errs }>
+//   skip(errs)  → true when the errors are about something else (no retry)
+// → { data, errs, input } of the last attempt
+async function sendDroppingBadMetafields(ctx, label, input, send, { skip } = {}) {
+  let r = await send(input);
+  if (!r.errs?.length || !input.metafields?.length || skip?.(r.errs)) return { ...r, input };
+  ctx.onLog(`  ⚠ ${label}: metafields rejected — ${errText(r.errs)}`);
+  const kept = keepGoodMetafields(input.metafields, r.errs);
+  if (kept?.length) {
+    const next = { ...input, metafields: kept };
+    r = await send(next);
+    if (!r.errs?.length) {
+      ctx.onLog(`  ⚠ ${label}: ${input.metafields.length - kept.length} metafield(s) left out, the other ${kept.length} copied`);
+      return { ...r, input: next };
+    }
+  }
+  const { metafields, ...noMf } = input;
+  void metafields;
+  r = await send(noMf);
+  if (!r.errs?.length) ctx.onLog(`  ⚠ ${label}: copied without its metafields`);
+  return { ...r, input: noMf };
+}
+
+// metafieldsSet is atomic: one bad entry in a batch discards the whole batch.
+// Entries the userErrors point at (by index) are dropped and the rest resent;
+// errors that can't be pinned to an entry fall back to one entry per call.
+//   list: MetafieldsSetInput[] (extra keys stripped by `shape`)
+// → { written: [{ m, id }], failed: [{ m, message }] }
+async function metafieldsSetDroppingBad(ctx, mutation, list, shape = (m) => m) {
+  const written = [];
+  const failed = [];
+  const sendList = async (items) => {
+    const d = await gql(ctx.target, mutation, { metafields: items.map(shape) });
+    return { errs: d?.metafieldsSet?.userErrors || [], set: d?.metafieldsSet?.metafields || [] };
+  };
+  const take = (items, set) => {
+    const ids = new Map(set.map((x) => [`${x.namespace}.${x.key}.${x.owner?.id || ""}`, x.id]));
+    const byKey = new Map(set.map((x) => [`${x.namespace}.${x.key}`, x.id]));
+    for (const m of items) {
+      written.push({ m, id: ids.get(`${m.namespace}.${m.key}.${m.ownerId}`) || byKey.get(`${m.namespace}.${m.key}`) || null });
+    }
+  };
+  let rest = list;
+  for (let round = 0; round < 3 && rest.length; round++) {
+    const { errs, set } = await sendList(rest);
+    if (!errs.length) {
+      take(rest, set);
+      return { written, failed };
+    }
+    const { indexes, located } = metafieldErrorIndexes(errs);
+    if (!located || [...indexes].some((i) => i >= rest.length)) break;
+    const msg = (i) => errText(errs.filter((e) => metafieldErrorIndexes([e]).indexes.has(i)));
+    for (const i of indexes) failed.push({ m: rest[i], message: msg(i) });
+    rest = rest.filter((_, i) => !indexes.has(i));
+  }
+  // errors not tied to one entry, or still failing: one at a time
+  for (const m of rest) {
+    try {
+      const { errs, set } = await sendList([m]);
+      if (errs.length) failed.push({ m, message: errText(errs) });
+      else take([m], set);
+    } catch (err) {
+      failed.push({ m, message: String(err.message).slice(0, 100) });
+    }
+  }
+  return { written, failed };
+}
+
 // ── Generic paginated fetch over a connection ────────────────────────────────
 export { gql, sleep, fetchAll, errText, qv, metafieldsInput, mapGid, findOnTarget, isReservedNamespace };
 
@@ -258,9 +335,20 @@ async function fetchAll(admin, query, rootKey, variables = {}, onPage) {
 //  write_publications scope; without it we log once and carry on unpublished.
 // ═════════════════════════════════════════════════════════════════════════════
 const Q_PUBLICATIONS = `#graphql
-  query Publications {
-    publications(first: 50) { edges { node { id name } } }
+  query Publications($cursor: String) {
+    publications(first: 100, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      edges { node { id name catalog { __typename } } }
+    }
   }`;
+
+// This store's sales-channel publications, every page. Market and B2B catalog
+// publications are left out: they are not channels, and mirroring must never
+// unpublish a product from a market or a company's catalog.
+async function salesChannelPublications(ctx) {
+  const all = await fetchAll(ctx.target, Q_PUBLICATIONS, "publications");
+  return all.filter(isSalesChannelPublication);
+}
 
 const M_PUBLISHABLE_PUBLISH = `#graphql
   mutation Publish($id: ID!, $input: [PublicationInput!]!) {
@@ -273,10 +361,7 @@ async function getOnlineStorePublicationId(ctx) {
   if (ctx._onlineStorePub !== undefined) return ctx._onlineStorePub;
   ctx._onlineStorePub = null;
   try {
-    const d = await gql(ctx.target, Q_PUBLICATIONS);
-    const pub = (d?.publications?.edges || [])
-      .map((e) => e.node)
-      .find((n) => n.name === "Online Store");
+    const pub = (await salesChannelPublications(ctx)).find((n) => n.name === "Online Store");
     ctx._onlineStorePub = pub?.id || null;
   } catch {
     /* scope not granted — handled below */
@@ -292,8 +377,8 @@ async function getOnlineStorePublicationId(ctx) {
 const Q_SOURCE_CHANNELS = `#graphql
   query SourceChannels($id: ID!) {
     node(id: $id) {
-      ... on Product { resourcePublications(first: 50, onlyPublished: true) { nodes { publication { name } } } }
-      ... on Collection { resourcePublications(first: 50, onlyPublished: true) { nodes { publication { name } } } }
+      ... on Product { resourcePublications(first: 250, onlyPublished: true) { nodes { publication { name } } } }
+      ... on Collection { resourcePublications(first: 250, onlyPublished: true) { nodes { publication { name } } } }
     }
   }`;
 
@@ -308,8 +393,7 @@ async function targetPublications(ctx) {
   if (ctx._targetPubs !== undefined) return ctx._targetPubs;
   ctx._targetPubs = null;
   try {
-    const d = await gql(ctx.target, Q_PUBLICATIONS);
-    ctx._targetPubs = (d?.publications?.edges || []).map((e) => e.node);
+    ctx._targetPubs = await salesChannelPublications(ctx);
   } catch {
     /* scope not granted: fall back to the Online Store only */
   }
@@ -769,12 +853,13 @@ async function bulkCreateVariants(ctx, productId, inputs, firstStrategy) {
   const errs = [];
   const batches = chunk(inputs.slice(0, MAX_VARIANTS), VARIANT_BATCH);
   for (let i = 0; i < batches.length; i++) {
-    const d = await gql(ctx.target, M_VARIANTS_BULK_CREATE, {
-      productId,
-      variants: batches[i],
-      strategy: i === 0 ? firstStrategy : "DEFAULT",
-    });
-    errs.push(...(d?.productVariantsBulkCreate?.userErrors || []));
+    const strategy = i === 0 ? firstStrategy : "DEFAULT";
+    errs.push(
+      ...(await variantsWithoutBadMetafields(ctx, batches[i], async (variants) => {
+        const d = await gql(ctx.target, M_VARIANTS_BULK_CREATE, { productId, variants, strategy });
+        return d?.productVariantsBulkCreate?.userErrors || [];
+      })),
+    );
     if (batches.length > 1) await sleep(300);
   }
   return errs;
@@ -783,10 +868,30 @@ async function bulkCreateVariants(ctx, productId, inputs, firstStrategy) {
 async function bulkUpdateVariants(ctx, productId, inputs) {
   const errs = [];
   for (const batch of chunk(inputs, VARIANT_BATCH)) {
-    const d = await gql(ctx.target, M_VARIANTS_BULK_UPDATE, { productId, variants: batch });
-    errs.push(...(d?.productVariantsBulkUpdate?.userErrors || []));
+    errs.push(
+      ...(await variantsWithoutBadMetafields(ctx, batch, async (variants) => {
+        const d = await gql(ctx.target, M_VARIANTS_BULK_UPDATE, { productId, variants });
+        return d?.productVariantsBulkUpdate?.userErrors || [];
+      })),
+    );
   }
   return errs;
+}
+
+// A variant batch refused over its metafields (a value that doesn't fit this
+// store's definition, ...) is sent again without the variant metafields, so
+// prices, SKUs and options still land. → the userErrors of the last attempt
+async function variantsWithoutBadMetafields(ctx, batch, send) {
+  const errs = await send(batch);
+  if (!errs.length || !mentionsMetafields(errs) || !batch.some((v) => v.metafields?.length)) return errs;
+  ctx.onLog(`  ⚠ Variant metafields rejected — ${errText(errs)}; variants sent again without them`);
+  return send(
+    batch.map((v) => {
+      const { metafields, ...rest } = v;
+      void metafields;
+      return rest;
+    }),
+  );
 }
 
 // Sync mode variant reconciliation. `productUpdate` cannot touch options or
@@ -1364,19 +1469,13 @@ async function migrateProducts(ctx) {
         channelChanges = await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
       } else {
         try {
-          let upd = await gql(target, M_PRODUCT_UPDATE, { product: input });
-          let uerrs = upd?.productUpdate?.userErrors;
-
           // A single bad metafield (type mismatch with an existing target
           // definition, reserved key, …) rejects the whole mutation. Rather than
-          // lose the product's core fields too, retry once without metafields.
-          if (uerrs?.length && input.metafields?.length) {
-            onLog(`  ⚠ ${p.title}: metafields rejected — ${errText(uerrs)}`);
-            const { metafields, ...noMf } = input;
-            void metafields;
-            upd = await gql(target, M_PRODUCT_UPDATE, { product: noMf });
-            uerrs = upd?.productUpdate?.userErrors;
-          }
+          // lose the product's core fields too, retry without the bad ones.
+          const { errs: uerrs } = await sendDroppingBadMetafields(ctx, p.title, input, async (product) => {
+            const data = await gql(target, M_PRODUCT_UPDATE, { product });
+            return { data, errs: data?.productUpdate?.userErrors };
+          });
 
           if (uerrs?.length) {
             counters.failed++;
@@ -1429,18 +1528,12 @@ async function migrateProducts(ctx) {
 
     try {
       const firstMedia = media.slice(0, MEDIA_BATCH);
-      let data = await gql(target, M_PRODUCT_CREATE, { product, media: firstMedia });
-      let errs = data?.productCreate?.userErrors;
-
       // same degradation as the update path: keep the product, drop the
       // metafields Shopify wouldn't accept
-      if (errs?.length && product.metafields?.length) {
-        onLog(`  ⚠ ${p.title}: metafields rejected — ${errText(errs)}`);
-        const { metafields, ...noMf } = product;
-        void metafields;
-        data = await gql(target, M_PRODUCT_CREATE, { product: noMf, media: firstMedia });
-        errs = data?.productCreate?.userErrors;
-      }
+      const { data, errs } = await sendDroppingBadMetafields(ctx, p.title, product, async (input) => {
+        const d = await gql(target, M_PRODUCT_CREATE, { product: input, media: firstMedia });
+        return { data: d, errs: d?.productCreate?.userErrors };
+      });
 
       if (errs && errs.length) {
         counters.failed++;
@@ -1487,7 +1580,10 @@ async function migrateProducts(ctx) {
         await ctx.mediaLinks.save(knownMedia).catch(() => {});
       }
 
-      // recreate variants with price / SKU / barcode
+      // recreate variants with price / SKU / barcode. productCreate left a
+      // $0.00 placeholder variant: if the real variants don't land, the
+      // product must not go on sale like that (see below).
+      let variantProblem = null;
       if (newProduct?.id && sourceVariants.length) {
         try {
           if (realOptions) {
@@ -1497,37 +1593,44 @@ async function migrateProducts(ctx) {
               await variantInputsFor(ctx, sourceVariants, true),
               "REMOVE_STANDALONE_VARIANT",
             );
-            if (verrs?.length) {
-              onLog(
-                `  ⚠ Variants partial for ${p.title} — ${errText(verrs)}`,
-              );
-            }
+            if (verrs?.length) variantProblem = errText(verrs);
           } else {
             // single default variant: update it in place with price / SKU
             const defaultVariantId = newProduct.variants?.edges?.[0]?.node?.id;
             if (defaultVariantId) {
-              const vdata = await gql(target, M_VARIANTS_BULK_UPDATE, {
-                productId: newProduct.id,
-                variants: [
-                  {
-                    id: defaultVariantId,
-                    ...(await variantInputsFor(ctx, [sourceVariants[0]], false))[0],
-                  },
-                ],
-              });
-              const verrs = vdata?.productVariantsBulkUpdate?.userErrors;
-              if (verrs?.length) {
-                onLog(
-                  `  ⚠ Variant update failed for ${p.title} — ${errText(verrs)}`,
-                );
-              }
+              const verrs = await bulkUpdateVariants(ctx, newProduct.id, [
+                {
+                  id: defaultVariantId,
+                  ...(await variantInputsFor(ctx, [sourceVariants[0]], false))[0],
+                },
+              ]);
+              if (verrs?.length) variantProblem = errText(verrs);
+            } else {
+              variantProblem = "its variant wasn't returned by Shopify";
             }
           }
         } catch (verr) {
-          onLog(
-            `  ⚠ Variants failed for ${p.title} — ${String(verr.message).slice(0, 100)}`,
-          );
+          variantProblem = String(verr.message).slice(0, 100);
         }
+      }
+      if (variantProblem) {
+        // the product exists with a placeholder (or partial) set of variants:
+        // kept as a draft, off every channel, and counted as failed. A sync
+        // run fixes its variants and gives it the source's status again.
+        let drafted = false;
+        try {
+          const dr = await gql(target, M_PRODUCT_UPDATE, { product: { id: newProduct.id, status: "DRAFT" } });
+          drafted = !dr?.productUpdate?.userErrors?.length;
+        } catch {
+          drafted = false;
+        }
+        counters.failed++;
+        ctx.record(newProduct.id); // for Undo (not counted against quota)
+        onLog(
+          `✕ Failed: ${p.title} — its variants couldn't be copied (${variantProblem}). ${drafted ? "Left as a draft on no sales channel" : "Couldn't set it to draft — check it before selling"}; run a sync to finish it.`,
+        );
+        await sleep(200);
+        continue;
       }
 
       // each variant gets its image, as on the source
@@ -1876,16 +1979,11 @@ async function migrateCollections(ctx) {
           collection.sourcesToDelete = await ruleSourceIds(ctx, existingCol.id);
           collection.sourcesToCreate = sources;
         }
-        let upd = await gql(target, M_COLLECTION_UPDATE, { collection });
-        let uerrs = upd?.collectionUpdate?.userErrors;
         // one bad metafield rejects the whole update — keep the rest (as products)
-        if (uerrs?.length && collection.metafields?.length) {
-          onLog(`  ⚠ ${c.title}: metafields rejected — ${errText(uerrs)}`);
-          const { metafields, ...noMf } = collection;
-          void metafields;
-          upd = await gql(target, M_COLLECTION_UPDATE, { collection: noMf });
-          uerrs = upd?.collectionUpdate?.userErrors;
-        }
+        const { errs: uerrs } = await sendDroppingBadMetafields(ctx, c.title, collection, async (input) => {
+          const d = await gql(target, M_COLLECTION_UPDATE, { collection: input });
+          return { data: d, errs: d?.collectionUpdate?.userErrors };
+        });
         if (uerrs?.length) {
           counters.failed++;
           onLog(`✕ Update failed: ${c.title} — ${errText(uerrs)}`);
@@ -1915,15 +2013,10 @@ async function migrateCollections(ctx) {
 
     try {
       const createInput = sources ? { ...input, sources } : input;
-      let data = await gql(target, M_COLLECTION_CREATE, { collection: createInput });
-      let errs = data?.collectionCreate?.userErrors;
-      if (errs?.length && createInput.metafields?.length) {
-        onLog(`  ⚠ ${c.title}: metafields rejected — ${errText(errs)}`);
-        const { metafields, ...noMf } = createInput;
-        void metafields;
-        data = await gql(target, M_COLLECTION_CREATE, { collection: noMf });
-        errs = data?.collectionCreate?.userErrors;
-      }
+      const { data, errs } = await sendDroppingBadMetafields(ctx, c.title, createInput, async (collection) => {
+        const d = await gql(target, M_COLLECTION_CREATE, { collection });
+        return { data: d, errs: d?.collectionCreate?.userErrors };
+      });
       if (errs?.length) {
         counters.failed++;
         onLog(`✕ Failed: ${c.title} — ${errText(errs)}`);
@@ -1994,37 +2087,34 @@ const Q_TARGET_VARIANT_BY_SKU = `#graphql
 const REFERENCE_TYPE_RE = /(^|\.)[a-z0-9_]+_reference$/;
 
 // filename/basename → target file gid, built once per run and kept warm as new
-// files are uploaded (see migrateFiles)
+// files are uploaded (see migrateFiles). A failed read throws and is not
+// cached: an empty index would make the Files step upload everything again,
+// and the next lookup tries the read again.
 async function getTargetFileIndex(ctx) {
   if (ctx._fileIndex) return ctx._fileIndex;
   const idx = new Map();
-  try {
-    const tfiles = await fetchAll(ctx.target, Q_FILES, "files");
-    ctx._fileMeta = ctx._fileMeta || new Map();
-    for (const tf of tfiles) {
-      const { key, contentType } = describeFile(tf);
-      if (key && tf.id) {
-        idx.set(key, tf.id);
-        ctx._fileMeta.set(key, { contentType, size: tf.originalFileSize ?? null });
-      }
+  const meta = new Map();
+  const tfiles = await fetchAll(ctx.target, Q_FILES, "files");
+  for (const tf of tfiles) {
+    const { key, contentType } = describeFile(tf);
+    if (key && tf.id) {
+      idx.set(key, tf.id);
+      meta.set(key, { contentType, size: tf.originalFileSize ?? null });
     }
-  } catch {
-    /* no index — references just won't resolve */
   }
+  ctx._fileMeta = ctx._fileMeta || new Map();
+  for (const [k, v] of meta) ctx._fileMeta.set(k, v);
   ctx._fileIndex = idx;
   return idx;
 }
 
-// handle → target page gid, built once per run and shared with migratePages
+// handle → target page gid, built once per run and shared with migratePages.
+// Like the file index, a failed read throws and is not cached.
 async function getTargetPageIndex(ctx) {
   if (ctx._pageIndex) return ctx._pageIndex;
   const idx = new Map();
-  try {
-    const tpages = await fetchAll(ctx.target, Q_TARGET_PAGES_ALL, "pages");
-    for (const tp of tpages) idx.set(tp.handle, tp.id);
-  } catch {
-    /* no index — page references just won't resolve */
-  }
+  const tpages = await fetchAll(ctx.target, Q_TARGET_PAGES_ALL, "pages");
+  for (const tp of tpages) idx.set(tp.handle, tp.id);
   ctx._pageIndex = idx;
   return idx;
 }
@@ -2313,6 +2403,9 @@ async function retryPendingReferences(ctx) {
 
   // metafields, grouped into metafieldsSet batches of 25
   const sets = [];
+  // store metafields this pass creates count against the "metafields" quota
+  // (the step that runs last is not the one they belong to)
+  let newShopKeys = 0;
   for (const r of pending.filter((x) => x.kind === "metafield")) {
     if (ctx.shouldStop?.()) break;
     // store metafields: the owner is this store itself; a migrate run only
@@ -2321,37 +2414,41 @@ async function retryPendingReferences(ctx) {
     const ownerId = shopRef ? await targetShopId(ctx) : await mapGid(ctx, r.ownerSourceId);
     if (!ownerId) continue;
     const shopKey = `${r.namespace}.${r.key}`;
-    const shopWritable =
-      ctx.mode === "sync" || (ctx._shopKeysNew?.has(shopKey) && (ctx._shopKeysWritten?.has(shopKey) || ctx.canCreate()));
+    const createsShopKey = shopRef && ctx._shopKeysNew?.has(shopKey) && !ctx._shopKeysWritten?.has(shopKey);
+    const shopWritable = createsShopKey
+      ? ctx.quotaLeft("metafields") > newShopKeys
+      : ctx.mode === "sync" || ctx._shopKeysWritten?.has(shopKey);
     if (shopRef ? !shopWritable : !writable(ownerId)) continue;
     const { value, unresolved } = await remapReferenceValue(ctx, r.type, r.value);
     if (!value || unresolved) logMissingReference(ctx, r, state);
     if (!value) continue;
-    sets.push({ ownerId, namespace: r.namespace, key: r.key, type: r.type, value, label: r.label, shopRef });
+    if (createsShopKey) newShopKeys++;
+    sets.push({ ownerId, namespace: r.namespace, key: r.key, type: r.type, value, label: r.label, shopRef, createsShopKey });
   }
   await backupPendingMetafields(ctx, sets);
   // store metafields in their own batches, so a new one can be recorded for Undo
   const batches = [...chunk(sets.filter((m) => !m.shopRef), 25), ...chunk(sets.filter((m) => m.shopRef), 25)];
   for (const batch of batches) {
     try {
-      const d = await gql(ctx.target, M_PENDING_METAFIELDS_SET, {
-        metafields: batch.map(({ label, shopRef, ...m }) => (void label, void shopRef, m)),
-      });
-      const errs = d?.metafieldsSet?.userErrors || [];
-      if (errs.length) {
-        failed += batch.length;
-        ctx.onLog(`  ⚠ References not linked (${batch.map((m) => m.label).slice(0, 3).join(", ")}…) — ${errText(errs)}`);
-      } else {
-        linked += batch.length;
-        if (batch[0]?.shopRef) {
-          const ids = new Map((d?.metafieldsSet?.metafields || []).map((x) => [`${x.namespace}.${x.key}`, x.id]));
-          for (const m of batch) {
-            const k = `${m.namespace}.${m.key}`;
-            // made by this pass (not already written, and recorded, by Store metafields)
-            if (!ctx._shopKeysNew?.has(k) || ctx._shopKeysWritten?.has(k)) continue;
-            const id = ids.get(k);
-            if (id) ctx.record(metafieldUndoGid(id, m.ownerId, m.namespace, m.key)); // for Undo
-          }
+      // metafieldsSet is all-or-nothing: one bad entry no longer costs the
+      // other 24 (only the entries Shopify names are left out)
+      const res = await metafieldsSetDroppingBad(
+        ctx,
+        M_PENDING_METAFIELDS_SET,
+        batch,
+        ({ label, shopRef, createsShopKey, ...m }) => (void label, void shopRef, void createsShopKey, m),
+      );
+      linked += res.written.length;
+      failed += res.failed.length;
+      if (res.failed.length) {
+        ctx.onLog(`  ⚠ References not linked (${res.failed.map((f) => f.m.label).slice(0, 3).join(", ")}…) — ${res.failed[0].message}`);
+      }
+      for (const { m, id } of res.written) {
+        // a store metafield made by this pass (not already written, and
+        // recorded, by Store metafields): billed as a metafield, kept for Undo
+        if (m.createsShopKey) {
+          ctx.consumeAs("metafields", id ? metafieldUndoGid(id, m.ownerId, m.namespace, m.key) : null);
+          ctx._shopKeysWritten?.add(`${m.namespace}.${m.key}`);
         }
       }
     } catch (err) {
@@ -2458,8 +2555,14 @@ async function migratePages(ctx) {
 
   // handle → id map of EXISTING target pages (reliable exact match, unlike the
   // search `query:` filter which can miss on exact handles). Shared with the
-  // reference remapper so it's only fetched once per run.
-  const targetPageMap = await getTargetPageIndex(ctx);
+  // reference remapper so it's only fetched once per run. Unreadable: the step
+  // stops rather than create every page a second time.
+  let targetPageMap;
+  try {
+    targetPageMap = await getTargetPageIndex(ctx);
+  } catch (err) {
+    throw new Error(`couldn't list this store's pages, so none were copied (to avoid duplicates) — ${String(err.message).slice(0, 100)}`);
+  }
 
   for (const pg of pages) {
     if (ctx.stopOnQuota()) {
@@ -2489,18 +2592,10 @@ async function migratePages(ctx) {
       }
       if (ctx.backup) await ctx.backup.page(existingPageId, pg.title, pageBody);
       try {
-        let upd = await gql(target, M_PAGE_UPDATE, {
-          id: existingPageId,
-          page: pageBody,
+        const { errs: uerrs } = await sendDroppingBadMetafields(ctx, pg.title, pageBody, async (page) => {
+          const d = await gql(target, M_PAGE_UPDATE, { id: existingPageId, page });
+          return { data: d, errs: d?.pageUpdate?.userErrors };
         });
-        let uerrs = upd?.pageUpdate?.userErrors;
-        if (uerrs?.length && pageBody.metafields?.length) {
-          onLog(`  ⚠ ${pg.title}: metafields rejected — ${errText(uerrs)}`);
-          const { metafields, ...noMf } = pageBody;
-          void metafields;
-          upd = await gql(target, M_PAGE_UPDATE, { id: existingPageId, page: noMf });
-          uerrs = upd?.pageUpdate?.userErrors;
-        }
         if (uerrs?.length) {
           counters.failed++;
           onLog(`✕ Update failed: ${pg.title} — ${errText(uerrs)}`);
@@ -2524,15 +2619,10 @@ async function migratePages(ctx) {
     }
 
     try {
-      let data = await gql(target, M_PAGE_CREATE, { page: pageBody });
-      let errs = data?.pageCreate?.userErrors;
-      if (errs?.length && pageBody.metafields?.length) {
-        onLog(`  ⚠ ${pg.title}: metafields rejected — ${errText(errs)}`);
-        const { metafields, ...noMf } = pageBody;
-        void metafields;
-        data = await gql(target, M_PAGE_CREATE, { page: noMf });
-        errs = data?.pageCreate?.userErrors;
-      }
+      const { data, errs } = await sendDroppingBadMetafields(ctx, pg.title, pageBody, async (page) => {
+        const d = await gql(target, M_PAGE_CREATE, { page });
+        return { data: d, errs: d?.pageCreate?.userErrors };
+      });
       if (errs?.length) {
         counters.failed++;
         onLog(`✕ Failed: ${pg.title} — ${errText(errs)}`);
@@ -2627,6 +2717,16 @@ const Q_FILES_USED_IN_PRODUCTS = `#graphql
     }
   }`;
 
+// media of the products a narrowed run copies (product media ids are the
+// same gids as their Files entries)
+const Q_FILTERED_PRODUCT_MEDIA = `#graphql
+  query FilteredProductMedia($query: String, $cursor: String) {
+    products(first: 10, after: $cursor, query: $query) {
+      pageInfo { hasNextPage endCursor }
+      edges { node { media(first: 50) { nodes { id } } } }
+    }
+  }`;
+
 // Same name on the target but plainly a different file: another kind of file,
 // or (generic files, whose size is exact bytes) another size.
 function sameNameDifferentFile(meta, contentType, size) {
@@ -2641,10 +2741,18 @@ async function migrateFiles(ctx) {
     onLog(`Fetched ${n} files…`),
   );
   // Only when products are part of this run — otherwise the Files copy is the
-  // only way those images reach this store.
+  // only way those images reach this store. When the products step is
+  // narrowed to some products, only THEIR images are left out: the other
+  // products' images would otherwise never be copied.
   if (ctx.types?.includes("products")) {
     try {
-      const used = new Set((await fetchAll(source, Q_FILES_USED_IN_PRODUCTS, "files")).map((n) => n.id));
+      const used = new Set(
+        ctx.productQuery
+          ? (await fetchAll(source, Q_FILTERED_PRODUCT_MEDIA, "products", { query: ctx.productQuery })).flatMap(
+              (p) => (p.media?.nodes || []).map((m) => m.id),
+            )
+          : (await fetchAll(source, Q_FILES_USED_IN_PRODUCTS, "files")).map((n) => n.id),
+      );
       const before = files.length;
       files = files.filter((f) => !f.id || !used.has(f.id));
       const n = before - files.length;
@@ -2658,8 +2766,14 @@ async function migrateFiles(ctx) {
   }
   onLog(`Total ${files.length} files found. Importing…`);
 
-  // existing target files, so a re-run doesn't duplicate the media library
-  const targetIndex = await getTargetFileIndex(ctx);
+  // existing target files, so a re-run doesn't duplicate the media library.
+  // Unreadable: the step stops rather than upload every file a second time.
+  let targetIndex;
+  try {
+    targetIndex = await getTargetFileIndex(ctx);
+  } catch (err) {
+    throw new Error(`couldn't list this store's files, so none were copied (to avoid duplicates) — ${String(err.message).slice(0, 100)}`);
+  }
   const existingKeys = new Set(targetIndex.keys());
   onLog(`${existingKeys.size} file(s) already on target.`);
 
@@ -2770,6 +2884,11 @@ const Q_SOURCE_METAOBJECT_DEF = `#graphql
     }
   }`;
 
+const Q_TARGET_DEF_FIELDS = `#graphql
+  query TargetDefFields($id: ID!) {
+    metaobjectDefinition(id: $id) { id fieldDefinitions { key } }
+  }`;
+
 const Q_TARGET_METAOBJECT_DEF_BY_TYPE = `#graphql
   query TargetDefByType($type: String!) {
     metaobjectDefinitionByType(type: $type) { id }
@@ -2784,28 +2903,84 @@ const DEF_ID_VALIDATIONS = new Set([
   "metaobject_definition_ids",
 ]);
 
-async function targetDefIdFor(ctx, sourceDefId, seen = new Set()) {
+// A definition still being created further up the chain (a type that
+// references itself, or A → B → A): its id doesn't exist yet. The field
+// pointing at it is added once it does (flushDeferredDefFields).
+const DEF_PENDING = Symbol("definition being created");
+
+async function targetDefIdFor(ctx, sourceDefId, seenArg = null) {
+  const seen = seenArg || new Set();
   ctx._defIdMap = ctx._defIdMap || new Map();
   if (ctx._defIdMap.has(sourceDefId)) return ctx._defIdMap.get(sourceDefId);
-  if (seen.has(sourceDefId)) return null; // self/cyclic reference
+  if (seen.has(sourceDefId)) return DEF_PENDING; // self/cyclic reference
   seen.add(sourceDefId);
 
   let out = null;
   try {
     const s = await gql(ctx.source, Q_SOURCE_METAOBJECT_DEF, { id: sourceDefId });
     const def = s?.metaobjectDefinition;
-    if (def && !isReservedNamespace(def.type)) {
+    if (def) {
       const t = await gql(ctx.target, Q_TARGET_METAOBJECT_DEF_BY_TYPE, {
         type: def.type,
       });
       out = t?.metaobjectDefinitionByType?.id || null;
-      if (!out) out = await createTargetMetaobjectDef(ctx, def, seen);
+      // Shopify's standard types (shopify--…) are used by their id on this
+      // store, never created by an app
+      if (!out && !isReservedNamespace(def.type)) out = await createTargetMetaobjectDef(ctx, def, seen);
     }
   } catch {
     out = null;
   }
   ctx._defIdMap.set(sourceDefId, out);
+  // the outermost call: every definition of the chain exists now, so the
+  // reference fields that had to wait for one can be added
+  if (!seenArg) await flushDeferredDefFields(ctx);
   return out;
+}
+
+const M_METAOBJECT_DEF_UPDATE = `#graphql
+  mutation DefUpdate($id: ID!, $definition: MetaobjectDefinitionUpdateInput!) {
+    metaobjectDefinitionUpdate(id: $id, definition: $definition) {
+      metaobjectDefinition { id }
+      userErrors { field message }
+    }
+  }`;
+
+// Reference fields left out of a definition because the type they point at
+// was still being created: added with metaobjectDefinitionUpdate now that
+// every id exists.
+async function flushDeferredDefFields(ctx) {
+  const list = ctx._deferredDefFields || [];
+  ctx._deferredDefFields = [];
+  for (const { defId, type, fd } of list) {
+    const validations = await remapValidations(ctx, fd.validations, new Set());
+    if (!Array.isArray(validations)) {
+      ctx.onLog(`  ⚠ ${type}.${fd.key} left out — its referenced type couldn't be created on this store`);
+      continue;
+    }
+    try {
+      const d = await gql(ctx.target, M_METAOBJECT_DEF_UPDATE, {
+        id: defId,
+        definition: { fieldDefinitions: [{ create: fieldDefinitionInput(fd, validations) }] },
+      });
+      const e = d?.metaobjectDefinitionUpdate?.userErrors;
+      if (e?.length) ctx.onLog(`  ⚠ ${type}.${fd.key} not added — ${errText(e)}`);
+      else ctx.onLog(`  + ${type}.${fd.key} added (it refers to a type created in this run)`);
+    } catch (err) {
+      ctx.onLog(`  ⚠ ${type}.${fd.key} not added — ${String(err.message).slice(0, 100)}`);
+    }
+  }
+}
+
+function fieldDefinitionInput(fd, validations) {
+  return {
+    key: fd.key,
+    name: fd.name,
+    type: fd.type.name,
+    required: fd.required,
+    ...(fd.description ? { description: fd.description } : {}),
+    ...(validations.length ? { validations } : {}),
+  };
 }
 
 async function remapValidations(ctx, validations, seen) {
@@ -2817,6 +2992,7 @@ async function remapValidations(ctx, validations, seen) {
     }
     if (v.name === "metaobject_definition_id") {
       const id = await targetDefIdFor(ctx, v.value, seen);
+      if (id === DEF_PENDING) return DEF_PENDING;
       if (!id) return null;
       out.push({ name: v.name, value: id });
     } else {
@@ -2829,6 +3005,7 @@ async function remapValidations(ctx, validations, seen) {
       const mapped = [];
       for (const sid of ids || []) {
         const id = await targetDefIdFor(ctx, sid, seen);
+        if (id === DEF_PENDING) return DEF_PENDING;
         if (id) mapped.push(id);
       }
       if (!mapped.length) return null;
@@ -2842,22 +3019,21 @@ async function remapValidations(ctx, validations, seen) {
 // can't be resolved are left out so the rest of the definition still lands.
 async function createTargetMetaobjectDef(ctx, def, seen = new Set()) {
   const fieldDefinitions = [];
+  const deferred = [];
   for (const fd of def.fieldDefinitions || []) {
     const validations = await remapValidations(ctx, fd.validations, seen);
+    if (validations === DEF_PENDING) {
+      // points back at a type still being created: added once it exists
+      deferred.push(fd);
+      continue;
+    }
     if (validations === null) {
       ctx.onLog(
         `  ⚠ ${def.type}.${fd.key} left out — its referenced type couldn't be created on this store`,
       );
       continue;
     }
-    fieldDefinitions.push({
-      key: fd.key,
-      name: fd.name,
-      type: fd.type.name,
-      required: fd.required,
-      ...(fd.description ? { description: fd.description } : {}),
-      ...(validations.length ? { validations } : {}),
-    });
+    fieldDefinitions.push(fieldDefinitionInput(fd, validations));
   }
   const base = { type: def.type, name: def.name, fieldDefinitions };
   const extras = metaobjectDefinitionExtras(def, new Set(fieldDefinitions.map((f) => f.key)));
@@ -2887,6 +3063,8 @@ async function createTargetMetaobjectDef(ctx, def, seen = new Set()) {
   if (id) {
     ctx.record(id); // for Undo (no quota)
     ctx.onLog(`✓ Definition ready: ${def.type}`);
+    ctx._deferredDefFields = ctx._deferredDefFields || [];
+    for (const fd of deferred) ctx._deferredDefFields.push({ defId: id, type: def.type, fd });
   }
   return id;
 }
@@ -2992,6 +3170,18 @@ async function migrateMetaobjects(ctx) {
     const fieldType = new Map(
       (def.fieldDefinitions || []).map((fd) => [fd.key, fd.type.name]),
     );
+    // the fields this store's definition has: a field it lacks (left out
+    // when the definition was made, or a definition already here that differs)
+    // would make Shopify refuse the whole entry, so it is dropped instead
+    let targetKeys = null;
+    try {
+      const td = await gql(target, Q_TARGET_DEF_FIELDS, { id: targetDefId });
+      const list = td?.metaobjectDefinition?.fieldDefinitions;
+      if (Array.isArray(list)) targetKeys = new Set(list.map((f) => f.key));
+    } catch {
+      targetKeys = null; // unknown: send every field, as before
+    }
+    const droppedKeys = new Set();
 
     const objs = await fetchAll(source, Q_METAOBJECTS_BY_TYPE, "metaobjects", {
       type: def.type,
@@ -3006,6 +3196,13 @@ async function migrateMetaobjects(ctx) {
       const fields = [];
       for (const f of o.fields) {
         if (f.value == null) continue;
+        if (targetKeys && !targetKeys.has(f.key)) {
+          if (!droppedKeys.has(f.key)) {
+            droppedKeys.add(f.key);
+            onLog(`  ⚠ ${def.type}.${f.key} isn't a field on this store's definition — that field is left out of its entries`);
+          }
+          continue;
+        }
         const type = fieldType.get(f.key) || "";
         if (REFERENCE_TYPE_RE.test(type)) {
           const { value, unresolved } = await remapReferenceValue(ctx, type, f.value);
@@ -3206,17 +3403,20 @@ async function migrateShopMetafields(ctx) {
     metafields: { edges: src.edges.filter((e) => !isReservedNamespace(e.node.namespace)) },
   });
   const todo = [];
+  let newKeys = 0;
   for (const m of all) {
     const k = `${m.namespace}.${m.key}`;
     if (have.has(k) && (ctx.mode !== "sync" || have.get(k) === m.value)) {
       counters.skipped++;
       continue;
     }
-    if (!have.has(k) && !ctx.canCreate()) {
+    // quota is consumed once a batch is written, so count the creates queued
+    if (!have.has(k) && !(ctx.canCreate() && ctx.quotaLeft("metafields") > newKeys)) {
       ctx.notCreated(`store metafield ${k}`);
       continue;
     }
     if (ctx.dryRun) continue;
+    if (!have.has(k)) newKeys++;
     todo.push({ ...m, ownerId: tgt.id, existed: have.has(k) });
   }
   if (!todo.length) {
@@ -3236,27 +3436,22 @@ async function migrateShopMetafields(ctx) {
   for (let i = 0; i < todo.length; i += 25) {
     const batch = todo.slice(i, i + 25);
     try {
-      const d = await gql(target, M_SHOP_METAFIELDS_SET, {
-        metafields: batch.map(({ existed, ...m }) => (void existed, m)),
-      });
-      const errs = d?.metafieldsSet?.userErrors;
-      if (errs?.length) {
-        counters.failed += batch.length;
-        onLog(`✕ Store metafields — ${errText(errs)}`);
-        continue;
+      // all-or-nothing per call: only the entries Shopify names are left out
+      const res = await metafieldsSetDroppingBad(ctx, M_SHOP_METAFIELDS_SET, batch, ({ existed, ...m }) => (void existed, m));
+      for (const f of res.failed) {
+        counters.failed++;
+        onLog(`✕ Store metafield ${f.m.namespace}.${f.m.key} — ${f.message}`);
       }
-      const ids = new Map((d?.metafieldsSet?.metafields || []).map((x) => [`${x.namespace}.${x.key}`, x.id]));
-      for (const m of batch) {
+      for (const { m, id } of res.written) {
         if (m.existed) counters.updated++;
         else {
           counters.created++;
           ctx._shopKeysWritten.add(`${m.namespace}.${m.key}`);
-          const id = ids.get(`${m.namespace}.${m.key}`);
           // recorded with its owner + key so Undo can delete it
           ctx.consume(id ? metafieldUndoGid(id, tgt.id, m.namespace, m.key) : null);
         }
       }
-      onLog(`✓ Store metafields: ${batch.map((m) => `${m.namespace}.${m.key}`).join(", ")}`);
+      if (res.written.length) onLog(`✓ Store metafields: ${res.written.map(({ m }) => `${m.namespace}.${m.key}`).join(", ")}`);
     } catch (err) {
       counters.failed += batch.length;
       onLog(`✕ Store metafields — ${String(err.message).slice(0, 100)}`);
@@ -3418,6 +3613,7 @@ const Q_CUSTOMERS = `#graphql
           address1 address2 city provinceCode countryCodeV2 zip phone
           firstName lastName company
         }
+        defaultAddress { address1 city zip countryCodeV2 }
         metafields(first: 50) { pageInfo { hasNextPage endCursor } edges { node { namespace key value type } } }
       } }
     }
@@ -3448,6 +3644,7 @@ const Q_TARGET_CUSTOMER_STATE_BY_EMAIL = `#graphql
       id
       defaultEmailAddress { marketingState }
       defaultPhoneNumber { smsMarketingConsent { state } }
+      addresses { address1 city zip countryCodeV2 }
     }
   }`;
 
@@ -3458,6 +3655,7 @@ const Q_TARGET_CUSTOMER_STATE = `#graphql
       id
       defaultEmailAddress { marketingState }
       defaultPhoneNumber { smsMarketingConsent { state } }
+      addresses { address1 city zip countryCodeV2 }
     } } }
   }`;
 
@@ -3515,6 +3713,41 @@ function mapAddress(a) {
   };
 }
 
+const M_CUSTOMER_ADDRESS_CREATE = `#graphql
+  mutation CustomerAddressCreate($customerId: ID!, $address: MailingAddressInput!, $setAsDefault: Boolean) {
+    customerAddressCreate(customerId: $customerId, address: $address, setAsDefault: $setAsDefault) {
+      address { id }
+      userErrors { field message }
+    }
+  }`;
+
+// Adds the source customer's addresses this customer doesn't have yet
+// (lib/address-diff.js), one customerAddressCreate each. The source's default
+// address becomes the default when the customer had no address before.
+// `have`: the target customer's addresses; null when unknown (nothing is
+// added then, so a sync can't pile up duplicates).
+async function addCustomerAddresses(ctx, c, customerId, have) {
+  if (!have) return;
+  const all = (c.addresses || []).map(mapAddress).filter(Boolean);
+  const todo = missingAddresses(all, have.map(mapAddress).filter(Boolean));
+  if (!todo.length) return;
+  const def = have.length ? -1 : defaultAddressIndex(todo, mapAddress(c.defaultAddress));
+  let added = 0;
+  const problems = [];
+  for (const [i, address] of todo.entries()) {
+    try {
+      const d = await gql(ctx.target, M_CUSTOMER_ADDRESS_CREATE, { customerId, address, setAsDefault: i === def });
+      const e = d?.customerAddressCreate?.userErrors;
+      if (e?.length) problems.push(errText(e));
+      else added++;
+    } catch (err) {
+      problems.push(String(err.message).slice(0, 100));
+    }
+  }
+  if (added) ctx.onLog(`  + ${added} address(es) added to ${customerRef(c)}`);
+  if (problems.length) ctx.onLog(`  ⚠ ${problems.length} address(es) not added to ${customerRef(c)} — ${problems[0]}`);
+}
+
 async function migrateCustomers(ctx) {
   const { source, target, onLog, counters, consume } = ctx;
   const customers = await fetchAll(source, Q_CUSTOMERS, "customers", {}, (n) =>
@@ -3562,30 +3795,27 @@ async function migrateCustomers(ctx) {
       ctx.notCreated(customerRef(c));
       continue;
     }
+    // CustomerInput has no `addresses` (2026-10): the customer is created
+    // first, then each address is added with customerAddressCreate
     const input = customerCreateFields(c, mf, tag);
-    const addresses = (c.addresses || []).map(mapAddress).filter(Boolean);
-    if (addresses.length) input.addresses = addresses;
 
     try {
-      let data = await gql(target, M_CUSTOMER_CREATE, { input });
-      let errs = data?.customerCreate?.userErrors;
       // a metafield this store won't take must not cost the customer
-      if (errs?.length && input.metafields?.length) {
-        onLog(`  ⚠ ${customerRef(c)}: metafields rejected — ${errText(errs)}`);
-        const { metafields, ...noMf } = input;
-        void metafields;
-        data = await gql(target, M_CUSTOMER_CREATE, { input: noMf });
-        errs = data?.customerCreate?.userErrors;
-      }
+      const { data, errs } = await sendDroppingBadMetafields(ctx, customerRef(c), input, async (inp) => {
+        const d = await gql(target, M_CUSTOMER_CREATE, { input: inp });
+        return { data: d, errs: d?.customerCreate?.userErrors };
+      });
       if (errs?.length) {
         // "already taken" means it is already here; anything else is a failure
         const taken = isAlreadyTaken(errs);
         counters[taken ? "skipped" : "failed"]++;
         onLog(`${taken ? "↪︎ Skipped" : "✕ Failed"}: ${customerRef(c)} — ${errText(errs)}`);
       } else {
+        const customerId = data?.customerCreate?.customer?.id;
         counters.created++;
-        consume(data?.customerCreate?.customer?.id);
+        consume(customerId);
         onLog(`✓ Customer: ${customerRef(c)}`);
+        if (customerId) await addCustomerAddresses(ctx, c, customerId, []);
       }
     } catch (err) {
       counters.failed++;
@@ -3603,22 +3833,17 @@ async function migrateCustomers(ctx) {
 async function syncCustomer(ctx, c, existing, mf, tag) {
   const { target, onLog, counters } = ctx;
   try {
-    let input = customerUpdateFields(c, existing.id, mf);
-    let upd = await gql(target, M_CUSTOMER_UPDATE, { input });
-    let errs = upd?.customerUpdate?.userErrors;
-    if (errs?.length && input.metafields?.length) {
-      onLog(`  ⚠ ${customerRef(c)}: metafields rejected — ${errText(errs)}`);
-      const { metafields, ...noMf } = input;
-      void metafields;
-      input = noMf;
-      upd = await gql(target, M_CUSTOMER_UPDATE, { input });
-      errs = upd?.customerUpdate?.userErrors;
-    }
+    const { errs } = await sendDroppingBadMetafields(ctx, customerRef(c), customerUpdateFields(c, existing.id, mf), async (input) => {
+      const d = await gql(target, M_CUSTOMER_UPDATE, { input });
+      return { data: d, errs: d?.customerUpdate?.userErrors };
+    });
     if (errs?.length) {
       counters.failed++;
       onLog(`✕ Update failed: ${customerRef(c)} — ${errText(errs)}`);
       return;
     }
+    // addresses the source has and this customer lacks (never removes any)
+    await addCustomerAddresses(ctx, c, existing.id, existing.addresses || null);
     const tags = [...(c.tags || []), tag];
     const t = await gql(target, M_TAGS_ADD, { id: existing.id, tags });
     if (t?.tagsAdd?.userErrors?.length) {
@@ -3741,7 +3966,7 @@ const Q_APP_SCOPES = `#graphql
 
 const Q_TARGET_ORDER_BY_NAME = `#graphql
   query OrderByName($q: String!) {
-    orders(first: 1, query: $q) { edges { node { id name email tags processedAt } } }
+    orders(first: 10, query: $q) { edges { node { id name email tags processedAt } } }
   }`;
 
 // The target numbers its own orders, so a source "#1001" says nothing about
@@ -3794,8 +4019,10 @@ async function alreadyCopied(ctx, o, { tagPrefix, query, root }) {
   // source order (this store numbers its own, so source #1009 and the copy of
   // source #1005 can both be "#1009"). An order must also have the same date.
   if (!o.name || !o.email) return false;
+  // the search may ignore the name filter (draft orders have none) and return
+  // any order: only one with exactly this name counts
   const legacy = await gql(ctx.target, query, { q: `name:${qv(o.name)}` });
-  const hit = legacy?.[root]?.edges?.[0]?.node;
+  const hit = (legacy?.[root]?.edges || []).map((e) => e.node).find((n) => n?.name === o.name);
   if (!hit || hit.email?.toLowerCase() !== o.email.toLowerCase()) return false;
   if ((hit.tags || []).some((t) => String(t).startsWith(`${tagPrefix}-`))) return false;
   if (o.processedAt && hit.processedAt) {
@@ -4206,7 +4433,7 @@ const Q_DRAFT_ORDERS = `#graphql
 
 const Q_TARGET_DRAFT_BY_NAME = `#graphql
   query DraftByName($q: String!) {
-    draftOrders(first: 1, query: $q) { edges { node { id name email tags } } }
+    draftOrders(first: 10, query: $q) { edges { node { id name email tags } } }
   }`;
 
 const M_DRAFT_ORDER_CREATE = `#graphql
@@ -4363,9 +4590,58 @@ const M_REDIRECT_UPDATE = `#graphql
   }`;
 
 const Q_TARGET_REDIRECT_BY_PATH = `#graphql
-  query RedirectByPath($q: String!) {
-    urlRedirects(first: 10, query: $q) { edges { node { id path target } } }
+  query RedirectByPath($q: String!, $cursor: String) {
+    urlRedirects(first: 100, after: $cursor, query: $q) {
+      pageInfo { hasNextPage endCursor }
+      edges { node { id path target } }
+    }
   }`;
+
+// this store's redirect for exactly this path, or null. The path search is
+// fuzzy ("/a" also returns "/a-b", "/a/c", …), so results are paged until the
+// exact path turns up. Throws when it can't be read.
+async function findTargetRedirect(ctx, path) {
+  let cursor = null;
+  for (let page = 0; page < 20; page++) {
+    const rr = await gql(ctx.target, Q_TARGET_REDIRECT_BY_PATH, { q: `path:${qv(path)}`, cursor });
+    const conn = rr?.urlRedirects;
+    const hit = (conn?.edges || []).map((e) => e.node).find((n) => n.path === path);
+    if (hit) return hit;
+    cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+    if (!cursor) return null;
+  }
+  return null;
+}
+
+// sync: point an existing redirect where the source's points
+async function updateRedirect(ctx, existingRedirect, r) {
+  const { target, onLog, counters } = ctx;
+  if (redirectUnchanged(existingRedirect, r)) {
+    counters.skipped++;
+    onLog(`↪︎ Skipped (unchanged): ${r.path}`);
+    return;
+  }
+  if (ctx.backup) {
+    await ctx.backup.raw("redirect", existingRedirect.id, r.path, { path: existingRedirect.path, target: existingRedirect.target });
+  }
+  try {
+    const upd = await gql(target, M_REDIRECT_UPDATE, {
+      id: existingRedirect.id,
+      redirect: { path: r.path, target: r.target },
+    });
+    const uerrs = upd?.urlRedirectUpdate?.userErrors;
+    if (uerrs?.length) {
+      counters.failed++;
+      onLog(`✕ Update failed: ${r.path} — ${errText(uerrs)}`);
+    } else {
+      counters.updated++;
+      onLog(`↻ Updated: ${r.path} → ${r.target}`);
+    }
+  } catch (err) {
+    counters.failed++;
+    onLog(`✕ Update error: ${r.path} — ${String(err.message).slice(0, 120)}`);
+  }
+}
 
 async function migrateRedirects(ctx) {
   const { source, target, onLog, counters, consume } = ctx;
@@ -4386,14 +4662,9 @@ async function migrateRedirects(ctx) {
     // find existing redirect by path
     let existingRedirect = null;
     try {
-      const rr = await gql(target, Q_TARGET_REDIRECT_BY_PATH, {
-        q: `path:${qv(r.path)}`,
-      });
-      // search is fuzzy ("/a" can return "/a-b") — accept exact paths only
-      const hit = (rr?.urlRedirects?.edges || []).map((e) => e.node).find((n) => n.path === r.path);
-      existingRedirect = hit || null;
+      existingRedirect = await findTargetRedirect(ctx, r.path);
     } catch {
-      /* ignore */
+      /* unreadable: the create below is refused as "taken" if it is here */
     }
 
     if (existingRedirect) {
@@ -4403,35 +4674,7 @@ async function migrateRedirects(ctx) {
         await sleep(120);
         continue;
       }
-      // already pointing where the source's does: nothing to send
-      if (redirectUnchanged(existingRedirect, r)) {
-        counters.skipped++;
-        onLog(`↪︎ Skipped (unchanged): ${r.path}`);
-        await sleep(120);
-        continue;
-      }
-      if (ctx.backup) {
-        await ctx.backup.raw("redirect", existingRedirect.id, r.path, { path: existingRedirect.path, target: existingRedirect.target });
-      }
-      try {
-        const upd = await gql(target, M_REDIRECT_UPDATE, {
-          id: existingRedirect.id,
-          redirect: { path: r.path, target: r.target },
-        });
-        const uerrs = upd?.urlRedirectUpdate?.userErrors;
-        if (uerrs?.length) {
-          counters.failed++;
-          onLog(`✕ Update failed: ${r.path} — ${errText(uerrs)}`);
-        } else {
-          counters.updated++;
-          onLog(`↻ Updated: ${r.path} → ${r.target}`);
-        }
-      } catch (err) {
-        counters.failed++;
-        onLog(
-          `✕ Update error: ${r.path} — ${String(err.message).slice(0, 120)}`,
-        );
-      }
+      await updateRedirect(ctx, existingRedirect, r);
       await sleep(120);
       continue;
     }
@@ -4446,9 +4689,13 @@ async function migrateRedirects(ctx) {
         redirect: { path: r.path, target: r.target },
       });
       const errs = data?.urlRedirectCreate?.userErrors;
-      if (errs?.length) {
+      const taken = errs?.length && (isAlreadyTaken(errs) || /taken/i.test(errText(errs)));
+      // already here although the lookup missed it: a sync still updates it
+      const found = taken && ctx.mode === "sync" ? await findTargetRedirect(ctx, r.path).catch(() => null) : null;
+      if (found) {
+        await updateRedirect(ctx, found, r);
+      } else if (errs?.length) {
         // "already taken" means it is already here; anything else is a failure
-        const taken = isAlreadyTaken(errs);
         counters[taken ? "skipped" : "failed"]++;
         onLog(`${taken ? "↪︎ Skipped" : "✕ Failed"}: ${r.path} — ${errText(errs)}`);
       } else {
@@ -4491,15 +4738,10 @@ const M_BLOG_UPDATE = `#graphql
 // blogCreate / blogUpdate, retried without metafields if those are refused,
 // so one bad metafield doesn't cost the blog (and every article in it).
 async function writeBlog(ctx, mutation, root, variables, title) {
-  let d = await gql(ctx.target, mutation, variables);
-  let errs = d?.[root]?.userErrors;
-  if (errs?.length && variables.blog.metafields?.length) {
-    ctx.onLog(`  ⚠ ${title}: blog metafields rejected — ${errText(errs)}`);
-    const { metafields, ...noMf } = variables.blog;
-    void metafields;
-    d = await gql(ctx.target, mutation, { ...variables, blog: noMf });
-    errs = d?.[root]?.userErrors;
-  }
+  const { data: d, errs } = await sendDroppingBadMetafields(ctx, `${title} (blog)`, variables.blog, async (blog) => {
+    const data = await gql(ctx.target, mutation, { ...variables, blog });
+    return { data, errs: data?.[root]?.userErrors };
+  });
   return { id: d?.[root]?.blog?.id ?? null, errs };
 }
 
@@ -4608,12 +4850,13 @@ async function migrateBlogPosts(ctx) {
   onLog(`Total ${blogs.length} blogs found. Importing articles…`);
 
   // handle → id map of existing target blogs (see Q_TARGET_BLOGS_ALL)
+  // Unreadable: the step stops rather than create every blog a second time.
   const targetBlogs = new Map();
   try {
     const existing = await fetchAll(target, Q_TARGET_BLOGS_ALL, "blogs");
     for (const tb of existing) targetBlogs.set(tb.handle, tb.id);
-  } catch {
-    /* couldn't list — blogs will be created below as needed */
+  } catch (err) {
+    throw new Error(`couldn't list this store's blogs, so no posts were copied (to avoid duplicates) — ${String(err.message).slice(0, 100)}`);
   }
 
   for (const blog of blogs) {
@@ -4715,8 +4958,11 @@ async function migrateBlogPosts(ctx) {
           if (acur) await sleep(200);
         } while (acur);
       }
-    } catch {
-      /* ignore */
+    } catch (err) {
+      // unknown which posts are here: copying would duplicate them
+      counters.failed += Math.max(1, articles.length);
+      onLog(`✕ Posts of ${blog.title} not copied — this store's posts in it couldn't be listed (${String(err.message).slice(0, 100)})`);
+      continue;
     }
     for (const a of articles) {
       if (ctx.stopOnQuota()) {
@@ -4768,22 +5014,23 @@ async function migrateBlogPosts(ctx) {
             continue;
           }
           if (ctx.backup) await ctx.backup.article(existingArticleId, a.title, articleNoBlog);
-          let upd = await gql(target, M_ARTICLE_UPDATE, {
-            id: existingArticleId,
-            article: articleNoBlog,
-          });
-          let uerrs = upd?.articleUpdate?.userErrors;
-          if (uerrs?.length && articleNoBlog.metafields?.length && !isImageFetchError(uerrs)) {
-            onLog(`  ⚠ ${a.title}: metafields rejected — ${errText(uerrs)}`);
-            delete articleNoBlog.metafields;
-            upd = await gql(target, M_ARTICLE_UPDATE, { id: existingArticleId, article: articleNoBlog });
-            uerrs = upd?.articleUpdate?.userErrors;
-          }
+          const sent = await sendDroppingBadMetafields(
+            ctx,
+            a.title,
+            articleNoBlog,
+            async (article) => {
+              const d = await gql(target, M_ARTICLE_UPDATE, { id: existingArticleId, article });
+              return { data: d, errs: d?.articleUpdate?.userErrors };
+            },
+            { skip: isImageFetchError },
+          );
+          let upd = sent.data;
+          let uerrs = sent.errs;
 
           // Same trade as the create path: keep the post's text up to date
           // even when its image can't be re-fetched.
-          if (uerrs?.length && articleNoBlog.image && isImageFetchError(uerrs)) {
-            const noImage = { ...articleNoBlog };
+          if (uerrs?.length && sent.input.image && isImageFetchError(uerrs)) {
+            const noImage = { ...sent.input };
             delete noImage.image;
             upd = await gql(target, M_ARTICLE_UPDATE, {
               id: existingArticleId,
@@ -4824,20 +5071,24 @@ async function migrateBlogPosts(ctx) {
       }
 
       try {
-        let data = await gql(target, M_ARTICLE_CREATE, { article });
-        let errs = data?.articleCreate?.userErrors;
-        if (errs?.length && article.metafields?.length && !isImageFetchError(errs)) {
-          onLog(`  ⚠ ${a.title}: metafields rejected — ${errText(errs)}`);
-          delete article.metafields;
-          data = await gql(target, M_ARTICLE_CREATE, { article });
-          errs = data?.articleCreate?.userErrors;
-        }
+        const sent = await sendDroppingBadMetafields(
+          ctx,
+          a.title,
+          article,
+          async (input) => {
+            const d = await gql(target, M_ARTICLE_CREATE, { article: input });
+            return { data: d, errs: d?.articleCreate?.userErrors };
+          },
+          { skip: isImageFetchError },
+        );
+        let data = sent.data;
+        let errs = sent.errs;
 
         // Losing a whole post because its picture was slow to download is the
         // wrong trade. Try again without the image and tell the merchant which
         // posts need one re-attached.
-        if (errs?.length && article.image && isImageFetchError(errs)) {
-          const articleNoImage = { ...article };
+        if (errs?.length && sent.input.image && isImageFetchError(errs)) {
+          const articleNoImage = { ...sent.input };
           delete articleNoImage.image;
           data = await gql(target, M_ARTICLE_CREATE, {
             article: articleNoImage,
@@ -5040,8 +5291,9 @@ async function migrateMenus(ctx) {
     const existing = await fetchAll(target, Q_TARGET_MENUS_ALL, "menus");
     for (const tm of existing) targetMenus.set(tm.handle, tm.id);
     onLog(`${targetMenus.size} menu(s) already on target.`);
-  } catch {
-    /* couldn't list — fall through and attempt every create */
+  } catch (err) {
+    // unknown which menus are here: creating would duplicate them
+    throw new Error(`couldn't list this store's menus, so none were copied (to avoid duplicates) — ${String(err.message).slice(0, 100)}`);
   }
 
   for (const m of menus) {
@@ -6007,12 +6259,17 @@ async function migrateDiscounts(ctx) {
   );
   onLog(`Total ${nodes.length} discounts found. Importing…`);
 
-  const autoTitles = new Set();
+  // titles of the automatic discounts this store had BEFORE the run (lib/
+  // discount-dedupe.js): two source discounts may share a title. null when
+  // they can't be listed — automatic discounts are then not copied, or each
+  // re-run would make another copy.
+  let autoTitles = new Set();
   try {
     const existing = await fetchAll(target, Q_TARGET_AUTOMATIC_TITLES, "discountNodes");
     for (const n of existing) if (n.discount?.title) autoTitles.add(n.discount.title);
-  } catch {
-    /* couldn't list — creates below may duplicate automatic discounts */
+  } catch (err) {
+    autoTitles = null;
+    onLog(`⚠ Couldn't list this store's automatic discounts, so none are copied this time (to avoid duplicates) — ${String(err.message).slice(0, 100)}`);
   }
 
   for (const n of nodes) {
@@ -6028,9 +6285,15 @@ async function migrateDiscounts(ctx) {
       onLog(`↪︎ Skipped (unsupported type ${kind || "unknown"})`);
       continue;
     }
-    if (kind.startsWith("DiscountAutomatic") && autoTitles.has(d.title)) {
+    const autoDecision = kind.startsWith("DiscountAutomatic") ? automaticDiscountDecision(autoTitles, d.title) : "create";
+    if (autoDecision === "skip") {
       counters.skipped++;
       onLog(`↪︎ Skipped (exists): ${d.title}`);
+      continue;
+    }
+    if (autoDecision === "unknown") {
+      counters.failed++;
+      onLog(`✕ Not copied: ${d.title} — this store's automatic discounts couldn't be checked`);
       continue;
     }
     const [mutation, argName, root, label] = spec;
@@ -6142,7 +6405,6 @@ async function migrateDiscounts(ctx) {
         made = true;
         counters.created++;
         consume(data?.[root]?.codeDiscountNode?.id || data?.[root]?.automaticDiscountNode?.id);
-        if (kind.startsWith("DiscountAutomatic")) autoTitles.add(d.title);
         onLog(`✓ ${label}: ${d.title}`);
         if (built.warning) onLog(`  ⚠ ${d.title}: ${built.warning}`);
         const newId = data?.[root]?.codeDiscountNode?.id;
@@ -6211,6 +6473,21 @@ const M_GIFT_CARD_CREATE = `#graphql
   }`;
 
 
+// this store's currency: the one already read for the run, else read (twice)
+async function targetCurrencyCode(ctx) {
+  if (ctx._currencies?.target) return ctx._currencies.target;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const code = (await gql(ctx.target, Q_SHOP_UNITS))?.shop?.currencyCode;
+      if (code) return code;
+    } catch {
+      /* tried again below */
+    }
+    await sleep(1000);
+  }
+  return null;
+}
+
 async function migrateGiftCards(ctx) {
   const { source, target, onLog, counters, consume } = ctx;
   let cards;
@@ -6270,15 +6547,15 @@ async function migrateGiftCards(ctx) {
       ctx.notCreated(`${label} (${g.balance.amount} ${g.balance.currencyCode})`);
       continue;
     }
-    // initialValue is deprecated (2026-10); initialAmount in this store's own
-    // currency issues the same card initialValue did.
-    if (ctx._targetCurrency === undefined) {
-      ctx._targetCurrency = (await gql(target, Q_SHOP_UNITS).catch(() => null))?.shop?.currencyCode || null;
+    // GiftCardCreateInput has no initialValue (2026-10): initialAmount in this
+    // store's own currency. Unknown currency → the step stops (every card
+    // would fail), rather than guessing one.
+    if (!ctx._targetCurrency) ctx._targetCurrency = await targetCurrencyCode(ctx);
+    if (!ctx._targetCurrency) {
+      throw new Error("couldn't read this store's currency, so no gift cards were copied — run it again");
     }
     const input = {
-      ...(ctx._targetCurrency
-        ? { initialAmount: { amount: String(g.balance.amount), currencyCode: ctx._targetCurrency } }
-        : { initialValue: String(g.balance.amount) }),
+      initialAmount: { amount: String(g.balance.amount), currencyCode: ctx._targetCurrency },
       note: giftCardNote(sid, g.lastCharacters, g.note),
     };
     if (g.expiresOn) input.expiresOn = g.expiresOn;
@@ -7221,6 +7498,8 @@ async function migrateInventory(ctx) {
   };
 
   for (const item of items) {
+    // migrate: each stock write is billed, so quota is checked; sync: stock
+    // updates are free like other sync updates (lib/sync-billing.js)
     if (ctx.stopOnQuota()) {
       onLog("Quota reached — stopping stock levels.");
       break;
@@ -7290,7 +7569,7 @@ async function migrateInventory(ctx) {
         onLog(`✕ Stock failed: ${name} — ${errText(errs)}`);
       } else {
         counters.updated++;
-        consume();
+        if (updateIsBilled(ctx.mode)) consume();
         onLog(`↻ Stock: ${name}`);
       }
     } catch (err) {
@@ -7548,6 +7827,7 @@ async function migrateTranslations(ctx) {
 
   for (const locale of locales) {
     for (const type of TRANSLATION_ORDER) {
+      // billed in a migrate run only (see stock levels)
       if (ctx.stopOnQuota()) {
         onLog("Quota reached — stopping translations.");
         return;
@@ -7629,7 +7909,7 @@ async function migrateTranslations(ctx) {
             onLog(`✕ Translation failed: ${label} — ${errText(errs)}`);
           } else {
             counters.updated++;
-            consume();
+            if (updateIsBilled(ctx.mode)) consume();
             onLog(`↻ Translated: ${label}`);
           }
         } catch (err) {
@@ -7805,6 +8085,21 @@ export async function runMigration({
     // withheld (guard the create path with canCreate()).
     stopOnQuota: () => shouldStop() || (!hasQuota(currentType) && mode !== "sync"),
     canCreate: () => !dryRun && hasQuota(currentType),
+    // creates still allowed for a given type (the late reference pass runs
+    // after every step, so currentType is not the type it writes)
+    quotaLeft: (type) => {
+      if (dryRun || shouldStop()) return 0;
+      const limit = limits[type];
+      if (limit == null || limit === Infinity) return Infinity;
+      return Math.max(0, limit - (consumed[type] || 0));
+    },
+    consumeAs: (type, gid) => {
+      consume(type);
+      if (gid) {
+        onCreated(gid);
+        ctx._createdSet.add(gid);
+      }
+    },
     notCreated: (name) => {
       if (dryRun) {
         counters.created++;
@@ -7947,27 +8242,27 @@ export async function runMigration({
 // they are reported as "counted during the run" rather than a bogus number.
 const COUNT_QUERIES = {
   products: `#graphql
-  { productsCount { count } }`,
+  { productsCount(limit: null) { count } }`,
   collections: `#graphql
-  { collectionsCount { count } }`,
+  { collectionsCount(limit: null) { count } }`,
   pages: `#graphql
-  { pagesCount { count } }`,
+  { pagesCount(limit: null) { count } }`,
   discounts: `#graphql
-  { discountNodesCount { count } }`,
+  { discountNodesCount(limit: null) { count } }`,
   redirects: `#graphql
-  { urlRedirectsCount { count } }`,
+  { urlRedirectsCount(limit: null) { count } }`,
   orders: `#graphql
-  { ordersCount { count } }`,
+  { ordersCount(limit: null) { count } }`,
   customers: `#graphql
-  { customersCount { count } }`,
+  { customersCount(limit: null) { count } }`,
   locations: `#graphql
-  { locationsCount { count } }`,
+  { locationsCount(limit: null) { count } }`,
   b2b: `#graphql
-  { companiesCount { count } }`,
+  { companiesCount(limit: null) { count } }`,
   // enabled cards with a balance left: the ones a copy would issue (expired
   // ones are also skipped by the copy, so the source count can be a little high)
   giftCards: `#graphql
-  { giftCardsCount(query: "status:enabled balance_status:full_or_partial") { count } }`,
+  { giftCardsCount(query: "status:enabled balance_status:full_or_partial", limit: null) { count } }`,
 };
 
 // Types without a *Count field: counted by listing (they are small lists).
