@@ -1020,5 +1020,7 @@
   "replaced by a restore": "remplacé par une restauration",
   "Saved copy missing": "Copie enregistrée manquante",
   "Keep {plan}": "Conserver {plan}",
-  "Cancel subscription": "Annuler l’abonnement"
+  "Cancel subscription": "Annuler l’abonnement",
+  "That looks like a custom domain. Use the store's .myshopify.com address: open ZS Store Sync & Backup on that store, choose “Copy FROM this store”, and copy the address shown there.": "Cela ressemble à un domaine personnalisé. Utilisez l'adresse .myshopify.com de la boutique : ouvrez ZS Store Sync & Backup sur cette boutique, choisissez « Copier DEPUIS cette boutique » et copiez l'adresse affichée.",
+  "Enter the other store's address, like my-store.myshopify.com": "Saisissez l'adresse de l'autre boutique, comme my-store.myshopify.com"
 }

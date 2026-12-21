@@ -120,11 +120,17 @@ export const action = async ({ request }) => {
   const sourceShop = toShopDomain(raw);
 
   if (!isShopDomain(sourceShop)) {
+    // Each message is its own `error: "…"` literal so the i18n extractor
+    // finds it (a ternary hides both strings from it).
+    if (raw.includes(".")) {
+      return {
+        ok: false,
+        error: "That looks like a custom domain. Use the store's .myshopify.com address: open ZS Store Sync & Backup on that store, choose “Copy FROM this store”, and copy the address shown there.",
+      };
+    }
     return {
       ok: false,
-      error: raw.includes(".")
-        ? "That looks like a custom domain. Use the store's .myshopify.com address: open ZS Store Sync & Backup on that store, choose “Copy FROM this store”, and copy the address shown there."
-        : "Enter the other store's address, like my-store.myshopify.com",
+      error: "Enter the other store's address, like my-store.myshopify.com",
     };
   }
   if (sourceShop === shop) {
