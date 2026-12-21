@@ -1001,5 +1001,18 @@
   "Weight": "Gewicht",
   "First backup": "Erstes Backup",
   "This saved copy could not be read. Try another version.": "Diese gespeicherte Kopie konnte nicht gelesen werden. Versuchen Sie eine andere Version.",
-  "Store → Store · Backup & one-click restore": "Shop → Shop · Backup & Wiederherstellung per Klick"
+  "Store → Store · Backup & one-click restore": "Shop → Shop · Backup & Wiederherstellung per Klick",
+  "Chat on WhatsApp": "Auf WhatsApp schreiben",
+  "Couldn't search the source store. Reconnect it and try again.": "Der Quellshop konnte nicht durchsucht werden. Verbinde ihn erneut und versuche es noch einmal.",
+  "Downloading…": "Wird heruntergeladen…",
+  "Download failed. Try again.": "Download fehlgeschlagen. Versuche es erneut.",
+  "FREE": "KOSTENLOS",
+  "Free Setup,": "Kostenlose Einrichtung,",
+  "Interrupted — the job did not finish (server restarted mid-run). Run it again: items that were already created will be skipped.": "Unterbrochen – der Vorgang wurde nicht abgeschlossen (der Server wurde während des Laufs neu gestartet). Starte ihn erneut: Bereits erstellte Elemente werden übersprungen.",
+  "Let our team set up {app} in your store for {free}.": "Lass unser Team {app} in deinem Shop {free} einrichten.",
+  "Pick a source store first.": "Wähle zuerst einen Quellshop.",
+  "Restore started. It runs in the background and this page updates when it's done.": "Wiederherstellung gestartet. Sie läuft im Hintergrund, und diese Seite aktualisiert sich, wenn sie fertig ist.",
+  "This source store isn't connected.": "Dieser Quellshop ist nicht verbunden.",
+  "Undo started. It runs in the background and this page updates when it's done.": "Rückgängigmachen gestartet. Es läuft im Hintergrund, und diese Seite aktualisiert sich, wenn es fertig ist.",
+  "Zero Cost!": "null Kosten!"
 }

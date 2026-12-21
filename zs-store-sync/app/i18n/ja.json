@@ -1001,5 +1001,18 @@
   "Weight": "重量",
   "First backup": "最初のバックアップ",
   "This saved copy could not be read. Try another version.": "この保存コピーを読み込めませんでした。別のバージョンをお試しください。",
-  "Store → Store · Backup & one-click restore": "ストア → ストア · バックアップとワンクリック復元"
+  "Store → Store · Backup & one-click restore": "ストア → ストア · バックアップとワンクリック復元",
+  "Chat on WhatsApp": "WhatsAppで相談",
+  "Couldn't search the source store. Reconnect it and try again.": "コピー元ストアを検索できませんでした。再接続してもう一度お試しください。",
+  "Downloading…": "ダウンロード中…",
+  "Download failed. Try again.": "ダウンロードに失敗しました。もう一度お試しください。",
+  "FREE": "無料",
+  "Free Setup,": "無料セットアップ、",
+  "Interrupted — the job did not finish (server restarted mid-run). Run it again: items that were already created will be skipped.": "中断されました — 処理が完了しませんでした（実行中にサーバーが再起動しました）。もう一度実行してください。作成済みの項目はスキップされます。",
+  "Let our team set up {app} in your store for {free}.": "{app}のセットアップを私たちのチームが{free}で行います。",
+  "Pick a source store first.": "先にコピー元ストアを選んでください。",
+  "Restore started. It runs in the background and this page updates when it's done.": "復元を開始しました。バックグラウンドで実行され、完了するとこのページが更新されます。",
+  "This source store isn't connected.": "このコピー元ストアは接続されていません。",
+  "Undo started. It runs in the background and this page updates when it's done.": "取り消しを開始しました。バックグラウンドで実行され、完了するとこのページが更新されます。",
+  "Zero Cost!": "費用ゼロ！"
 }

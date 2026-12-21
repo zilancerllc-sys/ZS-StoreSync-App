@@ -1001,5 +1001,18 @@
   "Weight": "Peso",
   "First backup": "Primeiro backup",
   "This saved copy could not be read. Try another version.": "Não foi possível ler esta cópia salva. Tente outra versão.",
-  "Store → Store · Backup & one-click restore": "Loja → Loja · Backup e restauração com um clique"
+  "Store → Store · Backup & one-click restore": "Loja → Loja · Backup e restauração com um clique",
+  "Chat on WhatsApp": "Conversar no WhatsApp",
+  "Couldn't search the source store. Reconnect it and try again.": "Não foi possível pesquisar na loja de origem. Reconecte-a e tente novamente.",
+  "Downloading…": "Baixando…",
+  "Download failed. Try again.": "Falha no download. Tente novamente.",
+  "FREE": "GRÁTIS",
+  "Free Setup,": "Configuração grátis,",
+  "Interrupted — the job did not finish (server restarted mid-run). Run it again: items that were already created will be skipped.": "Interrompido — o trabalho não terminou (o servidor reiniciou durante a execução). Execute novamente: os itens já criados serão ignorados.",
+  "Let our team set up {app} in your store for {free}.": "Deixe nossa equipe configurar o {app} na sua loja {free}.",
+  "Pick a source store first.": "Escolha uma loja de origem primeiro.",
+  "Restore started. It runs in the background and this page updates when it's done.": "Restauração iniciada. Ela é executada em segundo plano e esta página será atualizada quando terminar.",
+  "This source store isn't connected.": "Esta loja de origem não está conectada.",
+  "Undo started. It runs in the background and this page updates when it's done.": "Desfazer iniciado. É executado em segundo plano e esta página será atualizada quando terminar.",
+  "Zero Cost!": "custo zero!"
 }
