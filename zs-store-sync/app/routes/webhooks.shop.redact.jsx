@@ -1,5 +1,6 @@
 import { authenticateWebhook } from "../lib/webhook-auth.server";
 import db from "../db.server";
+import { deleteAllBackups } from "../store-backup.server";
 
 // GDPR — shop/redact
 // Sent 48h after a store uninstalls the app. Remove everything we hold for the
@@ -41,6 +42,8 @@ export const action = async ({ request }) => {
   await db.appEvent.deleteMany({ where: { shop } });
   // Migration quote requests hold the merchant's notes and the other store's address.
   await db.migrationQuote.deleteMany({ where: { shop } });
+  // Product backups (R2 copies and their index).
+  await deleteAllBackups(shop);
 
   // Jobs where this shop was the SOURCE belong to a different merchant, so the
   // rows stay (that merchant's own migration history). Their logs, however,

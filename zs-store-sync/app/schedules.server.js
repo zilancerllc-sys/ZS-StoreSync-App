@@ -26,6 +26,7 @@ import { runDueLifecycleEmails } from "./lifecycle.server";
 import { runDueInstantSyncs } from "./instant-sync.server";
 import { runDueLiveInventory } from "./live-inventory.server";
 import { purgeAllOldBackups } from "./backup.server";
+import { runDueBackups, resumeRestores } from "./store-backup.server";
 
 const BUSY_RETRY_MS = 15 * 60 * 1000;
 
@@ -220,6 +221,7 @@ const globalForTicker = global;
 export function startScheduleTicker() {
   // Survive dev hot-reloads, which would otherwise stack up tickers.
   if (globalForTicker.zsScheduleTicker) return;
+  resumeRestores().catch((err) => console.error("[store-backup] resume failed:", err));
   globalForTicker.zsScheduleTicker = setInterval(() => {
     runDueSchedules().then(
       (r) => {
@@ -240,6 +242,12 @@ export function startScheduleTicker() {
       (err) => console.error("[live-stock] tick failed:", err),
     );
     purgeAllOldBackups().catch((err) => console.error("[backups] purge failed:", err));
+    runDueBackups().then(
+      (r) => {
+        if (r.length) console.log("[store-backup]", JSON.stringify(r));
+      },
+      (err) => console.error("[store-backup] tick failed:", err),
+    );
     runDueLifecycleEmails().then(
       (r) => {
         if (r.length) console.log("[lifecycle]", JSON.stringify(r));

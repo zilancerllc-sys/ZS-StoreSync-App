@@ -38,6 +38,11 @@ api_version = "2026-10"
   uri = "/webhooks/products/update"
   topics = [ "products/create", "products/update" ]
 
+  # Store backups: marks deleted products and sends the mass-delete alert.
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/products/delete"
+  topics = [ "products/delete" ]
+
   # Live stock sync: queues changed stock for stores copying stock from this one.
   [[webhooks.subscriptions]]
   uri = "/webhooks/inventory-levels/update"

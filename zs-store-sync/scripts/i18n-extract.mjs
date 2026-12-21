@@ -18,6 +18,8 @@ const SOURCES = [
   "app/schedule-config.js",
   "app/credits.server.js",
   "app/undo.server.js",
+  "app/store-backup.server.js",
+  "app/lib/store-backup-core.js",
   "app/instant-sync.server.js",
   "app/lib/affiliate.server.js",
   "app/lib/manual-steps.js",
