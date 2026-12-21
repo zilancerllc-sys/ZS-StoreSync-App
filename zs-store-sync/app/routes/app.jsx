@@ -196,6 +196,7 @@ function AppShell({ apiKey, shop, supportEmail, plan, isOwner, setup, chatToken 
         <s-link href="/app/start">{t("Get Started")}</s-link>
         <s-link href="/app/migrate">{t("New Migration")}</s-link>
         <s-link href="/app/sync">{t("Sync Changes")}</s-link>
+        <s-link href="/app/backups">{t("Backups")}</s-link>
         <s-link href="/app/rules">{t("Price & stock rules")}</s-link>
         <s-link href="/app/theme-guide">{t("Copy your theme")}</s-link>
         <s-link href="/app/manual-steps">{t("Manual steps")}</s-link>

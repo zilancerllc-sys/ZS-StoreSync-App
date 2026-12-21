@@ -1,0 +1,932 @@
+// ═════════════════════════════════════════════════════════════════════════════
+//  ZS StoreSync — Store Backup & Restore (server side)
+//
+//  Backs up the store's OWN products on a schedule (bulk operations), keeps a
+//  new version only when a product changed, copies product images, notices
+//  deleted products (products/delete webhook + a diff after every run), emails
+//  the owner when many vanish at once, and restores any saved version.
+//
+//  Postgres holds only an index (Supabase free plan); snapshot bodies, stock
+//  sheets and image copies live in R2 (lib/backup-store.server.js).
+//  The pure parts are in lib/store-backup-core.js.
+// ═════════════════════════════════════════════════════════════════════════════
+import { createHash } from "node:crypto";
+import readline from "node:readline";
+import { Readable } from "node:stream";
+import db from "./db.server";
+import { unauthenticated } from "./shopify.server";
+import { gql, sleep } from "./migrator.server";
+import { refreshingAdmin } from "./lib/refreshing-admin.js";
+import { backupStore } from "./lib/backup-store.server.js";
+import { isCompShop } from "./credits.server";
+import { sendEmail, esc, APP_NAME } from "./notify.server";
+import {
+  backupPlan,
+  nextBackupAt,
+  PURGE_GRACE_DAYS,
+  DELETE_ALERT,
+  MANUAL_BACKUP_COOLDOWN_MS,
+  STOCK_SHEET_DAYS,
+  shopPrefix,
+  versionKey,
+  stockKey,
+  imageKey,
+  packJson,
+  unpackJson,
+  urlPath,
+  fileNameOf,
+  cleanFileName,
+  srcKeyOf,
+  productsBulkQuery,
+  COLLECTIONS_BULK_QUERY,
+  STOCK_BULK_QUERY,
+  createProductAssembler,
+  createCollectionIndex,
+  createStockIndex,
+  normalizeProduct,
+  snapshotHash,
+  skusOf,
+  diffSnapshots,
+  changedFields,
+  productSetInput,
+  RESTORE_FALLBACKS,
+  fallbackNote,
+  shouldAlert,
+  purgeAfterFor,
+} from "./lib/store-backup-core.js";
+
+const adminFor = (shop) => refreshingAdmin(() => unauthenticated.admin(shop));
+const errs = (list) =>
+  (list || []).map((e) => (e.field ? `${[].concat(e.field).join(".")}: ${e.message}` : e.message)).join(" | ").slice(0, 400);
+const short = (e) => String(e?.message || e).slice(0, 300);
+
+// The plan the backup rules follow: comp stores are Pro, a frozen subscription
+// counts as Free (same as getUsage, without its side effects).
+export function effectivePlan(sub, shop) {
+  if (isCompShop(shop)) return "pro";
+  if (!sub || sub.status === "frozen") return "free";
+  return sub.plan || "free";
+}
+async function planOf(shop) {
+  const sub = await db.subscription.findUnique({ where: { shop } });
+  return effectivePlan(sub, shop);
+}
+
+// ─── Bulk operations ─────────────────────────────────────────────────────────
+const M_BULK = `#graphql
+  mutation BackupBulkRun($query: String!) {
+    bulkOperationRunQuery(query: $query) {
+      bulkOperation { id status }
+      userErrors { field message code }
+    }
+  }`;
+const Q_BULK = `#graphql
+  query BackupBulkStatus($id: ID!) {
+    node(id: $id) {
+      ... on BulkOperation { id status errorCode objectCount url partialDataUrl }
+    }
+  }`;
+
+const BULK_MAX_MS = 3 * 60 * 60 * 1000;
+
+// Runs one bulk query and feeds every JSONL line to onLine, in order.
+// → { objects }
+export async function runBulk(admin, query, onLine) {
+  let op = null;
+  for (let attempt = 1; ; attempt++) {
+    const d = await gql(admin, M_BULK, { query });
+    const ue = d?.bulkOperationRunQuery?.userErrors || [];
+    if (!ue.length && d?.bulkOperationRunQuery?.bulkOperation) {
+      op = d.bulkOperationRunQuery.bulkOperation;
+      break;
+    }
+    // another bulk query on this store (ours or another app's): wait for it
+    if (attempt < 40 && ue.some((e) => /already in progress|in progress|limit/i.test(e.message))) {
+      await sleep(30 * 1000);
+      continue;
+    }
+    throw new Error(`bulk query refused: ${errs(ue) || "no operation returned"}`);
+  }
+  const started = Date.now();
+  let wait = 2000;
+  let node;
+  for (;;) {
+    await sleep(wait);
+    wait = Math.min(wait * 1.5, 15000);
+    const d = await gql(admin, Q_BULK, { id: op.id });
+    node = d?.node;
+    if (!node) throw new Error("bulk operation disappeared");
+    if (node.status === "COMPLETED") break;
+    if (["FAILED", "CANCELED", "CANCELLED", "EXPIRED"].includes(node.status)) {
+      throw new Error(`bulk operation ${node.status.toLowerCase()}${node.errorCode ? ` (${node.errorCode})` : ""}`);
+    }
+    if (Date.now() - started > BULK_MAX_MS) throw new Error("bulk operation took over 3 hours");
+  }
+  if (!node.url) return { objects: 0 };
+  const res = await fetch(node.url);
+  if (!res.ok || !res.body) throw new Error(`bulk result download ${res.status}`);
+  const rl = readline.createInterface({ input: Readable.fromWeb(res.body), crlfDelay: Infinity });
+  let objects = 0;
+  for await (const line of rl) {
+    if (!line.trim()) continue;
+    objects++;
+    await onLine(JSON.parse(line));
+  }
+  return { objects };
+}
+
+// ─── Small queries ───────────────────────────────────────────────────────────
+const Q_SHOP = `#graphql
+  query BackupShop {
+    shop { email contactEmail name myshopifyDomain }
+    publications(first: 50) { nodes { id } }
+  }`;
+const Q_LOCATIONS = `#graphql
+  query BackupLocations($cursor: String) {
+    locations(first: 100, after: $cursor, includeInactive: false) {
+      pageInfo { hasNextPage endCursor }
+      nodes { id isActive }
+    }
+  }`;
+const Q_CUSTOM_COLLECTIONS = `#graphql
+  query BackupCollections($cursor: String) {
+    collections(first: 250, after: $cursor, query: "collection_type:custom") {
+      pageInfo { hasNextPage endCursor }
+      nodes { id }
+    }
+  }`;
+const Q_PRODUCT_LIVE = `#graphql
+  query BackupLiveProduct($id: ID!) {
+    product(id: $id) {
+      id handle title descriptionHtml vendor productType tags status templateSuffix
+      isGiftCard giftCardTemplateSuffix requiresSellingPlan
+      seo { title description }
+      category { id }
+      options { name position values }
+      variants(first: 250) {
+        nodes {
+          id title position sku barcode price compareAtPrice taxable inventoryPolicy
+          selectedOptions { name value }
+          image { url }
+          inventoryItem {
+            tracked requiresShipping countryCodeOfOrigin harmonizedSystemCode
+            unitCost { amount }
+            measurement { weight { value unit } }
+          }
+          metafields(first: 100) { nodes { namespace key type value } }
+        }
+      }
+      media(first: 250) {
+        nodes {
+          id mediaContentType alt
+          ... on MediaImage { image { url } }
+          ... on ExternalVideo { originUrl }
+        }
+      }
+      metafields(first: 200) { nodes { namespace key type value } }
+      collections(first: 250) { nodes { id handle title ruleSet { appliedDisjunctively } } }
+    }
+  }`;
+const Q_BY_HANDLE = `#graphql
+  query BackupByHandle($handle: String!) {
+    productByIdentifier(identifier: { handle: $handle }) { id }
+  }`;
+const M_PRODUCT_SET = `#graphql
+  mutation BackupRestoreSet($input: ProductSetInput!, $identifier: ProductSetIdentifiers) {
+    productSet(input: $input, synchronous: true, identifier: $identifier) {
+      product { id }
+      userErrors { field message code }
+    }
+  }`;
+const M_PUBLISH = `#graphql
+  mutation BackupRestorePublish($id: ID!, $input: [PublicationInput!]!) {
+    publishablePublish(id: $id, input: $input) { userErrors { field message } }
+  }`;
+
+// The live product, normalised like a backup snapshot (null if it's gone).
+async function liveSnapshot(admin, gid) {
+  const d = await gql(admin, Q_PRODUCT_LIVE, { id: gid });
+  const p = d?.product;
+  if (!p) return null;
+  const raw = {
+    ...p,
+    variants: (p.variants?.nodes || []).map((v) => ({ ...v, metafields: v.metafields?.nodes || [] })),
+    media: p.media?.nodes || [],
+    metafields: p.metafields?.nodes || [],
+  };
+  const collections = (p.collections?.nodes || []).filter((c) => !c.ruleSet);
+  const snap = normalizeProduct(raw, { collections });
+  return { snap, variantIds: new Set(raw.variants.map((v) => v.id)), mediaIds: new Set(raw.media.map((m) => m.id)) };
+}
+
+// ─── One backup run ──────────────────────────────────────────────────────────
+const RUN_STALE_MS = 4 * 60 * 60 * 1000;
+const IMAGE_MAX_BYTES = 25 * 1024 * 1024;
+
+async function pool(limit) {
+  const running = new Set();
+  return {
+    async add(fn) {
+      while (running.size >= limit) await Promise.race(running);
+      const p = Promise.resolve()
+        .then(fn)
+        .finally(() => running.delete(p));
+      running.add(p);
+    },
+    async drain() {
+      await Promise.all([...running]);
+    },
+  };
+}
+
+// → { status, summary }
+export async function runBackup(shop, { trigger = "schedule" } = {}) {
+  const store = backupStore();
+  if (!store) return { status: "skipped", summary: "backup storage is not configured" };
+  const plan = await planOf(shop);
+  const rules = backupPlan(plan);
+  if (!rules) return { status: "skipped", summary: "plan has no backups" };
+
+  // a run left "running" by a machine that died
+  await db.backupRun.updateMany({
+    where: { shop, status: "running", startedAt: { lt: new Date(Date.now() - RUN_STALE_MS) } },
+    data: { status: "failed", finishedAt: new Date(), error: "interrupted (server restarted)" },
+  });
+  let run;
+  try {
+    run = await db.backupRun.create({ data: { shop, trigger } });
+  } catch (err) {
+    if (err?.code === "P2002") return { status: "skipped", summary: "a backup is already running" };
+    throw err;
+  }
+
+  const startedAt = new Date();
+  const stats = { productsSeen: 0, newVersions: 0, imagesStored: 0, bytesStored: 0, deletedFound: 0, overCap: 0, failed: 0 };
+  const problems = [];
+  try {
+    const admin = adminFor(shop);
+    const info = await gql(admin, Q_SHOP);
+    const pubIds = (info?.publications?.nodes || []).map((n) => n.id);
+    const alertEmail = info?.shop?.contactEmail || info?.shop?.email || null;
+
+    // what we already hold for this store
+    const known = new Map(
+      (
+        await db.backupProduct.findMany({
+          where: { shop },
+          select: { id: true, productGid: true, latestHash: true, deletedAt: true },
+        })
+      ).map((r) => [r.productGid, r]),
+    );
+    const images = await db.backupImage.findMany({ where: { shop }, select: { srcKey: true, sha256: true, r2Key: true } });
+    const bySrc = new Map(images.map((i) => [i.srcKey, i.r2Key]));
+    const bySha = new Map(images.map((i) => [i.sha256, i.r2Key]));
+
+    // 1) manual collections → membership per product
+    const cols = createCollectionIndex();
+    await runBulk(admin, COLLECTIONS_BULK_QUERY, (o) => cols.push(o));
+
+    // 2) products
+    const copyImage = async (src) => {
+      const sk = srcKeyOf(src);
+      if (bySrc.has(sk)) return bySrc.get(sk);
+      const res = await fetch(src.startsWith("http") ? src : `https:${src}`);
+      if (!res.ok) throw new Error(`image ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > IMAGE_MAX_BYTES) throw new Error("image over 25 MB");
+      const sha = createHash("sha256").update(buf).digest("hex");
+      let key = bySha.get(sha);
+      if (!key) {
+        key = imageKey(shop, sha, cleanFileName(fileNameOf(src)));
+        await store.put(key, buf, res.headers.get("content-type") || "application/octet-stream");
+        bySha.set(sha, key);
+        stats.imagesStored++;
+        stats.bytesStored += buf.length;
+      }
+      await db.backupImage.upsert({
+        where: { shop_srcKey: { shop, srcKey: sk } },
+        update: {},
+        create: { shop, srcKey: sk, sha256: sha, r2Key: key, bytes: buf.length },
+      });
+      bySrc.set(sk, key);
+      return key;
+    };
+
+    const seen = new Set();
+    const unchanged = [];
+    const work = await pool(4);
+    let kept = 0;
+    const handle = async (raw) => {
+      const snap = normalizeProduct(raw, { collections: cols.byProduct.get(raw.id) || [], pubIds });
+      for (const m of snap.media) {
+        if (m.type !== "IMAGE" || !m.src) continue;
+        try {
+          m.key = await copyImage(m.src);
+        } catch (err) {
+          problems.push(`${snap.handle}: image ${fileNameOf(m.src)} not copied (${short(err)})`);
+        }
+      }
+      const hash = snapshotHash(snap);
+      const prev = known.get(snap.id);
+      const now = new Date();
+      if (prev && prev.latestHash === hash && !prev.deletedAt) {
+        unchanged.push(snap.id);
+        return;
+      }
+      const body = packJson(snap);
+      const key = versionKey(shop, snap.id, hash);
+      await store.put(key, body, "application/gzip");
+      await db.productVersion.create({ data: { shop, productGid: snap.id, hash, r2Key: key, bytes: body.length, capturedAt: now } });
+      const fields = {
+        handle: snap.handle,
+        title: snap.title.slice(0, 255),
+        skus: skusOf(snap) || null,
+        status: snap.status,
+        latestHash: hash,
+        lastSeenAt: now,
+        lastChangedAt: now,
+        imageCount: snap.media.filter((m) => m.type === "IMAGE").length,
+        deletedAt: null,
+        deletedVia: null,
+      };
+      await db.backupProduct.upsert({
+        where: { shop_productGid: { shop, productGid: snap.id } },
+        update: { ...fields, versionCount: { increment: 1 } },
+        create: { shop, productGid: snap.id, ...fields },
+      });
+      stats.newVersions++;
+      stats.bytesStored += body.length;
+    };
+
+    const asm = createProductAssembler(async (raw) => {
+      stats.productsSeen++;
+      seen.add(raw.id);
+      if (kept >= rules.maxProducts && !known.has(raw.id)) {
+        stats.overCap++;
+        return;
+      }
+      kept++;
+      await work.add(() =>
+        handle(raw).catch((err) => {
+          stats.failed++;
+          problems.push(`${raw.handle || raw.id}: ${short(err)}`);
+        }),
+      );
+    });
+    await runBulk(admin, productsBulkQuery(pubIds), (o) => asm.push(o));
+    const { orphans } = await asm.end();
+    await work.drain();
+
+    for (let i = 0; i < unchanged.length; i += 500) {
+      await db.backupProduct.updateMany({
+        where: { shop, productGid: { in: unchanged.slice(i, i + 500) } },
+        data: { lastSeenAt: startedAt },
+      });
+    }
+
+    // 3) deleted since the last run: held, not deleted yet, and not read now.
+    // Only trusted when the read was clean.
+    if (!orphans) {
+      const gone = [...known.values()].filter((r) => !r.deletedAt && !seen.has(r.productGid)).map((r) => r.productGid);
+      for (let i = 0; i < gone.length; i += 500) {
+        await db.backupProduct.updateMany({
+          where: { shop, productGid: { in: gone.slice(i, i + 500) }, deletedAt: null },
+          data: { deletedAt: startedAt, deletedVia: "check" },
+        });
+      }
+      stats.deletedFound = gone.length;
+    } else {
+      problems.push(`${orphans} line(s) of the product read couldn't be matched; deletions not checked this time`);
+    }
+
+    // 4) stock levels, one sheet per run (used when re-creating a product)
+    let sKey = null;
+    try {
+      const stock = createStockIndex();
+      await runBulk(admin, STOCK_BULK_QUERY, (o) => stock.push(o));
+      sKey = stockKey(shop, run.id);
+      const body = packJson(stock.sheet);
+      await store.put(sKey, body, "application/gzip");
+      stats.bytesStored += body.length;
+    } catch (err) {
+      problems.push(`stock levels not saved (${short(err)})`);
+    }
+
+    const status = stats.failed ? "partial" : "ok";
+    const summary =
+      `${stats.productsSeen} products checked, ${stats.newVersions} new version(s), ${stats.imagesStored} new image(s)` +
+      (stats.deletedFound ? `, ${stats.deletedFound} deleted since last backup` : "") +
+      (stats.overCap ? `, ${stats.overCap} over the plan's ${rules.maxProducts}-product limit` : "") +
+      (stats.failed ? `, ${stats.failed} failed` : "");
+    await db.backupRun.update({
+      where: { id: run.id },
+      data: {
+        status,
+        finishedAt: new Date(),
+        productsSeen: stats.productsSeen,
+        newVersions: stats.newVersions,
+        imagesStored: stats.imagesStored,
+        bytesStored: stats.bytesStored,
+        deletedFound: stats.deletedFound,
+        stockKey: sKey,
+        summary,
+        error: problems.length ? problems.slice(0, 20).join("\n").slice(0, 4000) : null,
+      },
+    });
+    await db.storeBackup.update({
+      where: { shop },
+      data: {
+        lastRunAt: startedAt,
+        lastOkAt: new Date(),
+        lastStatus: status,
+        lastSummary: summary,
+        lastError: problems[0] || null,
+        productCount: stats.productsSeen,
+        overCap: stats.overCap,
+        ...(alertEmail ? { alertEmail } : {}),
+      },
+    });
+    await pruneStockSheets(shop).catch(() => {});
+    return { status, summary };
+  } catch (err) {
+    const msg = short(err);
+    await db.backupRun.update({ where: { id: run.id }, data: { status: "failed", finishedAt: new Date(), error: msg } }).catch(() => {});
+    await db.storeBackup
+      .update({ where: { shop }, data: { lastRunAt: startedAt, lastStatus: "failed", lastError: msg } })
+      .catch(() => {});
+    return { status: "failed", summary: msg };
+  }
+}
+
+// Stock sheets older than STOCK_SHEET_DAYS go, except the newest one.
+async function pruneStockSheets(shop) {
+  const cutoff = new Date(Date.now() - STOCK_SHEET_DAYS * 24 * 3600 * 1000);
+  const latest = await db.backupRun.findFirst({
+    where: { shop, stockKey: { not: null } },
+    orderBy: { startedAt: "desc" },
+    select: { id: true },
+  });
+  const old = await db.backupRun.findMany({
+    where: { shop, stockKey: { not: null }, startedAt: { lt: cutoff }, ...(latest ? { id: { not: latest.id } } : {}) },
+    select: { id: true, stockKey: true },
+  });
+  if (!old.length) return;
+  await backupStore().remove(old.map((r) => r.stockKey));
+  await db.backupRun.updateMany({ where: { id: { in: old.map((r) => r.id) } }, data: { stockKey: null } });
+}
+
+// ─── Deletions (webhook) and the alert ───────────────────────────────────────
+export async function recordDeletion(shop, numericId) {
+  if (!numericId) return;
+  const gid = `gid://shopify/Product/${numericId}`;
+  await db.productDeletion.create({ data: { shop, productGid: gid } });
+  await db.backupProduct.updateMany({
+    where: { shop, productGid: gid, deletedAt: null },
+    data: { deletedAt: new Date(), deletedVia: "webhook" },
+  });
+  const since = new Date(Date.now() - DELETE_ALERT.windowMinutes * 60 * 1000);
+  const recentDeletes = await db.productDeletion.count({ where: { shop, deletedAt: { gte: since } } });
+  const row = await db.storeBackup.findUnique({ where: { shop } });
+  if (!shouldAlert({ recentDeletes, lastAlertAt: row?.lastAlertAt })) return;
+
+  // claim the alert so a burst of webhooks sends one email
+  const cooldown = new Date(Date.now() - DELETE_ALERT.cooldownHours * 3600 * 1000);
+  if (row) {
+    const claimed = await db.storeBackup.updateMany({
+      where: { shop, OR: [{ lastAlertAt: null }, { lastAlertAt: { lt: cooldown } }] },
+      data: { lastAlertAt: new Date() },
+    });
+    if (claimed.count !== 1) return;
+  } else {
+    try {
+      await db.storeBackup.create({ data: { shop, enabled: false, lastAlertAt: new Date(), nextRunAt: new Date(8.64e15) } });
+    } catch {
+      return; // another webhook created it first and sends the email
+    }
+  }
+  await sendDeletionAlert(shop, recentDeletes, row?.alertEmail).catch((err) =>
+    console.error("[store-backup] alert failed:", short(err)),
+  );
+}
+
+const appUrl = (shop) =>
+  `https://admin.shopify.com/store/${String(shop).replace(/\.myshopify\.com$/, "")}/apps/${process.env.SHOPIFY_API_KEY || "585da15efd020b39fd2f3cd76f38c4ef"}/app/backups`;
+
+async function sendDeletionAlert(shop, count, knownEmail) {
+  let to = knownEmail;
+  if (!to) {
+    const d = await gql(adminFor(shop), Q_SHOP).catch(() => null);
+    to = d?.shop?.contactEmail || d?.shop?.email;
+  }
+  if (!to) return;
+  const plan = await planOf(shop);
+  const covered = !!backupPlan(plan);
+  const held = covered ? await db.backupProduct.count({ where: { shop, deletedAt: { not: null }, restoredAt: null } }) : 0;
+  const subject = `${count} products were just deleted from ${shop}`;
+  const body = covered
+    ? `<p><b>${count} products</b> were deleted from your store in the last ${DELETE_ALERT.windowMinutes} minutes.</p>
+       <p>If that wasn't on purpose, ${APP_NAME} has them backed up (${held} deleted product(s) can be restored). Open Backups to restore them in one click, with their images, variants and prices.</p>
+       <p><a href="${esc(appUrl(shop))}">Open Backups</a></p>`
+    : `<p><b>${count} products</b> were deleted from your store in the last ${DELETE_ALERT.windowMinutes} minutes.</p>
+       <p>If that wasn't on purpose: ${APP_NAME} can keep a daily backup of every product and bring deleted ones back in one click. Backups are part of every paid plan.</p>
+       <p><a href="${esc(appUrl(shop))}">See Backups</a></p>`;
+  await sendEmail({ type: "alert", shop, to, subject, html: body, text: body.replace(/<[^>]+>/g, "") });
+}
+
+// ─── Plan changes, purge ─────────────────────────────────────────────────────
+async function sendPurgeWarning(shop, to, when) {
+  if (!to) return;
+  const date = when.toISOString().slice(0, 10);
+  const html = `<p>Your store is no longer on a paid ${APP_NAME} plan, so product backups have stopped.</p>
+    <p>Your saved backups will be <b>deleted on ${date}</b>. Choose any paid plan before then to keep them, or restore what you need now.</p>
+    <p><a href="${esc(appUrl(shop))}">Open Backups</a></p>`;
+  await sendEmail({ type: "alert", shop, to, subject: `Your product backups will be deleted on ${date}`, html, text: html.replace(/<[^>]+>/g, "") });
+}
+
+export async function deleteAllBackups(shop) {
+  const store = backupStore();
+  if (store) {
+    const keys = await store.list(shopPrefix(shop));
+    if (keys.length) await store.remove(keys);
+  }
+  await db.$transaction([
+    db.productVersion.deleteMany({ where: { shop } }),
+    db.backupProduct.deleteMany({ where: { shop } }),
+    db.backupImage.deleteMany({ where: { shop } }),
+    db.backupRun.deleteMany({ where: { shop } }),
+    db.backupRestore.deleteMany({ where: { shop } }),
+    db.productDeletion.deleteMany({ where: { shop } }),
+    db.storeBackup.deleteMany({ where: { shop } }),
+  ]);
+}
+
+// Paid stores get a row (first backup soon); rows whose store dropped to Free
+// get a purge date and a warning; re-subscribed stores lose theirs; due purges run.
+let lastPlanPass = 0;
+export async function reconcilePlans(now = new Date()) {
+  if (now.getTime() - lastPlanPass < 10 * 60 * 1000) return [];
+  lastPlanPass = now.getTime();
+  const out = [];
+  const subs = await db.subscription.findMany({ select: { shop: true, plan: true, status: true } });
+  const rows = new Map((await db.storeBackup.findMany()).map((r) => [r.shop, r]));
+  const planByShop = new Map(subs.map((s) => [s.shop, effectivePlan(s, s.shop)]));
+  for (const [shop, plan] of planByShop) {
+    if (backupPlan(plan) && !rows.has(shop)) {
+      const installed = await db.session.count({ where: { shop } });
+      if (!installed) continue;
+      await db.storeBackup.create({ data: { shop, nextRunAt: new Date(now.getTime() + 60 * 1000) } }).catch(() => {});
+      out.push(`${shop}: backups on`);
+    }
+  }
+  for (const row of rows.values()) {
+    const plan = planByShop.get(row.shop) || effectivePlan(null, row.shop);
+    const holds = row.lastOkAt || (await db.backupProduct.count({ where: { shop: row.shop } })) > 0;
+    if (backupPlan(plan)) {
+      const data = {};
+      if (row.purgeAfter) Object.assign(data, { purgeAfter: null, purgeWarnedAt: null });
+      if (!row.enabled) Object.assign(data, { enabled: true, nextRunAt: new Date(now.getTime() + 60 * 1000) });
+      if (Object.keys(data).length) {
+        await db.storeBackup.update({ where: { shop: row.shop }, data });
+        out.push(`${row.shop}: backups on again`);
+      }
+      continue;
+    }
+    if (!holds) continue;
+    if (row.purgeAfter && row.purgeAfter <= now) {
+      await deleteAllBackups(row.shop);
+      out.push(`${row.shop}: backups deleted (plan ended ${PURGE_GRACE_DAYS}+ days ago)`);
+      continue;
+    }
+    const { purgeAfter } = purgeAfterFor(plan, row.purgeAfter, now);
+    if (purgeAfter !== undefined && purgeAfter !== null) {
+      await db.storeBackup.update({ where: { shop: row.shop }, data: { purgeAfter, enabled: false } });
+      if (!row.purgeWarnedAt) {
+        await sendPurgeWarning(row.shop, row.alertEmail, purgeAfter).catch(() => {});
+        await db.storeBackup.update({ where: { shop: row.shop }, data: { purgeWarnedAt: now } });
+      }
+      out.push(`${row.shop}: backups stop, delete on ${purgeAfter.toISOString().slice(0, 10)}`);
+    }
+  }
+  await db.productDeletion.deleteMany({ where: { deletedAt: { lt: new Date(now.getTime() - 24 * 3600 * 1000) } } });
+  return out;
+}
+
+// ─── Scheduler ───────────────────────────────────────────────────────────────
+const g = global;
+export async function runDueBackups(now = new Date()) {
+  if (!backupStore()) return [];
+  const notes = await reconcilePlans(now).catch((err) => [`plans: ${short(err)}`]);
+  if (g.zsBackupBusy) return notes;
+  const due = await db.storeBackup.findMany({
+    where: { enabled: true, purgeAfter: null, nextRunAt: { lte: now } },
+    orderBy: { nextRunAt: "asc" },
+    take: 5,
+  });
+  for (const row of due) {
+    const plan = await planOf(row.shop);
+    const next = nextBackupAt(plan, row.shop, now) || new Date(now.getTime() + 24 * 3600 * 1000);
+    const claimed = await db.storeBackup.updateMany({
+      where: { shop: row.shop, enabled: true, nextRunAt: { lte: now } },
+      data: { nextRunAt: next },
+    });
+    if (claimed.count !== 1) continue;
+    g.zsBackupBusy = true;
+    const trigger = row.manualRunAt && now - row.manualRunAt < 10 * 60 * 1000 ? "manual" : "schedule";
+    // runs in the background; the ticker keeps ticking
+    runBackup(row.shop, { trigger })
+      .then((r) => console.log("[store-backup]", row.shop, r.status, r.summary))
+      .catch((err) => console.error("[store-backup]", row.shop, short(err)))
+      .finally(() => {
+        g.zsBackupBusy = false;
+      });
+    notes.push(`${row.shop}: backup started`);
+    break; // one store at a time per machine
+  }
+  return notes;
+}
+
+// "Back up now": → { ok, error? }
+export async function requestManualBackup(shop) {
+  const row = await db.storeBackup.findUnique({ where: { shop } });
+  if (!row || !row.enabled) return { ok: false, error: "Backups are not on for this store." };
+  if (row.manualRunAt && Date.now() - row.manualRunAt.getTime() < MANUAL_BACKUP_COOLDOWN_MS) {
+    return { ok: false, error: "A backup was started a few minutes ago. Please wait a little before starting another." };
+  }
+  const running = await db.backupRun.count({ where: { shop, status: "running" } });
+  if (running) return { ok: false, error: "A backup is running right now." };
+  await db.storeBackup.update({ where: { shop }, data: { nextRunAt: new Date(), manualRunAt: new Date() } });
+  return { ok: true };
+}
+
+// Turn backups on for a store that just picked a paid plan (no wait for the pass).
+export async function ensureBackupRow(shop) {
+  const plan = await planOf(shop);
+  if (!backupPlan(plan)) return null;
+  return db.storeBackup.upsert({
+    where: { shop },
+    update: {},
+    create: { shop, nextRunAt: new Date(Date.now() + 60 * 1000) },
+  });
+}
+
+// ─── Reading backups (UI) ────────────────────────────────────────────────────
+export async function backupOverview(shop) {
+  const plan = await planOf(shop);
+  const row = await db.storeBackup.findUnique({ where: { shop } });
+  const [held, deleted, versions, lastRuns, restores, bytes] = await Promise.all([
+    db.backupProduct.count({ where: { shop, deletedAt: null } }),
+    db.backupProduct.count({ where: { shop, deletedAt: { not: null }, restoredAt: null } }),
+    db.productVersion.count({ where: { shop } }),
+    db.backupRun.findMany({ where: { shop }, orderBy: { startedAt: "desc" }, take: 8 }),
+    db.backupRestore.findMany({ where: { shop }, orderBy: { createdAt: "desc" }, take: 5 }),
+    db.backupRun.aggregate({ where: { shop }, _sum: { bytesStored: true } }),
+  ]);
+  return {
+    plan,
+    rules: backupPlan(plan),
+    configured: !!backupStore(),
+    row,
+    held,
+    deleted,
+    versions,
+    bytes: bytes._sum.bytesStored || 0,
+    runs: lastRuns,
+    restores,
+  };
+}
+
+export async function listProducts(shop, { q = "", deleted = false, take = 50, skip = 0 } = {}) {
+  const term = q.trim();
+  const where = {
+    shop,
+    ...(deleted ? { deletedAt: { not: null }, restoredAt: null } : {}),
+    ...(term
+      ? { OR: [{ title: { contains: term, mode: "insensitive" } }, { handle: { contains: term, mode: "insensitive" } }, { skus: { contains: term, mode: "insensitive" } }] }
+      : {}),
+  };
+  const [rows, total] = await Promise.all([
+    db.backupProduct.findMany({ where, orderBy: deleted ? { deletedAt: "desc" } : { title: "asc" }, take, skip }),
+    db.backupProduct.count({ where }),
+  ]);
+  return { rows, total };
+}
+
+// Versions of one product, newest first, each with what changed from the one before.
+export async function productHistory(shop, productGid, { limit = 30 } = {}) {
+  const product = await db.backupProduct.findUnique({ where: { shop_productGid: { shop, productGid } } });
+  if (!product) return null;
+  const versions = await db.productVersion.findMany({
+    where: { shop, productGid },
+    orderBy: { capturedAt: "desc" },
+    take: limit + 1,
+  });
+  const store = backupStore();
+  const snaps = await Promise.all(versions.map(async (v) => (store ? unpackJson(await store.get(v.r2Key)) : null)));
+  const list = versions.slice(0, limit).map((v, i) => ({
+    id: v.id,
+    capturedAt: v.capturedAt,
+    bytes: v.bytes,
+    title: snaps[i]?.title,
+    price: snaps[i]?.variants?.[0]?.price,
+    variants: snaps[i]?.variants?.length || 0,
+    images: (snaps[i]?.media || []).filter((m) => m.type === "IMAGE").length,
+    changes: snaps[i] ? changedFields(snaps[i + 1] || null, snaps[i]) : [],
+  }));
+  return { product, versions: list, more: versions.length > limit };
+}
+
+// What restoring this version would change on the live product.
+export async function restorePreview(shop, versionId) {
+  const v = await db.productVersion.findFirst({ where: { id: versionId, shop } });
+  if (!v) return { error: "Version not found." };
+  const snap = unpackJson(await backupStore().get(v.r2Key));
+  const live = await liveSnapshot(adminFor(shop), v.productGid).catch(() => null);
+  if (!live) return { gone: true, rows: [], snap: { title: snap.title, handle: snap.handle } };
+  return { gone: false, rows: diffSnapshots(live.snap, snap), snap: { title: snap.title, handle: snap.handle } };
+}
+
+// ─── Restore ─────────────────────────────────────────────────────────────────
+// items: [{ productGid, versionId? }] — no versionId = the newest version
+export async function startRestore(shop, items, { onHandleTaken = "skip", restoreStock = true } = {}) {
+  if (!backupStore()) return { error: "Backup storage is not configured." };
+  if (!backupPlan(await planOf(shop))) return { error: "Restoring needs a paid plan." };
+  const clean = (items || []).filter((i) => i?.productGid).slice(0, 10000);
+  if (!clean.length) return { error: "Nothing selected." };
+  const running = await db.backupRestore.count({ where: { shop, status: "running" } });
+  if (running) return { error: "A restore is already running. Wait for it to finish." };
+  const job = await db.backupRestore.create({
+    data: {
+      shop,
+      itemsJson: JSON.stringify(clean),
+      onHandleTaken: onHandleTaken === "overwrite" ? "overwrite" : "skip",
+      restoreStock: !!restoreStock,
+      total: clean.length,
+    },
+  });
+  runRestore(job.id).catch((err) => console.error("[store-backup] restore", job.id, short(err)));
+  return { id: job.id };
+}
+
+export async function cancelRestore(shop, id) {
+  await db.backupRestore.updateMany({ where: { id, shop, status: "running" }, data: { cancelRequested: true } });
+}
+
+async function pagedIds(admin, query, root) {
+  const ids = new Set();
+  let cursor = null;
+  for (let page = 0; page < 200; page++) {
+    const d = await gql(admin, query, { cursor });
+    const conn = d?.[root];
+    for (const n of conn?.nodes || []) if (n.isActive !== false) ids.add(n.id);
+    if (!conn?.pageInfo?.hasNextPage) break;
+    cursor = conn.pageInfo.endCursor;
+  }
+  return ids;
+}
+
+async function restoreOne(admin, shop, item, ctx) {
+  const store = backupStore();
+  const bp = await db.backupProduct.findUnique({ where: { shop_productGid: { shop, productGid: item.productGid } } });
+  if (!bp) return { status: "failed", error: "not in the backup" };
+  const version = item.versionId
+    ? await db.productVersion.findFirst({ where: { id: item.versionId, shop, productGid: item.productGid } })
+    : await db.productVersion.findFirst({ where: { shop, productGid: item.productGid }, orderBy: { capturedAt: "desc" } });
+  if (!version) return { status: "failed", error: "no saved version" };
+  const buf = await store.get(version.r2Key);
+  if (!buf) return { status: "failed", error: "saved copy is missing from storage" };
+  const snap = unpackJson(buf);
+
+  let existing = null;
+  let targetId = null;
+  const live = await liveSnapshot(admin, item.productGid).catch(() => null);
+  if (live) {
+    existing = { variantIds: live.variantIds, mediaIds: live.mediaIds };
+    targetId = item.productGid;
+  } else {
+    const h = await gql(admin, Q_BY_HANDLE, { handle: snap.handle });
+    const other = h?.productByIdentifier?.id;
+    if (other) {
+      if (ctx.onHandleTaken !== "overwrite") {
+        return { status: "skipped", error: `another product already uses the handle "${snap.handle}"` };
+      }
+      const o = await liveSnapshot(admin, other);
+      existing = o ? { variantIds: o.variantIds, mediaIds: o.mediaIds } : null;
+      targetId = other;
+    }
+  }
+
+  // signed R2 links for the images Shopify has to fetch again
+  const urls = new Map();
+  for (const m of snap.media || []) {
+    if (m.type === "IMAGE" && m.key && !existing?.mediaIds?.has(m.id)) urls.set(m.id, await store.signedUrl(m.key));
+  }
+  const stock = !existing && ctx.restoreStock ? (await ctx.stockSheet())?.[item.productGid] || null : null;
+
+  let lastErr = "";
+  for (const skip of RESTORE_FALLBACKS) {
+    const { input, notes } = productSetInput(snap, {
+      imageUrl: (m) => urls.get(m.id) || null,
+      existing,
+      collections: ctx.collections,
+      locations: ctx.locations,
+      stock,
+      skip,
+    });
+    const d = await gql(admin, M_PRODUCT_SET, { input, identifier: targetId ? { id: targetId } : null });
+    const ue = d?.productSet?.userErrors || [];
+    const newId = d?.productSet?.product?.id;
+    if (!ue.length && newId) {
+      const pubs = (snap.publications || []).filter((p) => ctx.publications.has(p));
+      if (pubs.length) {
+        await gql(admin, M_PUBLISH, { id: newId, input: pubs.map((publicationId) => ({ publicationId })) }).catch(() => {});
+      }
+      if (newId !== item.productGid) {
+        // keep the history on the product as it now exists
+        await db.$transaction([
+          db.productVersion.updateMany({ where: { shop, productGid: item.productGid }, data: { productGid: newId } }),
+          db.backupProduct.deleteMany({ where: { shop, productGid: newId } }),
+          db.backupProduct.update({
+            where: { id: bp.id },
+            data: { productGid: newId, deletedAt: null, deletedVia: null, restoredAt: new Date(), restoredAs: newId },
+          }),
+        ]);
+      } else {
+        await db.backupProduct.update({ where: { id: bp.id }, data: { deletedAt: null, deletedVia: null, restoredAt: new Date() } });
+      }
+      const note = [fallbackNote(skip), ...notes].filter(Boolean).join("; ");
+      return { status: "restored", note, newId };
+    }
+    lastErr = errs(ue) || "Shopify returned no product";
+  }
+  return { status: "failed", error: lastErr };
+}
+
+export async function runRestore(id) {
+  const job = await db.backupRestore.findUnique({ where: { id } });
+  if (!job || job.status !== "running") return;
+  const shop = job.shop;
+  const items = JSON.parse(job.itemsJson);
+  const log = [];
+  const admin = adminFor(shop);
+  let sheet;
+  const ctx = {
+    onHandleTaken: job.onHandleTaken,
+    restoreStock: job.restoreStock,
+    collections: await pagedIds(admin, Q_CUSTOM_COLLECTIONS, "collections"),
+    locations: await pagedIds(admin, Q_LOCATIONS, "locations"),
+    publications: new Set(((await gql(admin, Q_SHOP))?.publications?.nodes || []).map((n) => n.id)),
+    stockSheet: async () => {
+      if (sheet !== undefined) return sheet;
+      const run = await db.backupRun.findFirst({ where: { shop, stockKey: { not: null } }, orderBy: { startedAt: "desc" } });
+      const buf = run ? await backupStore().get(run.stockKey) : null;
+      sheet = buf ? unpackJson(buf) : null;
+      return sheet;
+    },
+  };
+  const counts = { done: job.done, restored: job.restored, failed: job.failed, skipped: job.skipped };
+  for (let i = job.done; i < items.length; i++) {
+    if (i % 10 === 0) {
+      const fresh = await db.backupRestore.findUnique({ where: { id }, select: { cancelRequested: true } });
+      if (fresh?.cancelRequested) {
+        await db.backupRestore.update({
+          where: { id },
+          data: { ...counts, status: "stopped", finishedAt: new Date(), logJson: JSON.stringify(log.slice(-500)) },
+        });
+        return;
+      }
+    }
+    let r;
+    try {
+      r = await restoreOne(admin, shop, items[i], ctx);
+    } catch (err) {
+      r = { status: "failed", error: short(err) };
+    }
+    counts.done++;
+    if (r.status === "restored") counts.restored++;
+    else if (r.status === "skipped") counts.skipped++;
+    else counts.failed++;
+    const bp = await db.backupProduct.findFirst({
+      where: { shop, productGid: { in: [items[i].productGid, r.newId].filter(Boolean) } },
+      select: { title: true },
+    });
+    log.push({ t: bp?.title || items[i].productGid, s: r.status, m: r.error || r.note || "" });
+    if (counts.done % 5 === 0 || counts.done === items.length) {
+      await db.backupRestore.update({ where: { id }, data: { ...counts, logJson: JSON.stringify(log.slice(-500)) } });
+    }
+  }
+  const status = counts.failed ? (counts.restored ? "partial" : "failed") : "completed";
+  await db.backupRestore.update({
+    where: { id },
+    data: { ...counts, status, finishedAt: new Date(), logJson: JSON.stringify(log.slice(-500)) },
+  });
+}
+
+// After a restart, a restore that was running picks up where it stopped.
+export async function resumeRestores() {
+  if (g.zsRestoresResumed) return;
+  g.zsRestoresResumed = true;
+  const open = await db.backupRestore.findMany({ where: { status: "running" }, select: { id: true } });
+  for (const r of open) runRestore(r.id).catch((err) => console.error("[store-backup] resume", r.id, short(err)));
+}
+
+export const __test = { urlPath, effectivePlan };

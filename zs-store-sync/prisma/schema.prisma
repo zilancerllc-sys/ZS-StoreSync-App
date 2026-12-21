@@ -445,3 +445,132 @@ model MigrationQuote {
   // ('requested', 'quoted'): one open quote per store. Prisma cannot express a
   // partial index, so it does not appear here — do not drop it as drift.
 }
+
+// ── Store backup: the store's OWN products, on a schedule ────────────────────
+// Only a small index lives here (Supabase free plan). Snapshot bodies and image
+// copies are in R2 (lib/backup-store.server.js). See store-backup.server.js.
+model StoreBackup {
+  shop          String    @id
+  enabled       Boolean   @default(true)
+  nextRunAt     DateTime  @default(now())   // claim marker, like SyncSchedule
+  lastRunAt     DateTime?
+  lastOkAt      DateTime?
+  lastStatus    String?   // ok | partial | failed
+  lastSummary   String?
+  lastError     String?
+  productCount  Int       @default(0)       // products on the store at the last run
+  overCap       Int       @default(0)       // products the plan's cap left out
+  alertEmail    String?                     // store owner's email (shop.email)
+  lastAlertAt   DateTime?
+  // set when the plan drops to Free: every backup of the store is deleted then
+  purgeAfter    DateTime?
+  purgeWarnedAt DateTime?
+  manualRunAt   DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([nextRunAt])
+  @@index([purgeAfter])
+}
+
+model BackupProduct {
+  id            String    @id @default(cuid())
+  shop          String
+  productGid    String
+  handle        String
+  title         String
+  skus          String?                     // for search
+  status        String?
+  latestHash    String
+  versionCount  Int       @default(1)
+  firstSeenAt   DateTime  @default(now())
+  lastSeenAt    DateTime
+  lastChangedAt DateTime
+  deletedAt     DateTime?
+  deletedVia    String?   // webhook | check
+  restoredAt    DateTime?
+  restoredAs    String?   // the new product's gid
+  imageCount    Int       @default(0)
+
+  @@unique([shop, productGid])
+  @@index([shop, deletedAt])
+  @@index([shop, lastSeenAt])
+}
+
+model ProductVersion {
+  id          String   @id @default(cuid())
+  shop        String
+  productGid  String
+  hash        String
+  r2Key       String
+  bytes       Int
+  capturedAt  DateTime @default(now())
+
+  @@index([shop, productGid, capturedAt])
+}
+
+// One stored copy per image file (srcKey = sha1 of the CDN path); files with
+// the same bytes share an R2 object.
+model BackupImage {
+  shop      String
+  srcKey    String
+  sha256    String
+  r2Key     String
+  bytes     Int
+  createdAt DateTime @default(now())
+
+  @@id([shop, srcKey])
+  @@index([shop, sha256])
+}
+
+model BackupRun {
+  id            String    @id @default(cuid())
+  shop          String
+  trigger       String    @default("schedule") // schedule | manual
+  status        String    @default("running")  // running | ok | partial | failed
+  startedAt     DateTime  @default(now())
+  finishedAt    DateTime?
+  productsSeen  Int       @default(0)
+  newVersions   Int       @default(0)
+  imagesStored  Int       @default(0)
+  bytesStored   Int       @default(0)
+  deletedFound  Int       @default(0)
+  stockKey      String?
+  summary       String?
+  error         String?
+
+  @@index([shop, startedAt])
+  // NOTE: migration 20261221120000_store_backup also creates a PARTIAL unique
+  // index BackupRun_one_running_per_shop on (shop) WHERE status = 'running'.
+}
+
+// products/delete webhooks, for the "many products vanished" alert (all plans)
+model ProductDeletion {
+  id         String   @id @default(cuid())
+  shop       String
+  productGid String
+  deletedAt  DateTime @default(now())
+
+  @@index([shop, deletedAt])
+}
+
+// A restore the merchant asked for: a list of { productGid, versionId? }.
+model BackupRestore {
+  id              String    @id @default(cuid())
+  shop            String
+  status          String    @default("running") // running | completed | partial | failed | stopped
+  itemsJson       String    @db.Text
+  onHandleTaken   String    @default("skip")    // skip | overwrite
+  restoreStock    Boolean   @default(true)
+  total           Int       @default(0)
+  done            Int       @default(0)
+  restored        Int       @default(0)
+  failed          Int       @default(0)
+  skipped         Int       @default(0)
+  cancelRequested Boolean   @default(false)
+  logJson         String?   @db.Text
+  createdAt       DateTime  @default(now())
+  finishedAt      DateTime?
+
+  @@index([shop, createdAt])
+}

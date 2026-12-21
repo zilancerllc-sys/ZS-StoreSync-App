@@ -496,6 +496,9 @@ const SYNC_FEATURE = {
 };
 
 // Every plan has every data type; only the limits and the sync cadence differ.
+// Store backup (store-backup-core.js BACKUP_PLANS; not imported: it uses node modules)
+const STORE_BACKUP = { starter: { n: 500 }, growth: { n: 5000 }, pro: { every6h: true } };
+
 function buildFeatures(planId, L, t) {
   if (!SYNC_FEATURE[planId]) return [];
   const sync = SYNC_FEATURE[planId];
@@ -538,6 +541,14 @@ function buildFeatures(planId, L, t) {
     { text: t(sync.text), ok: sync.ok },
     { text: t("Price rules on sync (markup, markdown, rounding)"), ok: planHas(planId, "priceRules") },
     { text: t("Backup before sync, one-click restore (30 days)"), ok: planHas(planId, "backups") },
+    {
+      text: STORE_BACKUP[planId]?.every6h
+        ? t("Product backup every 6 hours, restore any saved version")
+        : STORE_BACKUP[planId]
+          ? t("Daily product backup (up to {n} products), restore any saved version", { n: fmt(STORE_BACKUP[planId].n) })
+          : t("Daily product backup and one-click restore"),
+      ok: !!STORE_BACKUP[planId],
+    },
     { text: t("Live stock sync from the source store"), ok: planHas(planId, "liveInventory") },
     { text: t("Theme copy as an unpublished theme (once Shopify approves the theme permission)"), ok: (L.theme || 0) > 0 },
   ];
