@@ -1023,5 +1023,7 @@
   "Cancel subscription": "Abo kündigen",
   "Switch to annual billing": "Auf jährliche Abrechnung umstellen",
   "Switch to monthly billing": "Auf monatliche Abrechnung umstellen",
-  "Switch to monthly at period end": "Zum Ende des Zeitraums auf monatlich umstellen"
+  "Switch to monthly at period end": "Zum Ende des Zeitraums auf monatlich umstellen",
+  "That looks like a custom domain. Use the store's .myshopify.com address: open ZS Store Sync & Backup on that store, choose “Copy FROM this store”, and copy the address shown there.": "Das sieht nach einer eigenen Domain aus. Verwende die .myshopify.com-Adresse des Shops: Öffne ZS Store Sync & Backup in diesem Shop, wähle „Von diesem Shop kopieren“ und kopiere die dort angezeigte Adresse.",
+  "Enter the other store's address, like my-store.myshopify.com": "Gib die Adresse des anderen Shops ein, z. B. my-store.myshopify.com"
 }

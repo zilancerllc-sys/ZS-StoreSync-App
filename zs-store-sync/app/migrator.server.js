@@ -111,6 +111,7 @@ import { remapReferenceList, isShopGid, typeStats, stockItemAllowed } from "./li
 import { keepGoodMetafields, metafieldErrorIndexes, mentionsMetafields } from "./lib/metafield-errors.js";
 import { missingAddresses, defaultAddressIndex } from "./lib/address-diff.js";
 import { automaticDiscountDecision } from "./lib/discount-dedupe.js";
+import { sameDraftLines } from "./lib/draft-match.js";
 import { isSalesChannelPublication } from "./lib/publication-filter.js";
 import { updateIsBilled } from "./lib/sync-billing.js";
 
@@ -2386,6 +2387,49 @@ async function backupPendingMetafields(ctx, sets) {
   }
 }
 
+// A metaobject entry the metaobjects step couldn't create because a
+// reference field (e.g. a required one) pointed at an item a later step
+// copied: created now, with every reference that resolves, against the
+// metaobjects quota.
+async function createDeferredMetaobject(ctx, entry, refs, state) {
+  const { counters, onLog } = ctx;
+  if (ctx.quotaLeft("metaobjects") <= 0) {
+    counters.skipped++;
+    onLog(`↪︎ Skipped (quota reached, not created): ${entry.label}`);
+    return "skipped";
+  }
+  const fields = [...entry.fields];
+  for (const r of refs) {
+    const { value, unresolved } = await remapReferenceValue(ctx, r.type, r.value);
+    if (value) fields.push({ key: r.key, value });
+    if (!value || unresolved) logMissingReference(ctx, r, state);
+  }
+  const metaobject = { type: entry.type, handle: entry.handle, fields };
+  try {
+    let data = await gql(ctx.target, M_METAOBJECT_CREATE, {
+      metaobject: entry.caps ? { ...metaobject, capabilities: entry.caps } : metaobject,
+    });
+    let errs = data?.metaobjectCreate?.userErrors;
+    if (entry.caps && errs?.length && /capabilit|publishable|online ?store/i.test(errText(errs))) {
+      data = await gql(ctx.target, M_METAOBJECT_CREATE, { metaobject });
+      errs = data?.metaobjectCreate?.userErrors;
+    }
+    if (errs?.length) {
+      counters.failed++;
+      onLog(`✕ ${entry.label} — ${errText(errs)}`);
+      return "failed";
+    }
+    counters.created++;
+    ctx.consumeAs("metaobjects", data?.metaobjectCreate?.metaobject?.id);
+    onLog(`✓ ${entry.label} created now that the items it points at are here`);
+    return "created";
+  } catch (err) {
+    counters.failed++;
+    onLog(`✕ ${entry.label} — ${String(err.message).slice(0, 100)}`);
+    return "failed";
+  }
+}
+
 async function retryPendingReferences(ctx) {
   const pending = ctx._pendingRefs || [];
   if (!pending.length || ctx.dryRun) return;
@@ -2474,6 +2518,14 @@ async function retryPendingReferences(ctx) {
       id = d?.metaobjectByHandle?.id || null;
     } catch {
       id = null;
+    }
+    const deferred = !id ? ctx._deferredMetaobjects?.get(`${metaobjectType}/${handle}`) : null;
+    if (deferred) {
+      ctx._deferredMetaobjects.delete(deferred.label);
+      const r = await createDeferredMetaobject(ctx, deferred, refs, state);
+      if (r === "created") linked += refs.length;
+      await sleep(160);
+      continue;
     }
     if (!id || !writable(id)) continue;
     const fields = [];
@@ -3189,11 +3241,15 @@ async function migrateMetaobjects(ctx) {
     let created = 0;
     let existed = 0;
     for (const o of objs) {
-      if (!hasQuota()) {
+      // In sync, running out of quota only withholds creates: entries already
+      // on this store are still kept up to date (updates are free in sync).
+      if (ctx.stopOnQuota()) {
         onLog("Quota reached — stopping metaobjects.");
         return;
       }
       const fields = [];
+      // reference fields whose item isn't on this store yet
+      const pendingKeys = [];
       for (const f of o.fields) {
         if (f.value == null) continue;
         if (targetKeys && !targetKeys.has(f.key)) {
@@ -3208,6 +3264,7 @@ async function migrateMetaobjects(ctx) {
           const { value, unresolved } = await remapReferenceValue(ctx, type, f.value);
           if (value) fields.push({ key: f.key, value });
           if (!value || unresolved) {
+            pendingKeys.push(f.key);
             notePendingReference(ctx, {
               kind: "metaobject",
               metaobjectType: def.type,
@@ -3222,7 +3279,34 @@ async function migrateMetaobjects(ctx) {
           fields.push({ key: f.key, value: f.value });
         }
       }
+      const label = `${def.type}/${o.handle}`;
+      // Sync keeps entries that are already here up to date.
+      const updateExisting = async () => {
+        const up = await gql(target, M_METAOBJECT_UPSERT, {
+          handle: { type: def.type, handle: o.handle },
+          metaobject: { fields },
+        });
+        const uerrs = up?.metaobjectUpsert?.userErrors;
+        if (uerrs?.length) {
+          counters.failed++;
+          onLog(`✕ Update failed: ${label} — ${errText(uerrs)}`);
+        } else {
+          counters.updated++;
+          existed++;
+        }
+      };
       try {
+        if (!hasQuota()) {
+          // sync with no creates left: only an entry already here is written
+          // (the upsert would create a missing one)
+          const here = await gql(target, Q_TARGET_METAOBJECT_BY_HANDLE, {
+            handle: { type: def.type, handle: o.handle },
+          });
+          if (here?.metaobjectByHandle?.id) await updateExisting();
+          else ctx.notCreated(label);
+          await sleep(160);
+          continue;
+        }
         const metaobject = { type: def.type, handle: o.handle, fields };
         // active / draft, as on the source (else every entry lands as draft
         // and disappears from the storefront)
@@ -3237,22 +3321,16 @@ async function migrateMetaobjects(ctx) {
         }
         if (errs?.length) {
           if (/taken|exists|in use/i.test(errText(errs)) && ctx.mode === "sync") {
-            // Sync keeps entries that are already here up to date.
-            const up = await gql(target, M_METAOBJECT_UPSERT, {
-              handle: { type: def.type, handle: o.handle },
-              metaobject: { fields },
-            });
-            const uerrs = up?.metaobjectUpsert?.userErrors;
-            if (uerrs?.length) {
-              counters.failed++;
-              onLog(`✕ Update failed: ${def.type}/${o.handle} — ${errText(uerrs)}`);
-            } else {
-              counters.updated++;
-              existed++;
-            }
+            await updateExisting();
           } else if (/taken|exists|in use/i.test(errText(errs))) {
             counters.skipped++;
             existed++;
+          } else if (pendingKeys.length) {
+            // e.g. a required reference field whose item a later step copies:
+            // created by the late reference pass, once that item is here
+            ctx._deferredMetaobjects ??= new Map();
+            ctx._deferredMetaobjects.set(label, { type: def.type, handle: o.handle, fields, caps, label });
+            onLog(`  ⏳ ${label}: points at items not on this store yet — created after the other steps (${errText(errs).slice(0, 80)})`);
           } else {
             counters.failed++;
             onLog(`✕ ${def.type}/${o.handle} — ${errText(errs)}`);
@@ -3485,10 +3563,20 @@ function isStandardDefinitionError(text) {
 async function migrateMetafields(ctx) {
   const { source, target, onLog, counters, hasQuota, consume } = ctx;
 
-  for (const ownerType of METAFIELD_OWNER_TYPES) {
-    if (!hasQuota()) {
+  // In sync, running out of quota only stops new definitions: the store
+  // metafields below still update the values already here (free in sync).
+  const quotaOut = () => {
+    if (ctx.stopOnQuota()) {
       onLog("Quota reached — stopping metafields.");
-      return;
+      return "stop";
+    }
+    onLog("Quota reached — no more definitions are created; store metafields already here are still kept up to date.");
+    return "skip";
+  };
+  owners: for (const ownerType of METAFIELD_OWNER_TYPES) {
+    if (!hasQuota()) {
+      if (quotaOut() === "stop") return;
+      break owners;
     }
 
     let defs = [];
@@ -3514,8 +3602,8 @@ async function migrateMetafields(ctx) {
 
     for (const d of copyable) {
       if (!hasQuota()) {
-        onLog("Quota reached — stopping metafields.");
-        return;
+        if (quotaOut() === "stop") return;
+        break owners;
       }
       const validations = await remapValidations(ctx, d.validations);
       if (validations === null) {
@@ -4025,6 +4113,8 @@ async function alreadyCopied(ctx, o, { tagPrefix, query, root }) {
   const hit = (legacy?.[root]?.edges || []).map((e) => e.node).find((n) => n?.name === o.name);
   if (!hit || hit.email?.toLowerCase() !== o.email.toLowerCase()) return false;
   if ((hit.tags || []).some((t) => String(t).startsWith(`${tagPrefix}-`))) return false;
+  // drafts have no date that survives the copy: their lines must match
+  if (tagPrefix === "zss-draft") return sameDraftLines(o.lineItems, hit.lineItems);
   if (o.processedAt && hit.processedAt) {
     return String(o.processedAt).slice(0, 16) === String(hit.processedAt).slice(0, 16);
   }
@@ -4328,26 +4418,33 @@ async function migrateOrders(ctx) {
       let data = await createWithRetry(ctx, M_ORDER_CREATE, { order, options }, "orderCreate");
       let errs = data?.orderCreate?.userErrors;
       let sent = order;
-      // Recorded payments or the B2B location refused: once more without
-      // them (the paid/refunded status is still set). Never unfulfilled.
-      if (errs?.length && (order.transactions || order.companyLocationId) && /transaction|gateway|amount|company|location|kind|parent/i.test(errText(errs))) {
-        notes.push(`copied without ${order.transactions ? "payment records" : "B2B location"} (${errText(errs).slice(0, 80)})`);
-        sent = orderFallbackInput(order, financialStatus);
-        data = await createWithRetry(ctx, M_ORDER_CREATE, { order: sent, options }, "orderCreate");
-        errs = data?.orderCreate?.userErrors;
-      }
       // Some stores want a location for a fulfilled order: give it this
       // store's first location, never a customer notification. The order is
       // never created unfulfilled instead.
-      if (errs?.length && /fulfil|location/i.test(errText(errs))) {
+      let locationTried = false;
+      const retryWithLocation = async () => {
+        locationTried = true;
         const locationId = await orderFulfillmentLocation(ctx);
-        if (locationId && sent.fulfillmentStatus === "FULFILLED") {
-          data = await createWithRetry(ctx, M_ORDER_CREATE, {
-            order: { ...sent, fulfillment: { locationId, notifyCustomer: false } },
-            options,
-          }, "orderCreate");
-          errs = data?.orderCreate?.userErrors;
-        }
+        if (!locationId || sent.fulfillmentStatus !== "FULFILLED") return;
+        sent = { ...sent, fulfillment: { locationId, notifyCustomer: false } };
+        data = await createWithRetry(ctx, M_ORDER_CREATE, { order: sent, options }, "orderCreate");
+        errs = data?.orderCreate?.userErrors;
+      };
+      // A fulfilment error (its field path or message names fulfilment) is
+      // answered with a location first, payment records still attached.
+      if (errs?.length && /fulfil/i.test(errText(errs))) await retryWithLocation();
+      // Recorded payments or the B2B location refused: once more without
+      // them (the paid/refunded status is still set). Never unfulfilled.
+      // Fulfilment errors (e.g. order.fulfillment.locationId) don't count.
+      const otherErrs = (errs || []).filter((e) => !/fulfil/i.test(errText([e])));
+      if (otherErrs.length && (sent.transactions || sent.companyLocationId) && /transaction|gateway|amount|company|location|kind|parent/i.test(errText(otherErrs))) {
+        notes.push(`copied without ${sent.transactions ? "payment records" : "B2B location"} (${errText(otherErrs).slice(0, 80)})`);
+        sent = orderFallbackInput(sent, financialStatus);
+        data = await createWithRetry(ctx, M_ORDER_CREATE, { order: sent, options }, "orderCreate");
+        errs = data?.orderCreate?.userErrors;
+      }
+      if (errs?.length && !locationTried && /fulfil|location/i.test(errText(errs))) {
+        await retryWithLocation();
       }
       if (errs?.length && isAlreadyTaken(errs)) {
         counters.skipped++;
@@ -4433,7 +4530,10 @@ const Q_DRAFT_ORDERS = `#graphql
 
 const Q_TARGET_DRAFT_BY_NAME = `#graphql
   query DraftByName($q: String!) {
-    draftOrders(first: 10, query: $q) { edges { node { id name email tags } } }
+    draftOrders(first: 10, query: $q) { edges { node {
+      id name email tags
+      lineItems(first: 50) { edges { node { quantity } } }
+    } } }
   }`;
 
 const M_DRAFT_ORDER_CREATE = `#graphql
@@ -5069,6 +5169,10 @@ async function migrateBlogPosts(ctx) {
         await sleep(160);
         continue;
       }
+
+      // ArticleCreateInput.author is required, but a source article can have
+      // none (e.g. one an app imported): give it a neutral author on create.
+      if (!article.author) article.author = { name: "Staff" };
 
       try {
         const sent = await sendDroppingBadMetafields(
@@ -7963,7 +8067,6 @@ const RUN_ORDER = [
   "collections",
   "pages",
   "blogPosts",
-  "discounts",
   "redirects",
   // menus link to collections/pages/blogs by handle — run after them
   "menus",
@@ -7979,6 +8082,10 @@ const RUN_ORDER = [
   // contacts are linked to customers by email; before orders, so B2B orders
   // and drafts find their company, location and contact
   "b2b",
+  // after markets, customers and b2b: discounts limited to specific
+  // customers or markets look those up on this store. Nothing earlier
+  // depends on discounts (orders carry discount codes as plain text).
+  "discounts",
   "orders",
   // after customers, so each card can be linked to its customer
   "giftCards",

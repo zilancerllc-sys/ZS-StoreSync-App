@@ -12,6 +12,7 @@ import {
   loadMerchantQuote,
   requestQuote,
   startPayment,
+  verifyLatePayment,
   verifyPayment,
 } from "../migration-quote.server";
 
@@ -21,9 +22,18 @@ export const loader = async ({ request }) => {
   const url = new URL(request.url);
   let quote = await loadMerchantQuote(shop);
   let justPaid = false;
+  const chargeId = url.searchParams.get("charge_id");
   if (quote?.status === "quoted") {
-    justPaid = await verifyPayment({ shop, admin, chargeId: url.searchParams.get("charge_id") });
+    justPaid = await verifyPayment({ shop, admin, chargeId });
     if (justPaid) quote = await loadMerchantQuote(shop);
+  }
+  // A charge approved for a quote that was closed meanwhile (owner cancelled
+  // it, or it was declined in another tab) is still taken: record it too.
+  if (!justPaid && (chargeId || quote?.status === "cancelled" || quote?.status === "declined")) {
+    if (await verifyLatePayment({ shop, admin, chargeId })) {
+      quote = await loadMerchantQuote(shop);
+      justPaid = quote?.status === "paid";
+    }
   }
   return { quote, justPaid };
 };
