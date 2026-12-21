@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — backups before sync, and restore
+//  ZS Store Sync & Backup — backups before sync, and restore
 //
 //  The engine (migrator.server.js) reads what an existing item looks like just
 //  before a sync overwrites it; this file keeps those snapshots for 30 days and

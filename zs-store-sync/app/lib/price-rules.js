@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — price rules on sync
+//  ZS Store Sync & Backup — price rules on sync
 //
 //  Pure and client-safe: the Rules page previews prices with the same code the
 //  engine uses to write them, so what the merchant sees is what gets copied.

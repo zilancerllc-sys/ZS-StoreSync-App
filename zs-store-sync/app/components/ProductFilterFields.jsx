@@ -53,7 +53,7 @@ export function NewTypeNotes({ picked }) {
       {picked.includes("sellingPlans") && (
         <div style={note}>
           <p style={{ margin: "0 0 6px" }}>
-            {t("Selling plans copies subscription, pre-order and try-before-you-buy plans and attaches them to the same products here. The copied plans belong to ZS StoreSync, which doesn't charge renewals or remaining balances.")}
+            {t("Selling plans copies subscription, pre-order and try-before-you-buy plans and attaches them to the same products here. The copied plans belong to ZS Store Sync & Backup, which doesn't charge renewals or remaining balances.")}
           </p>
           <label style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
             <input type="checkbox" name="sellingPlansAck" />

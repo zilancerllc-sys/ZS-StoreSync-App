@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — lifecycle email
+//  ZS Store Sync & Backup — lifecycle email
 //
 //    install        → welcome
 //    install + 2d   → feedback nudge
@@ -44,21 +44,21 @@ const COPY = {
   // One sentence: what this app does for the merchant. Follows "Thanks for
   // installing on <store>."
   welcomeBlurb:
-    "ZS StoreSync copies products, collections, pages, files, blogs, menus, " +
+    "ZS Store Sync & Backup copies products, collections, pages, files, blogs, menus, " +
     "discounts and more from one Shopify store into another — no spreadsheets, " +
     "no developer, and nothing stored on our servers.",
 
   // Numbered getting-started steps. Leave empty to omit the box entirely.
   welcomeSteps: [
     "Tell us which store you're copying from",
-    "Install ZS StoreSync there too",
+    "Install ZS Store Sync & Backup there too",
     "Paste that store's connection code",
   ],
 
   // Where the welcome button goes, relative to SHOPIFY_APP_URL.
   welcomeCta: { path: "/app/start", label: "Set up your first migration" },
 
-  welcomeSubject: "Welcome to ZS StoreSync: we'll help you run your first migration, free",
+  welcomeSubject: "Welcome to ZS Store Sync & Backup: we'll help you run your first migration, free",
 
   // The free setup card in the welcome: a new store gets one email, not two.
   welcomeOffer: {
@@ -71,7 +71,7 @@ const COPY = {
       { title: "You check it", text: "Look over the new store and tell us if anything needs another pass." },
     ],
     ctaLabel: "Help me migrate, free",
-    replyBody: "Hi! Please help me run my first ZS StoreSync migration.\n\nCopy from (store):\nCopy to (store):\nWhat to move:\n\n",
+    replyBody: "Hi! Please help me run my first ZS Store Sync & Backup migration.\n\nCopy from (store):\nCopy to (store):\nWhat to move:\n\n",
     note:
       "Or WhatsApp us on +8801408270201. We work through a standard Shopify collaborator " +
       "request: you approve it, never share a password, and can remove it any time.",

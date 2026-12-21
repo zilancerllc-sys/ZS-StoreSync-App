@@ -47,7 +47,7 @@ function whenPageIdle(fn, delay = 0) {
 // support.zilancer.com, never affiliate.zilancer.com: ad blockers block hosts
 // named "affiliate.*" when requested from other sites.
 const ZCHAT_SRC = "https://support.zilancer.com/support/widget.js";
-// ZS StoreSync's brand colour (white text on it reads well).
+// ZS Store Sync & Backup's brand colour (white text on it reads well).
 const ZCHAT_COLOR = "#b05e1e";
 function loadZilancerChat(token) {
   if (document.getElementById("zilancer-chat-script")) return;
@@ -243,7 +243,7 @@ function AppShell({ apiKey, shop, supportEmail, plan, isOwner, setup, chatToken 
             </button>
             <span className="zs-menu-title">{currentLabel}</span>
           </div>}
-          {!bare && <SetupBar appName="ZS StoreSync" shop={shop} email={supportEmail} />}
+          {!bare && <SetupBar appName="ZS Store Sync & Backup" shop={shop} email={supportEmail} />}
           <Suspense fallback={null}>
             <Await resolve={setup} errorElement={null}>
               {(status) => <SetupStatus status={status} />}

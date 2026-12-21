@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — live stock sync: what to write, and when to refuse
+//  ZS Store Sync & Backup — live stock sync: what to write, and when to refuse
 //
 //  Pure, so every guard is unit-tested. The server side (live-inventory.server)
 //  reads the source and target and hands both here; only the returned writes

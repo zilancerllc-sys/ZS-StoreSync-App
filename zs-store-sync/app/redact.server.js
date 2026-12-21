@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — PII redaction for job logs
+//  ZS Store Sync & Backup — PII redaction for job logs
 //
 //  Migration logs are persisted (MigrationJob.logJson) and rendered on the
 //  History page, so anything written to them is data we STORE — not just data

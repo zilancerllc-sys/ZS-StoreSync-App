@@ -2,7 +2,7 @@ import db from "./db.server";
 import { paidFeaturesToTurnOff } from "./lib/plan-features.js";
 
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — Per-type plan limits, overage & usage tracking
+//  ZS Store Sync & Backup — Per-type plan limits, overage & usage tracking
 //
 //  Each data type (products, collections, …) has its OWN monthly limit.
 //  Free & Starter are HARD limits; Pro allows overage billed per item.

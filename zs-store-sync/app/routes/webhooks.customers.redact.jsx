@@ -10,7 +10,7 @@ import { customerLogTag, redactCustomerFromLogs } from "../redact.server";
 // GDPR — customers/redact
 // Sent 48h after a customer requests deletion.
 //
-// ZS StoreSync is a pass-through migration tool: customer records themselves
+// ZS Store Sync & Backup is a pass-through migration tool: customer records themselves
 // are written straight to the target store and never persisted here. What we
 // DO persist is the per-job log, which references imported customers, so that
 // is what has to be scrubbed.

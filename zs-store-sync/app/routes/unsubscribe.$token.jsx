@@ -70,19 +70,19 @@ export default function Unsubscribe() {
         <h1 style={h1}>You&apos;re unsubscribed</h1>
         <p style={lead}>
           <b>{result?.shop || shop}</b> won&apos;t get tips or feedback requests
-          from ZS StoreSync any more.
+          from ZS Store Sync & Backup any more.
         </p>
         <p style={note}>
           You&apos;ll still get email about things you switched on yourself,
           like the results of a scheduled sync. Changed your mind? Turn it back
-          on in ZS StoreSync → Settings.
+          on in ZS Store Sync & Backup → Settings.
         </p>
       </>
     );
   } else if (shop) {
     body = (
       <>
-        <h1 style={h1}>Unsubscribe from ZS StoreSync email?</h1>
+        <h1 style={h1}>Unsubscribe from ZS Store Sync & Backup email?</h1>
         <p style={lead}>
           <b>{shop}</b> will stop getting tips and feedback requests. Email you
           switched on yourself, like scheduled-sync results, isn&apos;t affected.
@@ -92,7 +92,7 @@ export default function Unsubscribe() {
             Unsubscribe
           </button>
         </Form>
-        <p style={note}>You can turn it back on any time in ZS StoreSync → Settings.</p>
+        <p style={note}>You can turn it back on any time in ZS Store Sync & Backup → Settings.</p>
       </>
     );
   } else {

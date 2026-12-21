@@ -115,7 +115,7 @@ export function validateRequest({ note, dataTypes, sourceStore }) {
 // The one-time charge's name. It carries the quote id, so a returned purchase
 // is matched to this exact quote and not to another one of the same price.
 export function chargeName(quoteId) {
-  return `ZS StoreSync one-time migration (quote ${String(quoteId).slice(-8)})`;
+  return `ZS Store Sync & Backup one-time migration (quote ${String(quoteId).slice(-8)})`;
 }
 
 // Numeric id out of a returned charge_id or GID -> AppPurchaseOneTime GID.

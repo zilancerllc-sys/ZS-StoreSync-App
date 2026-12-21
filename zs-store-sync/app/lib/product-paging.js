@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — read a whole product, not just its first page
+//  ZS Store Sync & Backup — read a whole product, not just its first page
 //
 //  The products list query reads the first 100 variants, 50 media and 50
 //  metafields of each product. Shopify allows 2,048 variants, so anything past

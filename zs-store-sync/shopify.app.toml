@@ -1,7 +1,7 @@
 # Learn more about configuring your app at https://shopify.dev/docs/apps/tools/cli/configuration
 
 client_id = "585da15efd020b39fd2f3cd76f38c4ef"
-name = "ZS-StoreSync"
+name = "ZS Store Sync & Backup"
 application_url = "https://zs-store-sync.fly.dev"
 embedded = true
 

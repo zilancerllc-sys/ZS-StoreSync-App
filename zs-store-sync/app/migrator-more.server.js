@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────────────────────
-//  ZS StoreSync — phase 2 data types
+//  ZS Store Sync & Backup — phase 2 data types
 //
 //  Locations, shipping (delivery profiles / zones / rates), markets (regions,
 //  currency, languages, price lists), B2B (companies, locations, contacts,
@@ -65,7 +65,7 @@ async function mutate(ctx, query, variables, root) {
 // A module whose scope a store hasn't approved yet says so once and stops.
 function permissionStop(ctx, err, what) {
   if (NEEDS_PERMISSION.test(err?.message || "")) {
-    ctx.onLog(`⚠ ${what} can't be copied yet — open ZS StoreSync on both stores to approve the new permission.`);
+    ctx.onLog(`⚠ ${what} can't be copied yet — open ZS Store Sync & Backup on both stores to approve the new permission.`);
     return true;
   }
   return false;
@@ -1690,9 +1690,9 @@ export async function migrateB2B(ctx) {
 // ═════════════════════════════════════════════════════════════════════════════
 //  SELLING PLAN GROUPS (subscriptions, pre-orders, try before you buy)
 //
-//  Plans copied by ZS StoreSync are owned by ZS StoreSync on this store, and
+//  Plans copied by ZS Store Sync & Backup are owned by ZS Store Sync & Backup on this store, and
 //  Shopify sends their subscription contracts and remaining-balance charges to
-//  the owning app. ZS StoreSync doesn't bill renewals, so plans that charge
+//  the owning app. ZS Store Sync & Backup doesn't bill renewals, so plans that charge
 //  after checkout are only copied when the merchant ticks that they understand
 //  (options.sellingPlansAck); one-time plans paid in full at checkout always
 //  copy.
@@ -1909,7 +1909,7 @@ export async function migrateSellingPlans(ctx) {
     await sleep(250);
   }
   if (made) {
-    onLog("⚠ Copied plans belong to ZS StoreSync on this store. ZS StoreSync doesn't charge renewals: install your subscription / pre-order app here and set its plans up with that app before selling them. Existing subscription contracts are never copied.");
+    onLog("⚠ Copied plans belong to ZS Store Sync & Backup on this store. ZS Store Sync & Backup doesn't charge renewals: install your subscription / pre-order app here and set its plans up with that app before selling them. Existing subscription contracts are never copied.");
   }
   if (heldBack) onLog(`  ${heldBack} group(s) held back for that reason.`);
 }

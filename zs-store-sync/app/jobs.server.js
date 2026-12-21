@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — background migration jobs
+//  ZS Store Sync & Backup — background migration jobs
 //
 //  Migrations used to run inside the HTTP action, which hit the proxy's idle
 //  timeout on any real store. Jobs now run detached from the request: the

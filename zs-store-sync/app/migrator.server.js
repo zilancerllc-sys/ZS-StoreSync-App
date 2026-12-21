@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────────────────────
-//  ZS StoreSync — Migration engine
+//  ZS Store Sync & Backup — Migration engine
 //
 //  Pulls data from a SOURCE Shopify store and creates/updates it in a TARGET
 //  store. Nothing is persisted on our servers (pass-through). Duplicates are
@@ -283,7 +283,7 @@ async function getOnlineStorePublicationId(ctx) {
   }
   if (!ctx._onlineStorePub) {
     ctx.onLog(
-      "  ⚠ Created items can't be published to the Online Store yet — open ZS StoreSync on this store to approve the new permission, or publish them in Shopify admin.",
+      "  ⚠ Created items can't be published to the Online Store yet — open ZS Store Sync & Backup on this store to approve the new permission, or publish them in Shopify admin.",
     );
   }
   return ctx._onlineStorePub;
@@ -3988,7 +3988,7 @@ async function orderHistoryNotice(ctx) {
       ctx.onLog("Reading the full order history, oldest first.");
     } else {
       ctx.onLog(
-        "⚠ The source store hasn't accepted ZS StoreSync's updated permissions yet, so Shopify only shows the last 60 days of its orders. Open ZS StoreSync on the source store once and approve, then run Orders again for the older ones.",
+        "⚠ The source store hasn't accepted ZS Store Sync & Backup's updated permissions yet, so Shopify only shows the last 60 days of its orders. Open ZS Store Sync & Backup on the source store once and approve, then run Orders again for the older ones.",
       );
     }
   } catch {
@@ -6229,7 +6229,7 @@ async function migrateGiftCards(ctx) {
     }
   } catch (err) {
     if (NEEDS_PERMISSION.test(err.message)) {
-      onLog("⚠ Gift cards can't be copied yet — open ZS StoreSync on both stores to approve the gift card permission.");
+      onLog("⚠ Gift cards can't be copied yet — open ZS Store Sync & Backup on both stores to approve the gift card permission.");
       return;
     }
     throw err;
@@ -6345,7 +6345,7 @@ async function migratePolicies(ctx) {
     tgt = (await gql(target, Q_SHOP_POLICIES))?.shop?.shopPolicies || [];
   } catch (err) {
     if (NEEDS_PERMISSION.test(err.message)) {
-      onLog("⚠ Store policies can't be copied yet — open ZS StoreSync on both stores to approve the policies permission.");
+      onLog("⚠ Store policies can't be copied yet — open ZS Store Sync & Backup on both stores to approve the policies permission.");
       return;
     }
     throw err;
@@ -6484,7 +6484,7 @@ const Q_TARGET_BLOG_BY_HANDLE = `#graphql
   query BlogByHandle($q: String!) { blogs(first: 1, query: $q) { nodes { handle } } }`;
 
 const THEME_WAITING =
-  "⏳ Theme copy is waiting for Shopify to approve ZS StoreSync's theme permission (write_themes). Nothing was changed. Until then, copy the theme with Shopify's own download and upload — see Copy your theme in the app menu.";
+  "⏳ Theme copy is waiting for Shopify to approve ZS Store Sync & Backup's theme permission (write_themes). Nothing was changed. Until then, copy the theme with Shopify's own download and upload — see Copy your theme in the app menu.";
 
 async function readThemeFiles(admin, themeId, onLog) {
   const files = [];
@@ -7190,7 +7190,7 @@ async function migrateInventory(ctx) {
   } catch (err) {
     if (NEEDS_PERMISSION.test(err.message)) {
       onLog(
-        "⚠ Stock can't be copied yet — open ZS StoreSync on both stores to approve the new inventory permission.",
+        "⚠ Stock can't be copied yet — open ZS Store Sync & Backup on both stores to approve the new inventory permission.",
       );
       return;
     }
@@ -7510,7 +7510,7 @@ async function migrateTranslations(ctx) {
   } catch (err) {
     if (NEEDS_PERMISSION.test(err.message)) {
       onLog(
-        "⚠ Translations can't be copied yet — open ZS StoreSync on both stores to approve the new translations permission.",
+        "⚠ Translations can't be copied yet — open ZS Store Sync & Backup on both stores to approve the new translations permission.",
       );
       return;
     }
@@ -7536,7 +7536,7 @@ async function migrateTranslations(ctx) {
     } catch (err) {
       onLog(
         NEEDS_PERMISSION.test(err.message)
-          ? `⚠ Add language ${l} to this store first (or approve ZS StoreSync's new languages permission)`
+          ? `⚠ Add language ${l} to this store first (or approve ZS Store Sync & Backup's new languages permission)`
           : `⚠ Language ${l} couldn't be added — ${String(err.message).slice(0, 100)}`,
       );
     }

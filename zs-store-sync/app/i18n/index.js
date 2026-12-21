@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — UI translations (client side)
+//  ZS Store Sync & Backup — UI translations (client side)
 //
 //  The English text IS the key: t("Start a Migration") looks that string up in
 //  the merchant's dictionary and falls back to the English when it is missing.

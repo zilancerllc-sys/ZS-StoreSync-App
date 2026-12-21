@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════
-//  ZS StoreSync — undo a run
+//  ZS Store Sync & Backup — undo a run
 //
 //  Every run records the gid of each item it created (JobCreatedItem). Undo
 //  deletes exactly those from the target store. Items a run updated or skipped

@@ -123,7 +123,7 @@ export const action = async ({ request }) => {
     return {
       ok: false,
       error: raw.includes(".")
-        ? "That looks like a custom domain. Use the store's .myshopify.com address: open ZS StoreSync on that store, choose “Copy FROM this store”, and copy the address shown there."
+        ? "That looks like a custom domain. Use the store's .myshopify.com address: open ZS Store Sync & Backup on that store, choose “Copy FROM this store”, and copy the address shown there."
         : "Enter the other store's address, like my-store.myshopify.com",
     };
   }
@@ -180,7 +180,7 @@ export const action = async ({ request }) => {
         ok: false,
         wrongCode: true,
         error:
-          "That code doesn't match {shop}. Open ZS StoreSync on {shop}, choose “Copy FROM this store”, and copy the code shown there. If the code was changed in Settings, use the new one.",
+          "That code doesn't match {shop}. Open ZS Store Sync & Backup on {shop}, choose “Copy FROM this store”, and copy the code shown there. If the code was changed in Settings, use the new one.",
         errorShop: sourceShop,
       };
     }
@@ -199,7 +199,7 @@ export const action = async ({ request }) => {
     if (!authorized) {
       return {
         ok: false,
-        error: "The code is right, but ZS StoreSync isn't installed on that store any more. Install it there, then pair again.",
+        error: "The code is right, but ZS Store Sync & Backup isn't installed on that store any more. Install it there, then pair again.",
       };
     }
     logAppEvent(shop, "setup", `paired with ${sourceShop}`);
@@ -329,7 +329,7 @@ function ChooseRole({ shop }) {
       <div className="zs-eyebrow">{t("Setup · about 2 minutes")}</div>
       <h2 className="zs-title">{t("Which store is this?")}</h2>
       <p className="zs-sub">
-        {t("ZS StoreSync copies data from one of your stores into another. Install it on both stores, then tell it which side {shop} is on.", {
+        {t("ZS Store Sync & Backup copies data from one of your stores into another. Install it on both stores, then tell it which side {shop} is on.", {
           shop: <b>{shop}</b>,
         })}
       </p>
@@ -389,11 +389,11 @@ function FromStore({ shop, code, pulling }) {
       <div className="zs-step active">
         <div className="zs-num">1</div>
         <div className="zs-step-body">
-          <h3>{t("Install ZS StoreSync on the store you copy INTO")}</h3>
+          <h3>{t("Install ZS Store Sync & Backup on the store you copy INTO")}</h3>
           <p>{t("Already installed there? Skip to step 2. If not, log in to that store and install it from the Shopify App Store.")}</p>
           <div className="zs-row">
             <a className="zs-btn ghost" href={LISTING_URL} target="_blank" rel="noreferrer">
-              <ExternalLink size={15} /> {t("Open ZS StoreSync on the App Store")}
+              <ExternalLink size={15} /> {t("Open ZS Store Sync & Backup on the App Store")}
             </a>
           </div>
           <div className="zs-hint">
@@ -432,7 +432,7 @@ function FromStore({ shop, code, pulling }) {
         <div className="zs-step-body">
           <h3>{t("Paste them in the other store")}</h3>
           <p>
-            {t("In the store you copy INTO, open ZS StoreSync → Get Started → “Copy INTO this store”. Paste the address and the code. You then pick what to copy and start it from that store.")}
+            {t("In the store you copy INTO, open ZS Store Sync & Backup → Get Started → “Copy INTO this store”. Paste the address and the code. You then pick what to copy and start it from that store.")}
           </p>
         </div>
       </div>
@@ -564,7 +564,7 @@ function IntoStore({ shop, readySources, hasMigrated }) {
             </button>
           </checkFetcher.Form>
           <div className="zs-hint">
-            {t("Where to find it: open ZS StoreSync on that store and choose “Copy FROM this store”. Its address and code are shown there with Copy buttons.")}
+            {t("Where to find it: open ZS Store Sync & Backup on that store and choose “Copy FROM this store”. Its address and code are shown there with Copy buttons.")}
           </div>
           {checkFetcher.data?.error && (
             <div className="zs-err" role="alert">
@@ -578,7 +578,7 @@ function IntoStore({ shop, readySources, hasMigrated }) {
       <div className={stepClass(step2Done, !!checked && !step2Done)}>
         <div className="zs-num">{step2Done ? <Check size={15} /> : 2}</div>
         <div className="zs-step-body">
-          <h3>{t("ZS StoreSync installed on that store")}</h3>
+          <h3>{t("ZS Store Sync & Backup installed on that store")}</h3>
           {step2Done ? (
             <div className="zs-ok">
               <Check size={16} />{" "}
@@ -589,7 +589,7 @@ function IntoStore({ shop, readySources, hasMigrated }) {
           ) : (
             <>
               <p>
-                {t("ZS StoreSync isn't installed on {shop} yet. Install it there (you need to be logged in to that store), then come back here and press “Check again”.", {
+                {t("ZS Store Sync & Backup isn't installed on {shop} yet. Install it there (you need to be logged in to that store), then come back here and press “Check again”.", {
                   shop: <b>{checked.sourceShop}</b>,
                 })}
               </p>
@@ -633,7 +633,7 @@ function IntoStore({ shop, readySources, hasMigrated }) {
           ) : (
             <>
               <p>
-                {t("Open ZS StoreSync on {shop} and choose “Copy FROM this store”: the code is shown in large letters with a Copy button. The button below opens that page in a new tab.", {
+                {t("Open ZS Store Sync & Backup on {shop} and choose “Copy FROM this store”: the code is shown in large letters with a Copy button. The button below opens that page in a new tab.", {
                   shop: <b>{checked.sourceShop}</b>,
                 })}
               </p>
