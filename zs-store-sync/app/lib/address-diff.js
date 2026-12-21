@@ -1,14 +1,15 @@
 // Customer addresses: CustomerInput has no `addresses` field (API 2026-10),
 // so addresses are added one by one with customerAddressCreate. A sync adds
-// the source addresses this customer doesn't have yet, compared on street,
-// city, postcode and country (case, spacing and punctuation ignored).
+// the source addresses this customer doesn't have yet, compared on street
+// (both lines, so two flats in one building stay apart), city, postcode and
+// country (case, spacing and punctuation ignored).
 
 const norm = (v) => String(v ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
 export function addressKey(a) {
   if (!a) return "";
   const country = a.countryCode ?? a.countryCodeV2 ?? "";
-  return [a.address1, a.city, a.zip, country].map(norm).join("|");
+  return [a.address1, a.address2, a.city, a.zip, country].map(norm).join("|");
 }
 
 // an address with nothing to place it by is not worth sending
