@@ -44,9 +44,15 @@ import {
   productsBulkQuery,
   COLLECTIONS_BULK_QUERY,
   STOCK_BULK_QUERY,
+  BARCODES_BULK_QUERY,
   createProductAssembler,
   createCollectionIndex,
   createStockIndex,
+  createBarcodeIndex,
+  sheetsFor,
+  SHEETS_KEPT_PER_DELETION,
+  tombstoneKey,
+  isProductGid,
   normalizeProduct,
   snapshotHash,
   skusOf,
@@ -190,7 +196,8 @@ const Q_PRODUCT_LIVE = `#graphql
       variants(first: 250) {
         pageInfo { hasNextPage endCursor }
         nodes {
-          id title position sku barcode price compareAtPrice taxable inventoryPolicy
+          id title position sku price compareAtPrice taxable inventoryPolicy
+          barcodes(first: 20) { nodes { value type } }
           selectedOptions { name value }
           image { url }
           inventoryItem {
@@ -239,7 +246,8 @@ const Q_LIVE_VARIANTS = `#graphql
       variants(first: 250, after: $cursor) {
         pageInfo { hasNextPage endCursor }
         nodes {
-          id title position sku barcode price compareAtPrice taxable inventoryPolicy
+          id title position sku price compareAtPrice taxable inventoryPolicy
+          barcodes(first: 20) { nodes { value type } }
           selectedOptions { name value }
           image { url }
           inventoryItem {
@@ -270,15 +278,23 @@ async function restOfConnection(first, fetchPage) {
   let info = first?.pageInfo;
   while (info?.hasNextPage) {
     const page = await fetchPage(info.endCursor);
-    if (!page) break;
+    // The product vanished between pages. A short list would make an in-place
+    // restore re-create the missing variants (new ids, no stock): fail instead.
+    if (!page) throw new Error("the product changed while it was being read; try again");
     nodes.push(...(page.nodes || []));
     info = page.pageInfo;
   }
   return nodes;
 }
 
-// The live product, normalised like a backup snapshot (null if it's gone).
+// The live product, normalised like a backup snapshot.
+// null ONLY when Shopify answered and the product doesn't exist. Any error
+// (network, throttling, 5xx) is thrown: treating it as "gone" would re-create
+// a product that still exists (a duplicate when the version's handle differs)
+// or skip it with a wrong reason.
 async function liveSnapshot(admin, gid) {
+  // a moved history (product replaced by a restore) has no live product
+  if (!isProductGid(gid)) return null;
   const d = await gql(admin, Q_PRODUCT_LIVE, { id: gid });
   const p = d?.product;
   if (!p) return null;
@@ -305,7 +321,23 @@ async function liveSnapshot(admin, gid) {
 }
 
 // ─── One backup run ──────────────────────────────────────────────────────────
-const RUN_STALE_MS = 12 * 60 * 60 * 1000;
+// A running backup touches heartbeatAt every RUN_HEARTBEAT_MS (and between
+// phases). One whose heartbeat (or start, for rows from before the heartbeat)
+// is older than RUN_STALE_MS belongs to a machine that stopped: it is closed
+// as failed so the next backup and "Back up now" aren't blocked for hours.
+const RUN_HEARTBEAT_MS = 60 * 1000;
+const RUN_STALE_MS = 30 * 60 * 1000;
+async function failStaleRuns(shop) {
+  const stale = new Date(Date.now() - RUN_STALE_MS);
+  await db.backupRun.updateMany({
+    where: {
+      shop,
+      status: "running",
+      OR: [{ heartbeatAt: { lt: stale } }, { heartbeatAt: null, startedAt: { lt: stale } }],
+    },
+    data: { status: "failed", finishedAt: new Date(), error: "interrupted (server restarted)" },
+  });
+}
 const IMAGE_MAX_BYTES = 25 * 1024 * 1024;
 
 async function pool(limit) {
@@ -333,19 +365,23 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
   if (!rules) return { status: "skipped", summary: "plan has no backups" };
 
   // a run left "running" by a machine that died
-  await db.backupRun.updateMany({
-    where: { shop, status: "running", startedAt: { lt: new Date(Date.now() - RUN_STALE_MS) } },
-    data: { status: "failed", finishedAt: new Date(), error: "interrupted (server restarted)" },
-  });
+  await failStaleRuns(shop);
   let run;
   try {
-    run = await db.backupRun.create({ data: { shop, trigger } });
+    run = await db.backupRun.create({ data: { shop, trigger, heartbeatAt: new Date() } });
   } catch (err) {
     if (err?.code === "P2002") return { status: "skipped", summary: "a backup is already running" };
     throw err;
   }
+  const beat = () =>
+    db.backupRun.updateMany({ where: { id: run.id, status: "running" }, data: { heartbeatAt: new Date() } }).catch(() => {});
+  const beatTimer = setInterval(beat, RUN_HEARTBEAT_MS);
+  beatTimer.unref?.();
 
-  const startedAt = new Date();
+  // The run's own start time (not a fresh clock read): deletions found by this
+  // run are stamped with it, and stock-sheet choice relies on "deleted at R's
+  // start" meaning "not in R's sheet" (sheetsFor).
+  const startedAt = run.startedAt;
   const stats = { productsSeen: 0, newVersions: 0, imagesStored: 0, bytesStored: 0, deletedFound: 0, overCap: 0, failed: 0 };
   const problems = [];
   try {
@@ -370,6 +406,17 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     // 1) manual collections → membership per product
     const cols = createCollectionIndex();
     await runBulk(admin, COLLECTIONS_BULK_QUERY, (o) => cols.push(o));
+    await beat();
+
+    // 1b) every barcode of every variant (`barcode` alone is deprecated and
+    // holds only one). A failed read fails the run: going on without it would
+    // save a new version of each multi-barcode product with its extra barcodes
+    // missing.
+    const barcodes = createBarcodeIndex();
+    await runBulk(admin, BARCODES_BULK_QUERY, (o) => barcodes.push(o));
+    const { orphans: barcodeOrphans } = barcodes.end();
+    if (barcodeOrphans) problems.push(`${barcodeOrphans} barcode line(s) couldn't be matched to a variant`);
+    await beat();
 
     // 2) products
     const copyImage = async (src) => {
@@ -388,11 +435,18 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
         stats.imagesStored++;
         stats.bytesStored += buf.length;
       }
-      await db.backupImage.upsert({
-        where: { shop_srcKey: { shop, srcKey: sk } },
-        update: {},
-        create: { shop, srcKey: sk, sha256: sha, r2Key: key, bytes: buf.length },
-      });
+      try {
+        await db.backupImage.upsert({
+          where: { shop_srcKey: { shop, srcKey: sk } },
+          update: {},
+          create: { shop, srcKey: sk, sha256: sha, r2Key: key, bytes: buf.length },
+        });
+      } catch (err) {
+        // Two products sharing this image copied it at the same time (4 run in
+        // parallel) and the other one's row won the insert race: Prisma's upsert
+        // isn't atomic. Same bytes, same row — fine, keep going.
+        if (err?.code !== "P2002") throw err;
+      }
       bySrc.set(sk, key);
       return key;
     };
@@ -402,6 +456,10 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     const work = await pool(4);
     let kept = 0;
     const handle = async (raw) => {
+      for (const v of raw.variants || []) {
+        const list = barcodes.byVariant.get(v.id);
+        if (list) v.barcodes = list;
+      }
       const snap = normalizeProduct(raw, { collections: cols.byProduct.get(raw.id) || [], pubIds });
       for (const m of snap.media) {
         if (m.type !== "IMAGE" || !m.src) continue;
@@ -431,14 +489,30 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
         lastSeenAt: now,
         lastChangedAt: now,
         imageCount: snap.media.filter((m) => m.type === "IMAGE").length,
-        deletedAt: null,
-        deletedVia: null,
       };
-      await db.backupProduct.upsert({
-        where: { shop_productGid: { shop, productGid: snap.id } },
-        update: { ...fields, versionCount: { increment: 1 } },
-        create: { shop, productGid: snap.id, ...fields },
+      // Seen in this read, so a deletion recorded BEFORE the run is cleared.
+      // One recorded after the run started (the delete webhook came in after
+      // the bulk read had the product) is real: keep it, or the product drops
+      // off the Deleted list until the next run.
+      const live = await db.backupProduct.updateMany({
+        where: { shop, productGid: snap.id, OR: [{ deletedAt: null }, { deletedAt: { lt: startedAt } }] },
+        data: { ...fields, deletedAt: null, deletedVia: null, versionCount: { increment: 1 } },
       });
+      if (!live.count) {
+        const stillDeleted = await db.backupProduct.updateMany({
+          where: { shop, productGid: snap.id },
+          data: { ...fields, versionCount: { increment: 1 } },
+        });
+        if (!stillDeleted.count) {
+          try {
+            await db.backupProduct.create({ data: { shop, productGid: snap.id, ...fields } });
+          } catch (err) {
+            if (err?.code !== "P2002") throw err;
+            // created meanwhile (restore moved a history onto this id): update it
+            await db.backupProduct.updateMany({ where: { shop, productGid: snap.id }, data: { ...fields, versionCount: { increment: 1 } } });
+          }
+        }
+      }
       stats.newVersions++;
       stats.bytesStored += body.length;
     };
@@ -461,6 +535,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     await runBulk(admin, productsBulkQuery(pubIds), (o) => asm.push(o));
     const { orphans } = await asm.end();
     await work.drain();
+    await beat();
 
     for (let i = 0; i < unchanged.length; i += 500) {
       await db.backupProduct.updateMany({
@@ -484,6 +559,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       problems.push(`${orphans} line(s) of the product read couldn't be matched; deletions not checked this time`);
     }
 
+    await beat();
     // 4) stock levels, one sheet per run (used when re-creating a product)
     let sKey = null;
     try {
@@ -540,6 +616,8 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       .update({ where: { shop }, data: { lastRunAt: startedAt, lastStatus: "failed", lastError: msg } })
       .catch(() => {});
     return { status: "failed", summary: msg };
+  } finally {
+    clearInterval(beatTimer);
   }
 }
 
@@ -565,9 +643,10 @@ async function pruneStockSheets(shop) {
   });
   const deleted = await db.backupProduct.findMany({ where: { shop, deletedAt: { not: null } }, select: { deletedAt: true } });
   const needed = new Set();
+  // the same choice a restore makes (sheetsFor): only sheets taken strictly
+  // before the deletion can hold the product
   for (const d of deleted) {
-    const run = all.find((r) => r.startedAt <= d.deletedAt);
-    if (run) needed.add(run.id);
+    for (const r of sheetsFor(all, d).slice(0, SHEETS_KEPT_PER_DELETION)) needed.add(r.id);
   }
   old.splice(0, old.length, ...old.filter((r) => !needed.has(r.id)));
   if (!old.length) return;
@@ -690,7 +769,10 @@ export async function reconcilePlans(now = new Date()) {
   if (now.getTime() - lastPlanPass < 10 * 60 * 1000) return [];
   lastPlanPass = now.getTime();
   const out = [];
-  const subs = await db.subscription.findMany({ select: { shop: true, plan: true, status: true } });
+  // effectivePlan needs pendingPlan/lockedUntil too: without them a cancel to
+  // Free whose paid period ended still looks paid, and its backups are never
+  // warned about or purged
+  const subs = await db.subscription.findMany({ select: { shop: true, plan: true, status: true, pendingPlan: true, lockedUntil: true } });
   const rows = new Map((await db.storeBackup.findMany()).map((r) => [r.shop, r]));
   const planByShop = new Map(subs.map((s) => [s.shop, effectivePlan(s, s.shop)]));
   for (const [shop, plan] of planByShop) {
@@ -776,6 +858,7 @@ export async function requestManualBackup(shop) {
   if (row.manualRunAt && Date.now() - row.manualRunAt.getTime() < MANUAL_BACKUP_COOLDOWN_MS) {
     return { ok: false, error: "A backup was started a few minutes ago. Please wait a little before starting another." };
   }
+  await failStaleRuns(shop);
   const running = await db.backupRun.count({ where: { shop, status: "running" } });
   if (running) return { ok: false, error: "A backup is running right now." };
   await db.storeBackup.update({ where: { shop }, data: { nextRunAt: new Date(), manualRunAt: new Date() } });
@@ -796,6 +879,9 @@ export async function ensureBackupRow(shop) {
 // ─── Reading backups (UI) ────────────────────────────────────────────────────
 export async function backupOverview(shop) {
   const plan = await planOf(shop);
+  // a run whose machine stopped would otherwise show "Running" (and keep
+  // "Back up now" disabled) until the next backup
+  await failStaleRuns(shop).catch(() => {});
   const row = await db.storeBackup.findUnique({ where: { shop } });
   const [held, deleted, versions, lastRuns, restores, bytes] = await Promise.all([
     db.backupProduct.count({ where: { shop, deletedAt: null } }),
@@ -845,7 +931,18 @@ export async function productHistory(shop, productGid, { limit = 30 } = {}) {
     take: limit + 1,
   });
   const store = backupStore();
-  const snaps = await Promise.all(versions.map(async (v) => (store ? unpackJson(await store.get(v.r2Key)) : null)));
+  // a copy missing from storage (or unreadable) shows as an empty row instead
+  // of crashing the page
+  const readSnap = async (key) => {
+    if (!store) return null;
+    try {
+      const buf = await store.get(key);
+      return buf ? unpackJson(buf) : null;
+    } catch {
+      return null;
+    }
+  };
+  const snaps = await Promise.all(versions.map((v) => readSnap(v.r2Key)));
   const list = versions.slice(0, limit).map((v, i) => ({
     id: v.id,
     capturedAt: v.capturedAt,
@@ -854,6 +951,7 @@ export async function productHistory(shop, productGid, { limit = 30 } = {}) {
     price: snaps[i]?.variants?.[0]?.price,
     variants: snaps[i]?.variants?.length || 0,
     images: (snaps[i]?.media || []).filter((m) => m.type === "IMAGE").length,
+    missing: !snaps[i],
     changes: snaps[i] ? changedFields(snaps[i + 1] || null, snaps[i]) : [],
   }));
   return { product, versions: list, more: versions.length > limit };
@@ -865,8 +963,20 @@ export async function restorePreview(shop, versionId) {
   if (!v) return { error: "Version not found." };
   const buf = backupStore() ? await backupStore().get(v.r2Key).catch(() => null) : null;
   if (!buf) return { error: "This saved copy could not be read. Try another version." };
-  const snap = unpackJson(buf);
-  const live = await liveSnapshot(adminFor(shop), v.productGid).catch(() => null);
+  let snap;
+  try {
+    snap = unpackJson(buf);
+  } catch {
+    return { error: "This saved copy could not be read. Try another version." };
+  }
+  let live;
+  try {
+    live = await liveSnapshot(adminFor(shop), v.productGid);
+  } catch (err) {
+    // not "deleted": the product may well exist, Shopify just didn't answer
+    console.error("[store-backup] preview live read:", short(err));
+    return { error: "Couldn't read the product from Shopify just now. Please try again in a minute." };
+  }
   if (!live) return { gone: true, rows: [], snap: { title: snap.title, handle: snap.handle } };
   return { gone: false, rows: diffSnapshots(live.snap, snap), snap: { title: snap.title, handle: snap.handle } };
 }
@@ -932,9 +1042,13 @@ async function restoreOne(admin, shop, item, ctx) {
 
   let existing = null;
   let targetId = null;
-  const live = await liveSnapshot(admin, item.productGid).catch(() => null);
+  // No .catch here: an error reading the live product fails this item (the
+  // run's log shows it) instead of being taken as "deleted" and re-creating a
+  // product that still exists. A moved history (not a product id) is gone.
+  const live = await liveSnapshot(admin, item.productGid);
+  const idsOf = (x) => (x ? { variantIds: x.variantIds, mediaIds: x.mediaIds } : null);
   if (live) {
-    existing = { variantIds: live.variantIds, mediaIds: live.mediaIds };
+    existing = idsOf(live);
     targetId = item.productGid;
   } else {
     const h = await gql(admin, Q_BY_HANDLE, { handle: snap.handle });
@@ -943,16 +1057,30 @@ async function restoreOne(admin, shop, item, ctx) {
       if (ctx.onHandleTaken !== "overwrite") {
         return { status: "skipped", error: `another product already uses the handle "${snap.handle}"` };
       }
-      const o = await liveSnapshot(admin, other);
-      existing = o ? { variantIds: o.variantIds, mediaIds: o.mediaIds } : null;
+      existing = idsOf(await liveSnapshot(admin, other));
       targetId = other;
     }
   }
 
-  // signed R2 links for the images Shopify has to fetch again
+  // Signed R2 links for the images Shopify has to fetch again. A version saved
+  // while an image copy failed has no media[].key, and its hash (which leaves
+  // the key out) never changes, so the version is never rewritten — but a
+  // later run may have copied the image: find that copy by the same source key
+  // the backup uses, rather than sending Shopify's CDN URL (gone once the
+  // product was deleted).
   const urls = new Map();
-  for (const m of snap.media || []) {
-    if (m.type === "IMAGE" && m.key && !existing?.mediaIds?.has(m.id)) urls.set(m.id, await store.signedUrl(m.key));
+  const needed = (snap.media || []).filter((m) => m.type === "IMAGE" && m.src && !existing?.mediaIds?.has(m.id));
+  const unkeyed = needed.filter((m) => !m.key).map((m) => srcKeyOf(m.src));
+  const copies = unkeyed.length
+    ? new Map(
+        (await db.backupImage.findMany({ where: { shop, srcKey: { in: [...new Set(unkeyed)] } }, select: { srcKey: true, r2Key: true } })).map(
+          (r) => [r.srcKey, r.r2Key],
+        ),
+      )
+    : new Map();
+  for (const m of needed) {
+    const key = m.key || copies.get(srcKeyOf(m.src));
+    if (key) urls.set(m.id, await store.signedUrl(key));
   }
   // The product is gone, so its variants are created again (also when another
   // product's URL is overwritten): give them the saved stock. Variants that
@@ -974,7 +1102,34 @@ async function restoreOne(admin, shop, item, ctx) {
       stock,
       skip,
     });
-    const d = await gql(admin, M_PRODUCT_SET, { input, identifier: targetId ? { id: targetId } : null });
+    let d;
+    try {
+      d = await gql(admin, M_PRODUCT_SET, { input, identifier: targetId ? { id: targetId } : null });
+    } catch (err) {
+      // Shopify can refuse a big product with an error (cost, throttling,
+      // timeout) instead of userErrors: try the next, smaller fallback.
+      lastErr = short(err);
+      // The failed call may still have run. When it was creating the product,
+      // look for it by handle (nothing had it before) and update that one
+      // instead of creating a second copy; if that lookup fails too, stop.
+      // When it was updating, refresh the variant/media ids it may have changed.
+      try {
+        if (!targetId) {
+          const h = await gql(admin, Q_BY_HANDLE, { handle: snap.handle });
+          const made = h?.productByIdentifier?.id;
+          if (made) {
+            targetId = made;
+            existing = idsOf(await liveSnapshot(admin, made));
+          }
+        } else {
+          const now = await liveSnapshot(admin, targetId);
+          if (now) existing = idsOf(now);
+        }
+      } catch (checkErr) {
+        return { status: "failed", error: `${lastErr} (then: ${short(checkErr)})` };
+      }
+      continue;
+    }
     const ue = d?.productSet?.userErrors || [];
     const newId = d?.productSet?.product?.id;
     if (!ue.length && newId) {
@@ -983,13 +1138,22 @@ async function restoreOne(admin, shop, item, ctx) {
         await gql(admin, M_PUBLISH, { id: newId, input: pubs.map((publicationId) => ({ publicationId })) }).catch(() => {});
       }
       if (newId !== item.productGid) {
-        // keep the history on the product as it now exists
+        // Keep the history on the product as it now exists. When another
+        // product (B) was overwritten, B's own history moves to a tombstone key
+        // first: it stays listed as deleted ("replaced") and restorable, and
+        // never mixes with this product's versions.
+        const now = new Date();
+        const tomb = tombstoneKey(newId, now.getTime());
         await db.$transaction([
+          db.productVersion.updateMany({ where: { shop, productGid: newId }, data: { productGid: tomb } }),
+          db.backupProduct.updateMany({
+            where: { shop, productGid: newId },
+            data: { productGid: tomb, deletedAt: now, deletedVia: "replaced", restoredAt: null, restoredAs: null },
+          }),
           db.productVersion.updateMany({ where: { shop, productGid: item.productGid }, data: { productGid: newId } }),
-          db.backupProduct.deleteMany({ where: { shop, productGid: newId } }),
           db.backupProduct.update({
             where: { id: bp.id },
-            data: { productGid: newId, title: snap.title, handle: snap.handle, deletedAt: null, deletedVia: null, restoredAt: new Date(), restoredAs: newId },
+            data: { productGid: newId, title: snap.title, handle: snap.handle, deletedAt: null, deletedVia: null, restoredAt: now, restoredAs: newId },
           }),
         ]);
       } else {
@@ -1059,9 +1223,9 @@ export async function runRestore(id, { claimed = false } = {}) {
           select: { id: true, startedAt: true, stockKey: true },
         });
       }
-      const before = bp?.deletedAt || bp?.lastSeenAt || new Date();
+      // strictly before a deletion (see sheetsFor; pruning keeps the same ones)
       const wanted = (snap.variants || []).map((v) => v.id).filter(Boolean);
-      for (const run of sheets.filter((r) => r.startedAt <= before).slice(0, 12)) {
+      for (const run of sheetsFor(sheets, bp).slice(0, 12)) {
         if (!sheetCache.has(run.id)) {
           const buf = await backupStore().get(run.stockKey).catch(() => null);
           const sheet = buf ? unpackJson(buf) : null;
@@ -1106,9 +1270,10 @@ export async function runRestore(id, { claimed = false } = {}) {
       select: { title: true },
     });
     log.push({ t: r.title || bp?.title || items[i].productGid, s: r.status, m: r.error || r.note || "" });
-    if (counts.done % 5 === 0 || counts.done === items.length) {
-      await db.backupRestore.update({ where: { id }, data: { ...counts, logJson: JSON.stringify(log.slice(-500)) } });
-    }
+    // After every item: a machine that takes the restore over starts at
+    // `done`, so anything finished but not saved would run twice (a product
+    // created twice, or failing as "not in the backup" once it moved).
+    await db.backupRestore.update({ where: { id }, data: { ...counts, logJson: JSON.stringify(log.slice(-500)) } });
   }
   const status = counts.failed ? (counts.restored ? "partial" : "failed") : "completed";
   await db.backupRestore.update({

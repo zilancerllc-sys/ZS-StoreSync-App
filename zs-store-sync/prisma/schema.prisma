@@ -487,7 +487,7 @@ model BackupProduct {
   lastSeenAt    DateTime
   lastChangedAt DateTime
   deletedAt     DateTime?
-  deletedVia    String?   // webhook | check
+  deletedVia    String?   // webhook | check | replaced (overwritten by a restore; productGid is then "replaced:<gid>:<ms>")
   restoredAt    DateTime?
   restoredAs    String?   // the new product's gid
   imageCount    Int       @default(0)
@@ -538,6 +538,9 @@ model BackupRun {
   stockKey      String?
   summary       String?
   error         String?
+  // touched every minute while the run works; a quiet one means its
+  // machine stopped (see RUN_STALE_MS in store-backup.server.js)
+  heartbeatAt   DateTime?
 
   @@index([shop, startedAt])
   // NOTE: migration 20261221120000_store_backup also creates a PARTIAL unique

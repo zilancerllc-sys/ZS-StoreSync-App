@@ -1003,6 +1003,9 @@
   "First backup": "最初のバックアップ",
   "This saved copy could not be read. Try another version.": "この保存コピーを読み込めませんでした。別のバージョンをお試しください。",
   "Store → Store · Backup & one-click restore": "ストア → ストア · バックアップとワンクリック復元",
+  "Couldn't read the product from Shopify just now. Please try again in a minute.": "現在Shopifyから商品を読み込めませんでした。1分ほどしてからもう一度お試しください。",
+  "replaced by a restore": "復元で置き換え済み",
+  "Saved copy missing": "保存コピーがありません",
   "Keep {plan}": "{plan}を継続",
   "Cancel subscription": "サブスクリプションを解約"
 }

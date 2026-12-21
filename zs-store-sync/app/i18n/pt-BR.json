@@ -1003,6 +1003,9 @@
   "First backup": "Primeiro backup",
   "This saved copy could not be read. Try another version.": "Não foi possível ler esta cópia salva. Tente outra versão.",
   "Store → Store · Backup & one-click restore": "Loja → Loja · Backup e restauração com um clique",
+  "Couldn't read the product from Shopify just now. Please try again in a minute.": "Não foi possível ler o produto na Shopify agora. Tente novamente em um minuto.",
+  "replaced by a restore": "substituído por uma restauração",
+  "Saved copy missing": "Cópia salva ausente",
   "Keep {plan}": "Manter {plan}",
   "Cancel subscription": "Cancelar assinatura"
 }

@@ -131,6 +131,16 @@ export const COLLECTIONS_BULK_QUERY = `{
   }
 }`;
 
+// ProductVariant.barcode is deprecated in 2026-10: a variant can carry up to
+// 20 barcodes (each with an optional type). `barcodes` is a connection, and the
+// product read already uses all five connections a bulk query may have, so the
+// full lists come from this separate read (joined by variant id).
+export const BARCODES_BULK_QUERY = `{
+  productVariants {
+    edges { node { id barcodes { edges { node { value type } } } } }
+  }
+}`;
+
 export const STOCK_BULK_QUERY = `{
   inventoryItems {
     edges {
@@ -239,6 +249,55 @@ export function createStockIndex() {
   };
 }
 
+// barcodes bulk lines → Map(variantGid → [{ value, type }]).
+// Only lists the single (deprecated) `barcode` field can't express are kept:
+// more than one barcode, or a typed one. That keeps memory small on big stores
+// (most variants have one plain barcode) and keeps the snapshot hash of every
+// ordinary product unchanged, so this doesn't write a new version for each.
+// Children follow their variant (like the product read); a barcode line whose
+// variant isn't the current one is counted as an orphan.
+export function createBarcodeIndex() {
+  const byVariant = new Map();
+  let curId = null;
+  let cur = [];
+  let orphans = 0;
+  const flush = () => {
+    if (curId && richBarcodes(cur)) byVariant.set(curId, cur);
+    curId = null;
+    cur = [];
+  };
+  return {
+    push(o) {
+      if (!o.__parentId) {
+        if (gidType(o.id) !== "ProductVariant") return;
+        flush();
+        curId = o.id;
+        return;
+      }
+      if (o.__parentId !== curId) {
+        orphans++;
+        return;
+      }
+      if (o.value != null && o.value !== "") cur.push({ value: String(o.value), type: o.type || null });
+    },
+    end() {
+      flush();
+      return { orphans };
+    },
+    byVariant,
+  };
+}
+const richBarcodes = (list) => list.length > 1 || list.some((b) => b.type);
+
+// A variant's barcodes as [{ value, type }], from a snapshot (old ones only
+// have `barcode`) or from a live read (`barcodes` is a list or a connection).
+export function barcodesOf(v) {
+  const raw = Array.isArray(v?.barcodes) ? v.barcodes : v?.barcodes?.nodes || v?.barcodes?.edges?.map((e) => e.node) || null;
+  const list = (raw || []).filter((b) => b && b.value != null && b.value !== "").map((b) => ({ value: String(b.value), type: b.type || null }));
+  if (list.length) return list;
+  return v?.barcode ? [{ value: String(v.barcode), type: null }] : [];
+}
+
 // ── Snapshot ────────────────────────────────────────────────────────────────
 const s = (v) => (v == null ? null : String(v));
 const mf = (m) => ({ namespace: m.namespace, key: m.key, type: m.type, value: m.value });
@@ -267,30 +326,35 @@ export function normalizeProduct(raw, { collections = [], pubIds = [] } = {}) {
     options: (raw.options || []).map((o) => ({ name: o.name, position: o.position, values: [...(o.values || [])] })),
     variants: [...(raw.variants || [])]
       .sort((a, b) => (a.position || 0) - (b.position || 0))
-      .map((v) => ({
-        id: v.id,
-        title: v.title,
-        position: v.position,
-        sku: v.sku || "",
-        barcode: v.barcode || "",
-        price: s(v.price),
-        compareAtPrice: s(v.compareAtPrice),
-        taxable: v.taxable ?? null,
-        inventoryPolicy: v.inventoryPolicy || null,
-        selectedOptions: (v.selectedOptions || []).map((o) => ({ name: o.name, value: o.value })),
-        image: v.image?.url ? urlPath(v.image.url) : null,
-        inventoryItem: {
-          tracked: v.inventoryItem?.tracked ?? null,
-          requiresShipping: v.inventoryItem?.requiresShipping ?? null,
-          countryCodeOfOrigin: v.inventoryItem?.countryCodeOfOrigin || null,
-          harmonizedSystemCode: v.inventoryItem?.harmonizedSystemCode || null,
-          cost: s(v.inventoryItem?.unitCost?.amount),
-          weight: v.inventoryItem?.measurement?.weight
-            ? { value: v.inventoryItem.measurement.weight.value, unit: v.inventoryItem.measurement.weight.unit }
-            : null,
-        },
-        metafields: (v.metafields || []).map(mf).sort(byMfKey),
-      })),
+      .map((v) => {
+        const bcs = barcodesOf(v);
+        return {
+          id: v.id,
+          title: v.title,
+          position: v.position,
+          sku: v.sku || "",
+          barcode: v.barcode || bcs[0]?.value || "",
+          // only when `barcode` alone would lose something (see createBarcodeIndex)
+          ...(richBarcodes(bcs) ? { barcodes: bcs } : {}),
+          price: s(v.price),
+          compareAtPrice: s(v.compareAtPrice),
+          taxable: v.taxable ?? null,
+          inventoryPolicy: v.inventoryPolicy || null,
+          selectedOptions: (v.selectedOptions || []).map((o) => ({ name: o.name, value: o.value })),
+          image: v.image?.url ? urlPath(v.image.url) : null,
+          inventoryItem: {
+            tracked: v.inventoryItem?.tracked ?? null,
+            requiresShipping: v.inventoryItem?.requiresShipping ?? null,
+            countryCodeOfOrigin: v.inventoryItem?.countryCodeOfOrigin || null,
+            harmonizedSystemCode: v.inventoryItem?.harmonizedSystemCode || null,
+            cost: s(v.inventoryItem?.unitCost?.amount),
+            weight: v.inventoryItem?.measurement?.weight
+              ? { value: v.inventoryItem.measurement.weight.value, unit: v.inventoryItem.measurement.weight.unit }
+              : null,
+          },
+          metafields: (v.metafields || []).map(mf).sort(byMfKey),
+        };
+      }),
     media: (raw.media || []).map((m) => {
       if (m.mediaContentType === "IMAGE") return { id: m.id, type: "IMAGE", alt: m.alt || "", src: urlPath(m.image?.url) };
       if (m.mediaContentType === "EXTERNAL_VIDEO") return { id: m.id, type: "EXTERNAL_VIDEO", alt: m.alt || "", src: m.originUrl || "" };
@@ -383,7 +447,8 @@ export function diffSnapshots(from, to) {
     add(`${label}Price`, o.price, v.price);
     add(`${label}Compare-at price`, o.compareAtPrice, v.compareAtPrice);
     add(`${label}SKU`, o.sku, v.sku);
-    add(`${label}Barcode`, o.barcode, v.barcode);
+    const bcText = (x) => barcodesOf(x).map((b) => b.value).join(", ");
+    add(`${label}Barcode`, bcText(o), bcText(v));
     add(`${label}Cost`, o.inventoryItem?.cost, v.inventoryItem?.cost);
     add(`${label}Weight`, o.inventoryItem?.weight ? `${o.inventoryItem.weight.value} ${o.inventoryItem.weight.unit}` : "", v.inventoryItem?.weight ? `${v.inventoryItem.weight.value} ${v.inventoryItem.weight.unit}` : "");
     const vfm = new Set(mfText(o.metafields));
@@ -483,7 +548,10 @@ export function productSetInput(snap, opts = {}) {
       position: v.position,
     };
     if (existing?.variantIds?.has(v.id)) out.id = v.id;
-    if (v.barcode) out.barcodes = [{ value: v.barcode }];
+    // all of the version's barcodes; a variant that exists gets the list even
+    // when empty, so barcodes added since that version are taken off again
+    const bcs = barcodesOf(v);
+    if (bcs.length || out.id) out.barcodes = bcs.map((b) => (b.type ? { value: b.value, type: b.type } : { value: b.value }));
     if (v.taxable != null) out.taxable = v.taxable;
     if (v.inventoryPolicy) out.inventoryPolicy = v.inventoryPolicy;
     const ii = v.inventoryItem || {};
@@ -531,6 +599,33 @@ export function fallbackNote(skip) {
   if (skip.files) parts.push("images");
   return parts.length ? `restored without ${parts.join(", ")} (Shopify refused them)` : null;
 }
+
+// ── Stock sheets ────────────────────────────────────────────────────────────
+// Which per-run stock sheets can hold a product's stock, newest first.
+// sheets: [{ startedAt, ... }] newest first; bp: the BackupProduct row.
+// A run reads stock AFTER its product read, so a product found deleted by run
+// R (deletedAt = R.startedAt) or deleted by webhook during R is not in R's
+// sheet: only sheets that started strictly before the deletion count. A product
+// not (yet) known as deleted was in the sheet of the run that last saw it.
+export function sheetsFor(sheets, bp) {
+  const t = (d) => new Date(d).getTime();
+  if (bp?.deletedAt) return sheets.filter((r) => t(r.startedAt) < t(bp.deletedAt));
+  if (bp?.lastSeenAt) return sheets.filter((r) => t(r.startedAt) <= t(bp.lastSeenAt));
+  return sheets;
+}
+// Sheets pruning keeps for a deleted product: the newest two before the
+// deletion (a webhook deletion during a run leaves the product out of that
+// run's sheet, so the one before it is what a restore finds).
+export const SHEETS_KEPT_PER_DELETION = 2;
+
+// ── Products replaced by a restore ──────────────────────────────────────────
+// Restoring a deleted product onto the URL of another product (B) overwrites
+// B. B's backup history moves to a key that is no product id, so it stays
+// listed as deleted and restorable and never mixes with the restored product's.
+export const tombstoneKey = (gid, at = Date.now()) => `replaced:${gid}:${at}`;
+// A key that is a real Shopify product id (anything else is a moved history
+// whose product is gone by definition).
+export const isProductGid = (key) => String(key || "").startsWith("gid://shopify/Product/");
 
 // ── Deletion alert ──────────────────────────────────────────────────────────
 export function shouldAlert({ recentDeletes, lastAlertAt, now = new Date() }) {
