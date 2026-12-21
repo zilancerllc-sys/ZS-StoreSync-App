@@ -1021,5 +1021,10 @@
   "Saved copy missing": "保存コピーがありません",
   "Keep {plan}": "{plan}を継続",
   "Cancel subscription": "サブスクリプションを解約",
-  "The last scheduled run was interrupted (server restarted mid-run) and did not finish.": "前回の予定実行は中断され（実行中にサーバーが再起動しました）、完了しませんでした。"
+  "The last scheduled run was interrupted (server restarted mid-run) and did not finish.": "前回の予定実行は中断され（実行中にサーバーが再起動しました）、完了しませんでした。",
+  "Switch to annual billing": "年払いに切り替える",
+  "Switch to monthly billing": "月払いに切り替える",
+  "Switch to monthly at period end": "期間終了時に月払いに切り替える",
+  "That looks like a custom domain. Use the store's .myshopify.com address: open ZS Store Sync & Backup on that store, choose “Copy FROM this store”, and copy the address shown there.": "独自ドメインのようです。ストアの .myshopify.com アドレスを使ってください。そのストアで ZS Store Sync & Backup を開き、「このストアからコピー」を選んで、表示されたアドレスをコピーしてください。",
+  "Enter the other store's address, like my-store.myshopify.com": "もう一方のストアのアドレスを my-store.myshopify.com の形式で入力してください"
 }

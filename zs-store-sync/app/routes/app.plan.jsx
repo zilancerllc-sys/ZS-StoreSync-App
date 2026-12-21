@@ -17,7 +17,11 @@ import { Lock, Undo, Zap, MessageCircle, Check } from "lucide-react";
 import { planHas } from "../lib/plan-features.js";
 import { billingIsTest } from "../lib/billing-test.js";
 import { isDevelopmentStore } from "../lib/billing-store.server.js";
-import { trialDaysUntil } from "../lib/plan-state.js";
+import {
+  trialDaysUntil,
+  otherLiveSubscription,
+  SCHEDULABLE_STATUSES,
+} from "../lib/plan-state.js";
 import MigrationQuoteCard from "../components/MigrationQuoteCard";
 import AffiliateReferralCard from "../components/AffiliateReferralCard";
 
@@ -96,11 +100,24 @@ export const loader = async ({ request }) => {
     const interval = activate.endsWith("_annual") ? "annual" : "monthly";
 
     const { appSubscriptions } = await billing.check();
-    const sub = (appSubscriptions || []).find(
+    const subs = appSubscriptions || [];
+    const sub = subs.find(
       (s) =>
         s.name === activate &&
         (String(s.id).endsWith(`/${chargeId}`) || String(s.id) === chargeId),
     );
+    // Another of our subscriptions still live next to this one means Shopify
+    // deferred it (APPLY_ON_NEXT_BILLING_CYCLE): ACCEPTED is deprecated in
+    // 2026-10, so an approved deferred subscription can already be listed as
+    // ACTIVE. Only the one Shopify made current may set the plan.
+    const currentSub = otherLiveSubscription(
+      sub ? sub.id : `gid://shopify/AppSubscription/${chargeId}`,
+      subs,
+    );
+    if (sub && currentSub) {
+      await schedulePlanChange(shop, base, currentSub.currentPeriodEnd || undefined);
+      return loaderData(shop, { cleanBillingParams: true });
+    }
     if (sub) {
       // immediate activation (new purchase or prorated upgrade)
       await setPlan(shop, base, String(sub.id), {
@@ -114,14 +131,20 @@ export const loader = async ({ request }) => {
 
     // Not among active subscriptions — this may be a scheduled downgrade the
     // merchant just approved (APPLY_ON_NEXT_BILLING_CYCLE). Verify the charge
-    // directly; only an ACCEPTED subscription with our name schedules a change.
+    // directly; only a non-terminal subscription with our name schedules a
+    // change (ACCEPTED, or PENDING/ACTIVE now that ACCEPTED is deprecated).
     try {
       const res = await admin.graphql(Q_APP_SUBSCRIPTION, {
         variables: { id: `gid://shopify/AppSubscription/${chargeId}` },
       });
       const node = (await res.json())?.data?.node;
-      if (node?.name === activate && node?.status === "ACCEPTED") {
-        const current = (appSubscriptions || [])[0];
+      const current = currentSub || subs[0];
+      // A deferred change needs a current subscription to defer behind.
+      if (
+        current &&
+        node?.name === activate &&
+        SCHEDULABLE_STATUSES.includes(String(node?.status || "").toUpperCase())
+      ) {
         await schedulePlanChange(
           shop,
           base,
@@ -270,11 +293,19 @@ export const action = async ({ request }) => {
   }
 
   // ── Upgrades (and changes outside a paid period) → immediate, prorated ─────
-  // Resubscribing after "cancel to Free": the period up to lockedUntil is
-  // already paid, so the new subscription starts with that many trial days
-  // instead of charging the same days twice.
+  // The same or a lower paid plan picked after "cancel to Free":
+  // the period up to lockedUntil is already paid and the old subscription is
+  // gone, so Shopify can't prorate — start the new one with that many trial
+  // days instead of charging the same days twice.
+  // Only for the same or a lower tier: a higher tier must not ride free on a
+  // cheaper plan's paid period (e.g. Starter annual → cancel → Pro for a year).
+  const afterCancel =
+    usage.pendingPlan === "free" &&
+    !usage.frozen &&
+    plan !== "free" &&
+    targetIdx <= currentIdx;
   const trialDays =
-    resubscribing && !activeSub ? trialDaysUntil(usage.lockedUntil) : 0;
+    afterCancel && !activeSub ? trialDaysUntil(usage.lockedUntil) : 0;
   await billing.request({
     plan: billingPlan,
     isTest,
@@ -874,6 +905,39 @@ export default function Plan() {
                           disabled={!!submittingPlan}
                         >
                           {t("Cancel subscription")}
+                        </button>
+                      </planFetcher.Form>
+                    ) : isCurrent && !isFree && !frozen && annual !== (currentInterval === "annual") ? (
+                      // Same plan, other billing interval (the toggle): monthly →
+                      // annual applies now; annual → monthly at period end.
+                      <planFetcher.Form method="post" style={{ marginBottom: 0 }}>
+                        <input type="hidden" name="plan" value={planId} />
+                        <input
+                          type="hidden"
+                          name="interval"
+                          value={annual ? "annual" : "monthly"}
+                        />
+                        <button
+                          type="submit"
+                          className={`zs-plan-cta ${annual ? "primary" : ""}`}
+                          disabled={!!submittingPlan || (!annual && !!pendingPlan)}
+                          title={
+                            !annual && pendingPlan
+                              ? t("A plan change is already scheduled")
+                              : !annual && lockedUntilLabel
+                                ? t("Takes effect {date}", { date: lockedUntilLabel })
+                                : undefined
+                          }
+                        >
+                          {submittingPlan === planId
+                            ? t("Redirecting to Shopify…")
+                            : annual
+                              ? t("Switch to annual billing")
+                              : pendingPlan
+                                ? t("Change scheduled")
+                                : lockedUntilLabel
+                                  ? t("Switch to monthly at period end")
+                                  : t("Switch to monthly billing")}
                         </button>
                       </planFetcher.Form>
                     ) : isCurrent ? (

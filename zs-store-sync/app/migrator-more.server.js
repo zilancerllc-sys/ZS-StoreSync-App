@@ -636,14 +636,18 @@ async function migrateShippingLegacy(ctx) {
         if (have.has(lc(z.name))) {
           counters.skipped++;
           onLog(`↪︎ Exists: ${label} › ${z.name}`);
-        } else if (!ctx.canCreate()) {
-          ctx.notCreated(`${label} › zone ${z.name}`);
         } else todo.push(z);
       }
       if (!todo.length) continue;
       // one zone per call, so one refused zone (e.g. a country already in
       // another zone) doesn't take the others down with it
       for (const z of todo) {
+        // quota is checked right before each create: zones are only counted
+        // once created, so a check while building the list lets them all through
+        if (!ctx.canCreate()) {
+          ctx.notCreated(`${label} › zone ${z.name}`);
+          continue;
+        }
         const one = tg
           ? { locationGroupsToUpdate: [{ id: tg.groupId, zonesToCreate: [z] }] }
           : { locationGroupsToCreate: [{ locations: g.ids, zonesToCreate: [z] }] };
@@ -1191,6 +1195,11 @@ const M_CATALOG_CREATE = `#graphql
       catalog { id }
       userErrors { field message }
     }
+  }`;
+
+const Q_LOCATION_CATALOG_TITLES = `#graphql
+  query MoreLocationCatalogTitles($cursor: String) {
+    catalogs(first: 100, after: $cursor, type: COMPANY_LOCATION) { pageInfo { hasNextPage endCursor } nodes { id title } }
   }`;
 
 const M_CATALOG_CONTEXT = `#graphql
@@ -1765,6 +1774,23 @@ export async function migrateB2B(ctx) {
     /* payment terms left empty */
   }
   const catalogMap = new Map(); // source catalog id → target catalog id
+  // company-location catalogs already on the target (an earlier run), by
+  // title: a shared catalog is joined, not created a second time
+  let tCatalogsByTitle = null;
+  const targetCatalogId = async (title) => {
+    if (!tCatalogsByTitle) {
+      tCatalogsByTitle = new Map();
+      try {
+        for (const tc of await pageNodes(target, Q_LOCATION_CATALOG_TITLES, {}, (d) => d?.catalogs)) {
+          const k = lc(tc.title);
+          if (k && !tCatalogsByTitle.has(k)) tCatalogsByTitle.set(k, tc.id);
+        }
+      } catch {
+        /* none found: catalogs are created */
+      }
+    }
+    return tCatalogsByTitle.get(lc(title)) || null;
+  };
   onLog(`Total ${list.length} compan${list.length === 1 ? "y" : "ies"} found.`);
 
   for (const c of list) {
@@ -1868,13 +1894,20 @@ export async function migrateB2B(ctx) {
         const tl = tLocs.get(lc(l.name));
         if (!tl) continue;
         for (const cat of nodes(l.catalogs)) {
+          if (!catalogMap.has(cat.id)) {
+            const existingId = await targetCatalogId(cat.title);
+            if (existingId) catalogMap.set(cat.id, existingId);
+          }
           if (catalogMap.has(cat.id)) {
             const r = await mutate(ctx, M_CATALOG_CONTEXT, { catalogId: catalogMap.get(cat.id), contextsToAdd: { companyLocationIds: [tl] } }, "catalogContextUpdate");
             if (r.errs.length) onLog(`  ⚠ ${c.name} › ${l.name}: catalog "${cat.title}" — ${errText(r.errs)}`);
             continue;
           }
           const id = await copyCatalog(ctx, cat, { companyLocationIds: [tl] }, `${c.name} › ${l.name}`);
-          if (id) catalogMap.set(cat.id, id);
+          if (id) {
+            catalogMap.set(cat.id, id);
+            if (tCatalogsByTitle && !tCatalogsByTitle.has(lc(cat.title))) tCatalogsByTitle.set(lc(cat.title), id);
+          }
         }
       }
     } catch (err) {

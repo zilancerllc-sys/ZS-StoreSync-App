@@ -1021,5 +1021,10 @@
   "Saved copy missing": "Cópia salva ausente",
   "Keep {plan}": "Manter {plan}",
   "Cancel subscription": "Cancelar assinatura",
-  "The last scheduled run was interrupted (server restarted mid-run) and did not finish.": "A última execução agendada foi interrompida (o servidor reiniciou durante a execução) e não terminou."
+  "The last scheduled run was interrupted (server restarted mid-run) and did not finish.": "A última execução agendada foi interrompida (o servidor reiniciou durante a execução) e não terminou.",
+  "Switch to annual billing": "Mudar para cobrança anual",
+  "Switch to monthly billing": "Mudar para cobrança mensal",
+  "Switch to monthly at period end": "Mudar para mensal no fim do período",
+  "That looks like a custom domain. Use the store's .myshopify.com address: open ZS Store Sync & Backup on that store, choose “Copy FROM this store”, and copy the address shown there.": "Isso parece um domínio próprio. Use o endereço .myshopify.com da loja: abra o ZS Store Sync & Backup nessa loja, escolha “Copiar DESTA loja” e copie o endereço mostrado lá.",
+  "Enter the other store's address, like my-store.myshopify.com": "Digite o endereço da outra loja, como my-store.myshopify.com"
 }

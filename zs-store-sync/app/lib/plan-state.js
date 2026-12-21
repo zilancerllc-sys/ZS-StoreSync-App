@@ -53,6 +53,7 @@ export function effectivePlan(sub, { now = Date.now(), comp = false } = {}) {
 //           caller keeps the old event-only behaviour
 //   rec     the stored Subscription row (or null)
 // Returns { action: "set", plan, interval, gid, lockedUntil }
+//       | { action: "schedule", plan, effectiveAt }   (deferred replacement)
 //       | { action: "ignore", reason }
 //       | { action: "legacy" }   (caller runs the event-only logic)
 export function reconcileSubscriptionEvent({ status, gid, name, active, rec }) {
@@ -70,6 +71,18 @@ export function reconcileSubscriptionEvent({ status, gid, name, active, rec }) {
       return { action: "ignore", reason: "subscription is no longer active" };
     }
     const p = planFromSubscriptionName(live.name) || fromName;
+    // The subscription we track is still live next to this one: this one is a
+    // deferred replacement, so record it as the scheduled change instead of
+    // switching plans now (the CANCELLED event of the current subscription,
+    // or getUsage at lockedUntil, applies it when it takes over).
+    const current = otherLiveSubscription(live.id, active);
+    if (current && rec?.shopifyChargeId && rec.shopifyChargeId === String(current.id)) {
+      return {
+        action: "schedule",
+        plan: p.plan,
+        effectiveAt: current.currentPeriodEnd || null,
+      };
+    }
     // A repeat ACTIVE for the subscription we already track must not wipe a
     // scheduled downgrade (setPlan clears pendingPlan).
     if (
@@ -115,6 +128,30 @@ export function reconcileSubscriptionEvent({ status, gid, name, active, rec }) {
 
   return { action: "legacy" };
 }
+
+// Another of our ACTIVE subscriptions besides `gid`, or null. While one is
+// listed, a newly approved subscription of ours is a deferred replacement
+// (APPLY_ON_NEXT_BILLING_CYCLE, or Shopify's STANDARD deferral) that is not in
+// effect yet: Shopify cancels the current one when the new one takes over.
+// (ACCEPTED is deprecated in 2026-10, so an approved deferred subscription
+// can already read ACTIVE.)
+export function otherLiveSubscription(gid, active) {
+  if (!Array.isArray(active)) return null;
+  return (
+    active.find(
+      (s) =>
+        s &&
+        String(s.status || "").toUpperCase() === "ACTIVE" &&
+        planFromSubscriptionName(s.name) &&
+        String(s.id) !== String(gid),
+    ) || null
+  );
+}
+
+// Statuses of an approved, not-yet-current subscription the plan return URL
+// may see. Terminal ones (CANCELLED, DECLINED, EXPIRED) and FROZEN never
+// schedule a change.
+export const SCHEDULABLE_STATUSES = ["ACCEPTED", "ACTIVE", "PENDING"];
 
 // Whole days (rounded up) from now until `until`, for a resubscribe trial
 // that covers what the merchant already paid for. 0 when nothing is left.
