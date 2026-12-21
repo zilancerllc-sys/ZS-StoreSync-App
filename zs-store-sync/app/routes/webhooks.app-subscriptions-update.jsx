@@ -118,7 +118,7 @@ export const action = async ({ request }) => {
     return new Response(null, { status: 200 });
   }
 
-  // "legacy": the subscription list couldn't be read, or (for an end event)
+  // "legacy": the subscription list couldn't be read (active === null), or (for an end event)
   // none of our plans is still active — the event-only logic below.
   if (status === "ACTIVE") {
     // Also applies deferred (APPLY_ON_NEXT_BILLING_CYCLE) downgrades when
@@ -148,6 +148,24 @@ export const action = async ({ request }) => {
     new Date() < new Date(rec.lockedUntil)
   ) {
     return new Response(null, { status: 200 });
+  }
+
+  // The subscription list couldn't be read, yet the shop is still installed
+  // (it has an offline session): a transient failure, so we can't tell
+  // whether another subscription of ours (e.g. the one a scheduled downgrade
+  // switched to) is still paying. Answer 503 so Shopify retries rather than
+  // dropping a paying store to Free. After an uninstall the sessions are gone
+  // (app/uninstalled deletes them), so the retry goes through below.
+  if (active === null) {
+    // A DB error here throws (500) and Shopify retries — never a silent Free.
+    const installed = await db.session.findFirst({
+      where: { shop, isOnline: false },
+      select: { id: true },
+    });
+    if (installed) {
+      console.warn("[billing] end event deferred, subscription lookup failed:", { shop, status });
+      return new Response(null, { status: 503 });
+    }
   }
 
   // Genuine end of subscription (declined payment, uninstall, expiry) —

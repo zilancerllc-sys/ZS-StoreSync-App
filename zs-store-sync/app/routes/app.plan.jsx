@@ -225,6 +225,28 @@ export const action = async ({ request }) => {
       interval === "annual" &&
       usage.interval === "monthly");
 
+  // Monthly → annual on the same plan while a paid downgrade is scheduled:
+  // the deferred subscription is already approved and would sit next to the
+  // new annual one, so the plan could flip to the scheduled tier early. Let
+  // the scheduled change run first (cancel-to-Free keeps its resubscribe path).
+  if (
+    targetIdx === currentIdx &&
+    plan !== "free" &&
+    inPaidPeriod &&
+    !usage.frozen &&
+    usage.pendingPlan &&
+    usage.pendingPlan !== "free"
+  ) {
+    return {
+      error:
+        "A change to {plan} is already scheduled for {date}. It will apply automatically when your current period ends.",
+      errorVars: {
+        plan: usage.pendingPlan[0].toUpperCase() + usage.pendingPlan.slice(1),
+        date: fmtLockDate(usage.lockedUntil || periodEnd),
+      },
+    };
+  }
+
   const billingPlan =
     plan === "free" ? null : interval === "annual" ? `${plan}_annual` : plan;
   const storeName = shop.replace(".myshopify.com", "");
@@ -920,9 +942,12 @@ export default function Plan() {
                         <button
                           type="submit"
                           className={`zs-plan-cta ${annual ? "primary" : ""}`}
-                          disabled={!!submittingPlan || (!annual && !!pendingPlan)}
+                          disabled={
+                            !!submittingPlan ||
+                            (!!pendingPlan && (!annual || pendingPlan !== "free"))
+                          }
                           title={
-                            !annual && pendingPlan
+                            pendingPlan && (!annual || pendingPlan !== "free")
                               ? t("A plan change is already scheduled")
                               : !annual && lockedUntilLabel
                                 ? t("Takes effect {date}", { date: lockedUntilLabel })

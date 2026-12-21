@@ -52,11 +52,12 @@ export function effectivePlan(sub, { now = Date.now(), comp = false } = {}) {
 //           lookup failed (token gone after an uninstall, network) — then the
 //           caller keeps the old event-only behaviour
 //   rec     the stored Subscription row (or null)
+//   now     current time in ms (scheduled-change check; tests pass it)
 // Returns { action: "set", plan, interval, gid, lockedUntil }
 //       | { action: "schedule", plan, effectiveAt }   (deferred replacement)
 //       | { action: "ignore", reason }
 //       | { action: "legacy" }   (caller runs the event-only logic)
-export function reconcileSubscriptionEvent({ status, gid, name, active, rec }) {
+export function reconcileSubscriptionEvent({ status, gid, name, active, rec, now = Date.now() }) {
   const ours = (s) =>
     s && String(s.status || "").toUpperCase() === "ACTIVE" && planFromSubscriptionName(s.name);
 
@@ -104,8 +105,34 @@ export function reconcileSubscriptionEvent({ status, gid, name, active, rec }) {
 
   if (["CANCELLED", "EXPIRED", "DECLINED"].includes(status)) {
     if (!Array.isArray(active)) return { action: "legacy" };
-    const still = active.find((s) => ours(s) && String(s.id) !== String(gid));
-    if (!still) return { action: "legacy" };
+    const others = active.filter((s) => ours(s) && String(s.id) !== String(gid));
+    // A deferred replacement (the scheduled downgrade) is listed ACTIVE next
+    // to the current subscription before it takes effect. While its period
+    // has not started it must not be taken as "the plan now": prefer the
+    // subscription we track, then any other that is not the scheduled plan.
+    // The deferred one only counts once the subscription we track has ended
+    // (that is the scheduled change taking over).
+    const lockedFuture =
+      !!rec?.pendingPlan &&
+      !!rec?.lockedUntil &&
+      new Date(now).getTime() < new Date(rec.lockedUntil).getTime();
+    const isDeferred = (s) =>
+      lockedFuture && planFromSubscriptionName(s.name)?.plan === rec.pendingPlan;
+    const tracked = rec?.shopifyChargeId
+      ? others.find((s) => String(s.id) === String(rec.shopifyChargeId))
+      : null;
+    const trackedEnded = !rec?.shopifyChargeId || String(rec.shopifyChargeId) === String(gid);
+    const still =
+      tracked ||
+      others.find((s) => !isDeferred(s)) ||
+      (trackedEnded ? others[0] : null) ||
+      null;
+    if (!still) {
+      if (others.length) {
+        return { action: "ignore", reason: "only the scheduled replacement is active" };
+      }
+      return { action: "legacy" };
+    }
     const p = planFromSubscriptionName(still.name);
     // Already recorded exactly this subscription: nothing to change (and
     // setPlan would wipe a scheduled change that is still valid).
