@@ -59,6 +59,7 @@ import {
   diffSnapshots,
   changedFields,
   productSetInput,
+  matchLiveVariants,
   RESTORE_FALLBACKS,
   fallbackNote,
   shouldAlert,
@@ -313,7 +314,13 @@ async function liveSnapshot(admin, gid) {
   const snap = normalizeProduct(raw, { collections });
   // the live read is not a bulk query, so channels come from resourcePublications
   snap.publications = (p.resourcePublications?.nodes || []).map((r) => r.publication?.id).filter(Boolean).sort();
-  return { snap, variantIds: new Set(raw.variants.map((v) => v.id)), mediaIds: new Set(raw.media.map((m) => m.id)) };
+  return {
+    snap,
+    variantIds: new Set(raw.variants.map((v) => v.id)),
+    mediaIds: new Set(raw.media.map((m) => m.id)),
+    // for matching a saved variant whose id is no longer live (matchLiveVariants)
+    variants: raw.variants.map((v) => ({ id: v.id, selectedOptions: v.selectedOptions || [], sku: v.sku || "" })),
+  };
 }
 
 // ─── One backup run ──────────────────────────────────────────────────────────
@@ -565,6 +572,9 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       const body = packJson(stock.sheet);
       await store.put(sKey, body, "application/gzip");
       stats.bytesStored += body.length;
+      // saved at once: if the final update below fails, the sheet still
+      // belongs to this run (found by restores, pruned later)
+      await db.backupRun.update({ where: { id: run.id }, data: { stockKey: sKey } });
     } catch (err) {
       problems.push(`stock levels not saved (${short(err)})`);
     }
@@ -583,7 +593,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
         productsSeen: stats.productsSeen,
         newVersions: stats.newVersions,
         imagesStored: stats.imagesStored,
-        bytesStored: stats.bytesStored,
+        bytesStored: BigInt(stats.bytesStored),
         deletedFound: stats.deletedFound,
         stockKey: sKey,
         summary,
@@ -895,8 +905,9 @@ export async function backupOverview(shop) {
     held,
     deleted,
     versions,
-    bytes: bytes._sum.bytesStored || 0,
-    runs: lastRuns,
+    // BigInt column (a run can store more than 2 GB): plain numbers for the UI
+    bytes: Number(bytes._sum.bytesStored || 0),
+    runs: lastRuns.map((r) => ({ ...r, bytesStored: Number(r.bytesStored || 0) })),
     restores,
   };
 }
@@ -1042,9 +1053,13 @@ async function restoreOne(admin, shop, item, ctx) {
   // run's log shows it) instead of being taken as "deleted" and re-creating a
   // product that still exists. A moved history (not a product id) is gone.
   const live = await liveSnapshot(admin, item.productGid);
-  const idsOf = (x) => (x ? { variantIds: x.variantIds, mediaIds: x.mediaIds } : null);
+  // In place, saved variants whose ids aren't live are matched to live ones by
+  // options/SKU (matchLiveVariants). Overwriting ANOTHER product matches by id
+  // only, so that product's variants are replaced, not taken over.
+  const idsOf = (x, inPlace = false) =>
+    x ? { variantIds: x.variantIds, mediaIds: x.mediaIds, ...(inPlace ? { variants: x.variants } : {}) } : null;
   if (live) {
-    existing = idsOf(live);
+    existing = idsOf(live, true);
     targetId = item.productGid;
   } else {
     const h = await gql(admin, Q_BY_HANDLE, { handle: snap.handle });
@@ -1078,21 +1093,19 @@ async function restoreOne(admin, shop, item, ctx) {
     const key = m.key || copies.get(srcKeyOf(m.src));
     if (key) urls.set(m.id, await store.signedUrl(key));
   }
-  // The product is gone, so its variants are created again (also when another
-  // product's URL is overwritten): give them the saved stock. Variants that
-  // already exist keep their live stock (productSetInput sets new ones only).
-  const recreated = !live;
-  // products that don't track stock have none to save: no note for them, and
-  // no sheet lookup (sheets hold tracked items only, so it would load every
-  // sheet looking for it)
-  const tracksStock = (snap.variants || []).some((v) => v.inventoryItem?.tracked);
-  const stock = recreated && ctx.restoreStock && tracksStock ? await ctx.stockFor(bp, item.productGid, snap) : null;
-  const stockNote =
-    recreated && ctx.restoreStock && tracksStock && !stock ? "no stock levels saved for this product, stock left at 0" : "";
+  // Variants created again (the product is gone, another product's URL is
+  // overwritten, or a saved variant matches no live one) get the saved stock.
+  // Variants that already exist keep their live stock (productSetInput sets
+  // new ones only). Products that don't track stock have none to save: no
+  // sheet lookup for them (sheets hold tracked items only, so it would load
+  // every sheet looking for it).
+  const matched = matchLiveVariants(snap.variants, existing);
+  const needsStock = (snap.variants || []).some((v) => v.inventoryItem?.tracked && !matched.has(v.id));
+  const stock = ctx.restoreStock && needsStock ? await ctx.stockFor(bp, item.productGid, snap) : null;
 
   let lastErr = "";
   for (const skip of RESTORE_FALLBACKS) {
-    const { input, notes } = productSetInput(snap, {
+    const { input, notes, stock: stockCount } = productSetInput(snap, {
       imageUrl: (m) => urls.get(m.id) || null,
       existing,
       collections: ctx.collections,
@@ -1121,7 +1134,7 @@ async function restoreOne(admin, shop, item, ctx) {
           }
         } else {
           const now = await liveSnapshot(admin, targetId);
-          if (now) existing = idsOf(now);
+          if (now) existing = idsOf(now, targetId === item.productGid);
         }
       } catch (checkErr) {
         return { status: "failed", error: `${lastErr} (then: ${short(checkErr)})` };
@@ -1160,6 +1173,8 @@ async function restoreOne(admin, shop, item, ctx) {
           data: { title: snap.title, handle: snap.handle, deletedAt: null, deletedVia: null, restoredAt: new Date() },
         });
       }
+      const stockNote =
+        ctx.restoreStock && stockCount.wanted && !stockCount.found ? "no stock levels saved for this product, stock left at 0" : "";
       const note = [fallbackNote(skip), ...notes, stockNote].filter(Boolean).join("; ");
       return { status: "restored", note, newId, title: snap.title };
     }
@@ -1294,8 +1309,10 @@ async function restoreContext(admin, shop, job) {
           for (const per of Object.values(sheet || {})) for (const [vid, q] of Object.entries(per || {})) byVariant.set(vid, q);
           sheetCache.set(run.id, { sheet, byVariant });
         }
-        const { sheet, byVariant } = sheetCache.get(run.id);
-        if (sheet?.[productGid]) return sheet[productGid];
+        // Only the saved version's variant ids count: the sheet's entry for the
+        // product's current id holds its CURRENT variants, which a version from
+        // before a re-creation doesn't have (variant ids are unique store-wide).
+        const { byVariant } = sheetCache.get(run.id);
         const found = {};
         for (const vid of wanted) if (byVariant.has(vid)) found[vid] = byVariant.get(vid);
         if (Object.keys(found).length) return found;
