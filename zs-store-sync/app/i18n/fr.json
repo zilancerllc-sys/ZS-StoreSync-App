@@ -1000,5 +1000,6 @@
   "Cost": "Coût",
   "Weight": "Poids",
   "First backup": "Première sauvegarde",
-  "This saved copy could not be read. Try another version.": "Cette copie enregistrée est illisible. Essayez une autre version."
+  "This saved copy could not be read. Try another version.": "Cette copie enregistrée est illisible. Essayez une autre version.",
+  "Store → Store · Backup & one-click restore": "Boutique → Boutique · Sauvegarde et restauration en un clic"
 }

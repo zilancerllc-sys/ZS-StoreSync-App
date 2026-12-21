@@ -1000,5 +1000,6 @@
   "Cost": "原価",
   "Weight": "重量",
   "First backup": "最初のバックアップ",
-  "This saved copy could not be read. Try another version.": "この保存コピーを読み込めませんでした。別のバージョンをお試しください。"
+  "This saved copy could not be read. Try another version.": "この保存コピーを読み込めませんでした。別のバージョンをお試しください。",
+  "Store → Store · Backup & one-click restore": "ストア → ストア · バックアップとワンクリック復元"
 }

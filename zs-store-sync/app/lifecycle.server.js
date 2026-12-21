@@ -46,7 +46,7 @@ const COPY = {
   welcomeBlurb:
     "ZS Store Sync & Backup copies products, collections, pages, files, blogs, menus, " +
     "discounts and more from one Shopify store into another — no spreadsheets, " +
-    "no developer, and nothing stored on our servers.",
+    "no developer. Paid plans also back up your products every day, with one-click restore.",
 
   // Numbered getting-started steps. Leave empty to omit the box entirely.
   welcomeSteps: [

@@ -1000,5 +1000,6 @@
   "Cost": "Costo",
   "Weight": "Peso",
   "First backup": "Primera copia",
-  "This saved copy could not be read. Try another version.": "No se pudo leer esta copia guardada. Prueba otra versión."
+  "This saved copy could not be read. Try another version.": "No se pudo leer esta copia guardada. Prueba otra versión.",
+  "Store → Store · Backup & one-click restore": "Tienda → Tienda · Copia de seguridad y restauración en un clic"
 }
