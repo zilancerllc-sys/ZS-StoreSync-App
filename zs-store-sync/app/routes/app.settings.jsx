@@ -193,13 +193,13 @@ export default function Settings() {
               <div className="zs-note">
                 <ShieldCheck size={16} />
                 <span>
-                  {t("For your security, ZS StoreSync will only pull data from this store if the person connecting it provides this exact code. Only share it with stores you control.")}
+                  {t("For your security, ZS Store Sync & Backup will only pull data from this store if the person connecting it provides this exact code. Only share it with stores you control.")}
                 </span>
               </div>
 
               <ol className="zs-steps">
                 <li>
-                  {t("Open ZS StoreSync on the store you want to migrate {into}.", {
+                  {t("Open ZS Store Sync & Backup on the store you want to migrate {into}.", {
                     into: <b>{t("into")}</b>,
                   })}
                 </li>
@@ -315,7 +315,7 @@ export default function Settings() {
                   <Mail size={22} />
                 </div>
                 <div>
-                  <h3>{t("Email from ZS StoreSync")}</h3>
+                  <h3>{t("Email from ZS Store Sync & Backup")}</h3>
                   <p>
                     {t("A welcome note when you install and one short request for feedback a few days later. Now and then we may also ask for a review or offer free help setting up, and if you uninstall, one short question about why. No newsletters.")}
                   </p>

@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — one-time migration quotes
+//  ZS Store Sync & Backup — one-time migration quotes
 //
 //  A store asks the team to do a full migration for it; the owner sets a price
 //  on the owner dashboard; the store pays it through a Shopify one-time charge
@@ -113,7 +113,7 @@ export async function requestQuote({ shop, note, dataTypes, sourceStore }) {
   const email = await contactEmail(shop);
   await teamMail({
     shop,
-    subject: `ZS StoreSync: migration quote requested by ${shop}`,
+    subject: `ZS Store Sync & Backup: migration quote requested by ${shop}`,
     heading: "One-time migration quote requested",
     intro: "A store asked for a quote for a full one-time migration. Set a price on the owner dashboard (Migration quotes).",
     rows: [
@@ -157,7 +157,7 @@ export async function declineQuote({ shop, id }) {
   logAppEvent(shop, "quote", "declined");
   await teamMail({
     shop,
-    subject: `ZS StoreSync: migration quote declined by ${shop}`,
+    subject: `ZS Store Sync & Backup: migration quote declined by ${shop}`,
     heading: "Migration quote declined",
     intro: "The store declined the one-time migration quote.",
     rows: [["Store", shop], ["Price", q?.amountCents != null ? formatUsd(q.amountCents) : "?"], ["Quote id", String(id)]],
@@ -253,7 +253,7 @@ export async function verifyPayment({ shop, admin, chargeId }) {
     const email = await contactEmail(shop);
     await teamMail({
       shop,
-      subject: `ZS StoreSync: migration quote PAID by ${shop}${node.test ? " (test charge)" : ""}`,
+      subject: `ZS Store Sync & Backup: migration quote PAID by ${shop}${node.test ? " (test charge)" : ""}`,
       heading: `Migration quote paid${node.test ? " (test charge, no money)" : ""}`,
       intro: "The store paid the one-time migration quote through Shopify. Start the migration and email the store.",
       rows: [

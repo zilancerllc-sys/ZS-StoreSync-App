@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════
-//  ZS StoreSync — instant product sync
+//  ZS Store Sync & Backup — instant product sync
 //
 //  A products/create or products/update webhook from a source store queues the
 //  product for every store that switched instant sync on for that source. The

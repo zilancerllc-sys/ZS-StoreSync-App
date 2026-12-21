@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — backup before sync: snapshots, diffs, restore inputs
+//  ZS Store Sync & Backup — backup before sync: snapshots, diffs, restore inputs
 //
 //  A sync overwrites items that already exist on this store. Before it does, the
 //  fields it is about to write are read from this store and kept (compressed)

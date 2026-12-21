@@ -144,7 +144,7 @@ export default function SetupStatus({ status: first }) {
       copy = {
         tone: "amber",
         title: t("No store has used this store's connection code yet."),
-        text: t("Copying FROM this store? Open ZS StoreSync on the store you copy INTO, go to Get Started → “Copy INTO this store” and paste this store's address and code. Copying INTO this store? Choose “Copy INTO this store” in Get Started."),
+        text: t("Copying FROM this store? Open ZS Store Sync & Backup on the store you copy INTO, go to Get Started → “Copy INTO this store” and paste this store's address and code. Copying INTO this store? Choose “Copy INTO this store” in Get Started."),
       };
       actions = (
         <>
@@ -157,7 +157,7 @@ export default function SetupStatus({ status: first }) {
       copy = {
         tone: "amber",
         title: t("No store is connected yet, so there is nothing to copy."),
-        text: t("Tell ZS StoreSync whether this store has the data or receives it, and it walks you through the rest. Our team can also set it up for you free."),
+        text: t("Tell ZS Store Sync & Backup whether this store has the data or receives it, and it walks you through the rest. Our team can also set it up for you free."),
       };
       actions = <Link className="zsss-ss-btn" to="/app/start">{t("Connect a store")}</Link>;
       break;
@@ -165,14 +165,14 @@ export default function SetupStatus({ status: first }) {
       copy = {
         tone: "red",
         title: t("The pairing with {shop} no longer works.", { shop }),
-        text: t("That store's connection code was changed. Copy the new code from ZS StoreSync → Settings on {shop} and connect again.", { shop }),
+        text: t("That store's connection code was changed. Copy the new code from ZS Store Sync & Backup → Settings on {shop} and connect again.", { shop }),
       };
       actions = <Link className="zsss-ss-btn" to="/app/start">{t("Connect again")}</Link>;
       break;
     case "source_gone":
       copy = {
         tone: "red",
-        title: t("ZS StoreSync is no longer installed on {shop}, so its data can't be read.", { shop }),
+        title: t("ZS Store Sync & Backup is no longer installed on {shop}, so its data can't be read.", { shop }),
         text: t("Install the app on that store again, then connect it here."),
       };
       actions = <Link className="zsss-ss-btn" to="/app/start">{t("Reconnect")}</Link>;
@@ -267,10 +267,10 @@ export default function SetupStatus({ status: first }) {
       {welcome && (
         <div className="zsss-wl-back" role="dialog" aria-modal="true" aria-labelledby="zsss-wl-t">
           <div className="zsss-wl">
-            <h2 id="zsss-wl-t">{t("Welcome to ZS StoreSync")}</h2>
-            <p>{t("ZS StoreSync copies data from one of your Shopify stores into another. Three steps:")}</p>
+            <h2 id="zsss-wl-t">{t("Welcome to ZS Store Sync & Backup")}</h2>
+            <p>{t("ZS Store Sync & Backup copies data from one of your Shopify stores into another. Three steps:")}</p>
             <ol>
-              <li>{t("Install ZS StoreSync on both stores.")}</li>
+              <li>{t("Install ZS Store Sync & Backup on both stores.")}</li>
               <li>{t("On the store that has the data, choose “Copy FROM this store” and copy the code.")}</li>
               <li>{t("On the store you are filling, choose “Copy INTO this store” and paste the code. Then pick what to copy and start.")}</li>
             </ol>

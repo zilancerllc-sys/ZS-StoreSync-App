@@ -349,13 +349,13 @@ function openChat(e) {
 function SupportCard({ shop }) {
   const t = useT();
   const mail =
-    `mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent("Free setup for ZS StoreSync")}` +
-    `&body=${encodeURIComponent(`Hi! Please set up ZS StoreSync and copy my store for free.\nStore: ${shop || ""}`)}`;
+    `mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent("Free setup for ZS Store Sync & Backup")}` +
+    `&body=${encodeURIComponent(`Hi! Please set up ZS Store Sync & Backup and copy my store for free.\nStore: ${shop || ""}`)}`;
   return (
     <div className="zs-nav-help">
       <span className="zs-nav-help-tag">{t("Free setup")}</span>
       <b>{t("Need a hand?")}</b>
-      <p>{t("Our team sets up ZS StoreSync and copies your store for free.")}</p>
+      <p>{t("Our team sets up ZS Store Sync & Backup and copies your store for free.")}</p>
       <div className="zs-nav-help-btns">
         <a href={mail} onClick={openChat} className="zs-nav-help-btn is-main">
           <NavIcon name="chat" className="zs-nav-ico-sm" />
@@ -384,8 +384,8 @@ export default function AppSidebar({ isOwner, plan, shop, open, onClose }) {
           </svg>
         </span>
         <span className="zs-nav-brand">
-          <span className="zs-nav-name">ZS StoreSync</span>
-          <span className="zs-nav-tagline">{t("Store to store copy")}</span>
+          <span className="zs-nav-name">ZS Store Sync & Backup</span>
+          <span className="zs-nav-tagline">{t("Sync, copy and back up")}</span>
         </span>
         <button type="button" className="zs-nav-close" onClick={onClose} aria-label={t("Close menu")}>
           ×
@@ -442,7 +442,7 @@ export default function AppSidebar({ isOwner, plan, shop, open, onClose }) {
   );
 }
 
-// ZS StoreSync's own admin palette (routes/zs-styles.js): espresso #3A3128,
+// ZS Store Sync & Backup's own admin palette (routes/zs-styles.js): espresso #3A3128,
 // clay #A98B76, camel #BFA28C, cream #F3E4C9, sage #BABF94.
 export const SIDEBAR_STYLES = `
 body{margin:0}

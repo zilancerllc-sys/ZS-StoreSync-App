@@ -38,7 +38,7 @@ export default function App() {
   return (
     <div className={styles.index}>
       <div className={styles.content}>
-        <h1 className={styles.heading}>ZS StoreSync</h1>
+        <h1 className={styles.heading}>ZS Store Sync & Backup</h1>
         <p className={styles.text}>
           Move your store&apos;s content, store to store — copy products,
           collections, pages, files, blogs and more from one Shopify store into

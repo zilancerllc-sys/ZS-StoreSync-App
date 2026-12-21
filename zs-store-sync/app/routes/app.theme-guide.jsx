@@ -66,7 +66,7 @@ function AutoCopyCard() {
           <Wand2 size={14} />
         </span>
         <div style={{ flex: 1 }}>
-          <h3>{t("Or let ZS StoreSync copy it")}</h3>
+          <h3>{t("Or let ZS Store Sync & Backup copy it")}</h3>
           <p>{t("Copies the source store's live theme into this store as a new, unpublished theme, then checks that the products, collections, pages, menus and images it points at are here, and lists app blocks that need their app installed. A Theme Store theme is licensed per store, so only your customizations are copied onto the same theme, which must already be on this store. Undo in History deletes the copy.")}</p>
           <p style={{ fontSize: 12.5, color: "var(--zs-muted)" }}>{t("This needs a theme permission Shopify grants separately. Until Shopify approves it, a run tells you it is waiting and nothing changes — use the steps below meanwhile.")}</p>
           {!canTheme ? (
@@ -164,7 +164,7 @@ export default function ThemeGuide() {
             </div>
             <h2 className="zs-title">{t("Copy your theme to the other store")}</h2>
             <p className="zs-sub">
-              {t("Shopify has its own way to move a theme between stores: download it from one store and upload it to the other. Then ZS StoreSync copies the content the theme points at, so its sections show the right products, pages, menus and images.")}
+              {t("Shopify has its own way to move a theme between stores: download it from one store and upload it to the other. Then ZS Store Sync & Backup copies the content the theme points at, so its sections show the right products, pages, menus and images.")}
             </p>
 
             <AutoCopyCard />

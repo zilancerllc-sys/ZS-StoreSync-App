@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — live stock sync (one way: source → this store)
+//  ZS Store Sync & Backup — live stock sync (one way: source → this store)
 //
 //  inventory_levels/update from a source store queues the inventory item for
 //  every store that switched live stock on for that source. The ticker drains

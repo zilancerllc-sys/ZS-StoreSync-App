@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — Store Backup & Restore (server side)
+//  ZS Store Sync & Backup — Store Backup & Restore (server side)
 //
 //  Backs up the store's OWN products on a schedule (bulk operations), keeps a
 //  new version only when a product changed, copies product images, notices

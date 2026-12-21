@@ -16,7 +16,7 @@
 //
 //  Environment:
 //    RESEND_API_KEY     Resend key. Unset = mail is skipped, never an error.
-//    APP_NAME           Shown to merchants, e.g. "ZS StoreSync".
+//    APP_NAME           Shown to merchants, e.g. "ZS Store Sync & Backup".
 //    FEEDBACK_FROM      Ignored: the sender is always contact@zilancer.com.
 //    MAIL_REPLY_TO      Ignored: replies always go to contact@zilancer.com.
 //    MAIL_FROM_ADDRESS  Postal address, required by CAN-SPAM.
@@ -30,7 +30,7 @@ import { isNoEmail } from "./lib/no-email.js";
 // The app tag on every email (lib/email-track.js): delivery, opens and
 // clicks show on the owner dashboard's Emails card.
 const EMAIL_APP = "zs-storesync";
-export const APP_NAME = process.env.APP_NAME || "ZS StoreSync";
+export const APP_NAME = process.env.APP_NAME || "ZS Store Sync & Backup";
 
 // Always contact@, whatever FEEDBACK_FROM says: mail from a noreply@ address
 // that asks the merchant for feedback reads as bulk and lands in Promotions or
@@ -57,7 +57,7 @@ export function esc(s = "") {
 // Yahoo require of bulk senders and which give mail clients their own
 // "Unsubscribe" button (it POSTs to /unsubscribe/:token).
 // `text` alone sends a plain-text mail (no html part); `from` overrides the
-// sender (the uninstall question goes out as "Masud from ZS StoreSync").
+// sender (the uninstall question goes out as "Masud from ZS Store Sync & Backup").
 export async function sendEmail({ type, shop, to, subject, html, text, replyTo, unsubscribeToken, from }) {
   const apiKey = process.env.RESEND_API_KEY;
   if (!apiKey || !to) return false;

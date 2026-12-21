@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — Store Backup & Restore: the pure parts
+//  ZS Store Sync & Backup — Store Backup & Restore: the pure parts
 //
 //  The store's OWN products are read on a schedule (Shopify bulk operations),
 //  normalised into a snapshot, and a new version is kept only when the

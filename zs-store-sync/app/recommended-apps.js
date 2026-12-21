@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — the other Zilancer apps
+//  ZS Store Sync & Backup — the other Zilancer apps
 //
 //  One list, used by the dashboard's "Recommended apps" row and by the welcome
 //  and promotional emails. Kept as plain data (no .server suffix) so both the

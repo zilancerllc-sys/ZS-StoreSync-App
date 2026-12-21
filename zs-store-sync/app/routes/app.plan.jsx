@@ -463,11 +463,11 @@ const faqs = [
   },
   {
     q: "How much order history can be migrated?",
-    a: "All of it. ZS StoreSync has Shopify's approval to read a store's full order history, so orders are copied oldest first with their original dates; your plan's order allowance caps how many are migrated each month, not how far back they go. The source store has to accept the app's latest permissions once — until it does, Shopify shows only the last 60 days and the run log says so. Orders are copied as fulfilled, with their items, customer, taxes, shipping, discounts, payments and refunds; no emails are sent and stock is not changed.",
+    a: "All of it. ZS Store Sync & Backup has Shopify's approval to read a store's full order history, so orders are copied oldest first with their original dates; your plan's order allowance caps how many are migrated each month, not how far back they go. The source store has to accept the app's latest permissions once — until it does, Shopify shows only the last 60 days and the run log says so. Orders are copied as fulfilled, with their items, customer, taxes, shipping, discounts, payments and refunds; no emails are sent and stock is not changed.",
   },
   {
-    q: "Does ZS StoreSync copy shipping, markets, B2B and subscriptions?",
-    a: "Yes. Shipping copies delivery profiles, zones and rates (flat, price- or weight-based, and carrier-calculated rates when the same carrier is on the target), matching locations by name. Markets copies region markets with their countries, currency settings, language subfolders and price lists. B2B copies companies, their locations, contacts (linked to customers with the same email) and catalogs; Shopify allows B2B only on Shopify Plus, so the target must be a Plus store. Selling plans copies subscription, pre-order and try-before-you-buy plans and attaches them to the copied products — ZS StoreSync doesn't charge renewals, so plans that bill after checkout are copied only when you confirm that, and your subscription app has to manage them on the new store.",
+    q: "Does ZS Store Sync & Backup copy shipping, markets, B2B and subscriptions?",
+    a: "Yes. Shipping copies delivery profiles, zones and rates (flat, price- or weight-based, and carrier-calculated rates when the same carrier is on the target), matching locations by name. Markets copies region markets with their countries, currency settings, language subfolders and price lists. B2B copies companies, their locations, contacts (linked to customers with the same email) and catalogs; Shopify allows B2B only on Shopify Plus, so the target must be a Plus store. Selling plans copies subscription, pre-order and try-before-you-buy plans and attaches them to the copied products — ZS Store Sync & Backup doesn't charge renewals, so plans that bill after checkout are copied only when you confirm that, and your subscription app has to manage them on the new store.",
   },
   {
     q: "What can't any app copy?",

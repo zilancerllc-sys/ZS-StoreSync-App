@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — scheduling rules and time maths
+//  ZS Store Sync & Backup — scheduling rules and time maths
 //
 //  Deliberately NOT a .server module: the Sync page renders cadence labels and
 //  gating in the component, and React Router only strips server imports that

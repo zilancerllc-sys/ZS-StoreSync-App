@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — Connection code (pairing) helpers
+//  ZS Store Sync & Backup — Connection code (pairing) helpers
 //  Save as: app/connection.server.js
 // ═════════════════════════════════════════════════════════════════════════════
 import { randomInt, timingSafeEqual } from "node:crypto";

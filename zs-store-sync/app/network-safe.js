@@ -6,7 +6,7 @@
 // so the card that was used shows an inline error instead. Anything else
 // (redirects, Shopify's re-auth responses, real server errors) is rethrown
 // untouched.
-export const NETWORK_ERROR_TEXT = "Couldn't reach ZS StoreSync. Check your internet connection, then try again.";
+export const NETWORK_ERROR_TEXT = "Couldn't reach ZS Store Sync & Backup. Check your internet connection, then try again.";
 
 export function isNetworkError(err) {
   return (

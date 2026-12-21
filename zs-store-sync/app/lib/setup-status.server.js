@@ -11,7 +11,7 @@
 //                    store has paired with it, and this store copies from none
 //   no_source        no store paired yet (this store is not a source either)
 //   pair_revoked     a pairing exists but its code was changed, so it no longer works
-//   source_gone      paired, but ZS StoreSync is no longer installed on the source
+//   source_gone      paired, but ZS Store Sync & Backup is no longer installed on the source
 //   no_run           paired and ready, no migration or sync run yet
 //   run_failed       the latest migration / sync failed
 //   limit_reached    a data type's monthly plan limit is used up

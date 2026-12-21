@@ -324,7 +324,7 @@ export default function Preview() {
                               {c.note === "unavailable" && (type === "orders" || type === "customers")
                                 ? t("Count unavailable — needs Protected Customer Data approval")
                                 : c.note === "unavailable"
-                                ? t("Count unavailable — open ZS StoreSync on both stores to approve its new permissions (B2B also needs Shopify Plus)")
+                                ? t("Count unavailable — open ZS Store Sync & Backup on both stores to approve its new permissions (B2B also needs Shopify Plus)")
                                 : t("No count API — totals are reported during the run")}
                             </td>
                           )}

@@ -145,7 +145,7 @@ export const action = async ({ request }) => {
       return {
         ok: false,
         error:
-          "That connection code doesn't match that store. Open ZS StoreSync on the source store, choose “Copy FROM this store” in Get Started, and copy the code shown there.",
+          "That connection code doesn't match that store. Open ZS Store Sync & Backup on the source store, choose “Copy FROM this store” in Get Started, and copy the code shown there.",
       };
     }
 
@@ -660,7 +660,7 @@ export default function Migrate() {
               <div className="zs-code-hint">
                 <KeyRound size={14} />
                 <span>
-                  {t("The code is shown on the source store in ZS StoreSync → Get Started → “Copy FROM this store”.")}{" "}
+                  {t("The code is shown on the source store in ZS Store Sync & Backup → Get Started → “Copy FROM this store”.")}{" "}
                   {connections.length === 0 && (
                     <RouterLink to="/app/start?role=to">{t("First time? Use the step-by-step setup.")}</RouterLink>
                   )}
@@ -889,7 +889,7 @@ export default function Migrate() {
                 <div className="zs-note" style={{ marginTop: 14 }}>
                   <AlertCircle size={16} />
                   <span>
-                    {t("The {history} is copied, oldest first, with each order's original date — your plan's order allowance caps how many are migrated. The source store must have accepted ZS StoreSync's latest permissions; until then Shopify shows only the last 60 days and the log says so. Orders are copied as fulfilled, with their items, customer, taxes, shipping, discounts, payments and refunds; no emails are sent and stock is not changed.", {
+                    {t("The {history} is copied, oldest first, with each order's original date — your plan's order allowance caps how many are migrated. The source store must have accepted ZS Store Sync & Backup's latest permissions; until then Shopify shows only the last 60 days and the log says so. Orders are copied as fulfilled, with their items, customer, taxes, shipping, discounts, payments and refunds; no emails are sent and stock is not changed.", {
                       history: <b>{t("full order history")}</b>,
                     })}
                   </span>

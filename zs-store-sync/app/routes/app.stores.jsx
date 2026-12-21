@@ -218,9 +218,9 @@ const ago = (s) => {
   return `${Math.round(h / 24)}d ago`;
 };
 const COL_TIPS = {
-  Installed: "When the store installed ZS StoreSync (and when it left, if it did)",
+  Installed: "When the store installed ZS Store Sync & Backup (and when it left, if it did)",
   Stage: "How far the store got: Installed, Connected a store, Migrated data, Auto-syncing",
-  Plan: "The ZS StoreSync plan the app has on file for this store",
+  Plan: "The ZS Store Sync & Backup plan the app has on file for this store",
   Connected: "Stores connected as a data source (and enabled auto-syncs)",
   "Last run": "When the store last started a migration or sync run",
   Runs: "Finished runs / all runs (and the runs in the chosen period)",
@@ -358,7 +358,7 @@ const TABS = [
   ["all", "All", () => true],
   ["active", "Active", (r) => r.active],
   ["stuck", "Stuck", (r) => r.stuck],
-  ["live", "Using ZS StoreSync", (r) => r.active && r.live],
+  ["live", "Using ZS Store Sync & Backup", (r) => r.active && r.live],
   ["paid", "Paid", (r) => r.active && r.paid],
   ["free", "Free", (r) => r.active && !r.paid],
   ["noreview", "Not reviewed", (r) => r.active && !r.reviewedAt],
@@ -377,13 +377,13 @@ function statusLetter(r, apiKey) {
   const shop = r.shop;
   const connected = r.stage === "Connected a store";
   const link = adminLink(shop, apiKey, connected ? "/app/migrate" : "/app/start");
-  const subject = `ZS StoreSync hasn't copied anything to ${shop} yet`;
+  const subject = `ZS Store Sync & Backup hasn't copied anything to ${shop} yet`;
   const fact = connected
     ? `I checked ${shop}: another store is connected, but no migration has finished yet, so nothing has been copied.`
-    : `I checked ${shop}: ZS StoreSync is installed, but no other store is connected yet and nothing has been copied.`;
+    : `I checked ${shop}: ZS Store Sync & Backup is installed, but no other store is connected yet and nothing has been copied.`;
   const step = connected
-    ? "To copy your data, open New Migration in ZS StoreSync, choose what to migrate and click Run Migration."
-    : "To start, install ZS StoreSync on the store you are copying from, copy its connection code, and paste it on the Get started page in ZS StoreSync.";
+    ? "To copy your data, open New Migration in ZS Store Sync & Backup, choose what to migrate and click Run Migration."
+    : "To start, install ZS Store Sync & Backup on the store you are copying from, copy its connection code, and paste it on the Get started page in ZS Store Sync & Backup.";
   const body = [
     "Hi,",
     "",
@@ -397,7 +397,7 @@ function statusLetter(r, apiKey) {
     "WhatsApp: +8801408270201",
     "",
     "Masud",
-    "ZS StoreSync team",
+    "ZS Store Sync & Backup team",
   ].join("\n");
   return { subject, body };
 }
@@ -407,8 +407,8 @@ function mailtoFor(r, apiKey) {
   const { subject, body } = setup
     ? statusLetter(r, apiKey)
     : {
-        subject: "How is ZS StoreSync working for you?",
-        body: "Hi,\n\nThanks for using ZS StoreSync. Is everything working the way you want? If anything could be better, just reply.\n\nBest,\nZilancer LLC · ZS StoreSync",
+        subject: "How is ZS Store Sync & Backup working for you?",
+        body: "Hi,\n\nThanks for using ZS Store Sync & Backup. Is everything working the way you want? If anything could be better, just reply.\n\nBest,\nZilancer LLC · ZS Store Sync & Backup",
       };
   return `mailto:${r.email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
 }
@@ -584,7 +584,7 @@ export default function OwnerDashboard() {
                           );
                         })()}
                         {r.email && r.active && !r.noEmail && r.canEmail && <a className="od-btn" href={mailtoFor(r, d.apiKey)} target="_blank" rel="noreferrer">Email</a>}
-                        <a className="od-btn" href={`https://${r.shop}`} target="_blank" rel="noreferrer" title="Open this store's homepage (ZS StoreSync has no storefront part)">View store</a>
+                        <a className="od-btn" href={`https://${r.shop}`} target="_blank" rel="noreferrer" title="Open this store's homepage (ZS Store Sync & Backup has no storefront part)">View store</a>
                       </div>
                     </td>
                   </tr>

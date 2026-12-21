@@ -496,7 +496,7 @@ function StarRow({ value, hover, onPick, onHover, interactive }) {
   );
 }
 
-// ─── "Enjoying ZS StoreSync? Leave a review" card ────────────────────────────
+// ─── "Enjoying ZS Store Sync & Backup? Leave a review" card ────────────────────────────
 // The loader asks for it only after the first completed migration or sync run;
 // once dismissed or used it stays hidden.
 const REVIEW_CARD_KEY = "zsReviewCardDismissed";
@@ -524,7 +524,7 @@ function ReviewCard() {
         </button>
         <div className="zs-fb-icon"><Star size={28} /></div>
         <div className="zs-fb-copy">
-          <h2 className="zs-fb-title">{t("Enjoying ZS StoreSync? Leave a review")}</h2>
+          <h2 className="zs-fb-title">{t("Enjoying ZS Store Sync & Backup? Leave a review")}</h2>
           <p className="zs-fb-sub">
             {t("A short review on the Shopify App Store helps other merchants find the app.")}
           </p>
@@ -625,7 +625,7 @@ function FeedbackModal({ onClose }) {
 
         {step === "rate" && (
           <>
-            <h3 className="zs-fb-modal-title">{t("What do you think of ZS StoreSync?")}</h3>
+            <h3 className="zs-fb-modal-title">{t("What do you think of ZS Store Sync & Backup?")}</h3>
             <p className="zs-fb-modal-sub">
               {t("Your feedback helps us keep improving. It only takes a moment.")}
             </p>
@@ -690,7 +690,7 @@ function FeedbackModal({ onClose }) {
               {t("You rock! 🎉")}
             </h3>
             <p className="zs-fb-modal-sub">
-              {t("It's awesome to see you succeed with ZS StoreSync. Just one click to share a quick review on the Shopify App Store — a small click for you, a big leap for us.")}
+              {t("It's awesome to see you succeed with ZS Store Sync & Backup. Just one click to share a quick review on the Shopify App Store — a small click for you, a big leap for us.")}
             </p>
             <div className="zs-fb-actions" style={{ justifyContent: "center" }}>
               <button className="zs-fb-btn ghost" onClick={onClose} type="button">
@@ -843,7 +843,7 @@ export default function Index() {
   ];
 
   const steps = [
-    { title: t("Get the connection code"), desc: t("On the {source} store, open ZS StoreSync → {page} → “Copy FROM this store” and copy its code.", { source: <b>{t("source")}</b>, page: <b>{t("Get Started")}</b> }) },
+    { title: t("Get the connection code"), desc: t("On the {source} store, open ZS Store Sync & Backup → {page} → “Copy FROM this store” and copy its code.", { source: <b>{t("source")}</b>, page: <b>{t("Get Started")}</b> }) },
     { title: t("Connect the source"), desc: t("On the store you copy into, open {page} → “Copy INTO this store”, enter the source store's address and paste its code.", { page: <b>{t("Get Started")}</b> }) },
     { title: t("Pick what to move"), desc: t("Choose the data types — products, collections, pages, files & more. {preview} counts before you run.", { preview: <b>{t("Preview")}</b> }) },
     { title: t("Run & sync later"), desc: t("Run it — duplicates are skipped. Come back anytime and use {sync} to pull only what's new.", { sync: <b>{t("Sync Changes")}</b> }) },
@@ -872,7 +872,7 @@ export default function Index() {
   }[k] || <ArrowLeftRight size={17}/>);
 
   return (
-    <s-page heading="ZS StoreSync" inlineSize="large">
+    <s-page heading="ZS Store Sync & Backup" inlineSize="large">
       <style dangerouslySetInnerHTML={{ __html: brandStyles + pageStyles }} />
       <div className="zs-section-wrap">
         <div className="zs-root">
@@ -906,7 +906,7 @@ export default function Index() {
                 <div className="zs-setup-txt">
                   <h3>{t("Connect your two stores")}</h3>
                   <p>
-                    {t("Install ZS StoreSync on both stores, then tell it which one has the data. It takes about 2 minutes and we walk you through each step.")}
+                    {t("Install ZS Store Sync & Backup on both stores, then tell it which one has the data. It takes about 2 minutes and we walk you through each step.")}
                   </p>
                 </div>
                 <RouterLink to="/app/start?role=from" className="zs-btn-primary">{t("This store has the data")} <span>→</span></RouterLink>
@@ -1124,7 +1124,7 @@ export default function Index() {
                   <div className="zs-fb-icon"><MessageSquareHeart size={28} /></div>
                   <div className="zs-fb-copy">
                     <div className="zs-fb-eyebrow">{t("Your opinion matters")}</div>
-                    <h2 className="zs-fb-title">{t("Enjoying ZS StoreSync?")}</h2>
+                    <h2 className="zs-fb-title">{t("Enjoying ZS Store Sync & Backup?")}</h2>
                     <p className="zs-fb-sub">
                       {t("We value your opinion — it helps us evaluate our performance and make sure we're meeting your expectations. Share a quick rating and let us know how we're doing.")}
                     </p>

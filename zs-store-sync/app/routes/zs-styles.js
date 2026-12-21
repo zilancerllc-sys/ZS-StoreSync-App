@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────────────────────
-//  ZS StoreSync — Brand design tokens
+//  ZS Store Sync & Backup — Brand design tokens
 //  Palette:  #A98B76 (clay)   #BFA28C (camel)   #F3E4C9 (cream)   #BABF94 (sage)
 //  These CSS custom properties are shared across every page of the app.
 // ─────────────────────────────────────────────────────────────────────────────

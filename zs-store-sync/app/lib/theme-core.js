@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — theme copy: the pure parts (unit-tested)
+//  ZS Store Sync & Backup — theme copy: the pure parts (unit-tested)
 //
 //  Rules (Shopify theme limits and licensing, checked 2026-11-15):
 //    - a theme is always created UNPUBLISHED; the merchant previews and

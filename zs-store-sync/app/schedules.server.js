@@ -1,5 +1,5 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZS StoreSync — recurring automatic syncs
+//  ZS Store Sync & Backup — recurring automatic syncs
 //
 //  Two machines run this app and either can be suspended when idle, so the
 //  scheduler cannot assume a single always-on timer. Every machine ticks, and
