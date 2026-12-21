@@ -798,6 +798,7 @@
   "This run can't be restored.": "Esta execução não pode ser restaurada.",
   "This run has no backups left to restore.": "Esta execução não tem mais backups para restaurar.",
   "Live stock sync is already on in the other direction. Turn it off on that store first.": "A sincronização de estoque ao vivo já está ativa na outra direção. Desative-a primeiro naquela loja.",
+  "Live stock sync can't be turned on: through your other stores' live stock sync, stock changes would come back to this store and be copied around forever. Turn live stock sync off on one store in that loop first.": "Não é possível ativar a sincronização de estoque ao vivo: pela sincronização de estoque ao vivo das suas outras lojas, as alterações de estoque voltariam para esta loja e seriam copiadas sem fim. Desative-a primeiro em uma loja desse ciclo.",
   "Pick a location on this store for at least one source location.": "Escolha um local desta loja para pelo menos um local de origem.",
   "Enter a price change of 0 or more.": "Informe uma alteração de preço de 0 ou mais.",
   "That fixed amount is too large.": "Esse valor fixo é alto demais.",
@@ -1014,5 +1015,10 @@
   "Restore started. It runs in the background and this page updates when it's done.": "Restauração iniciada. Ela é executada em segundo plano e esta página será atualizada quando terminar.",
   "This source store isn't connected.": "Esta loja de origem não está conectada.",
   "Undo started. It runs in the background and this page updates when it's done.": "Desfazer iniciado. É executado em segundo plano e esta página será atualizada quando terminar.",
-  "Zero Cost!": "custo zero!"
+  "Zero Cost!": "custo zero!",
+  "Couldn't read the product from Shopify just now. Please try again in a minute.": "Não foi possível ler o produto na Shopify agora. Tente novamente em um minuto.",
+  "replaced by a restore": "substituído por uma restauração",
+  "Saved copy missing": "Cópia salva ausente",
+  "Keep {plan}": "Manter {plan}",
+  "Cancel subscription": "Cancelar assinatura"
 }

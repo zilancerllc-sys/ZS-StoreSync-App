@@ -295,7 +295,12 @@ export default function Backups() {
                         {deleted.rows.map((p) => (
                           <tr key={p.id}>
                             <td><input type="checkbox" checked={picked.has(p.productGid)} onChange={() => toggle(p.productGid)} /></td>
-                            <td>{p.title}<div className="zs-muted">/{p.handle}</div></td>
+                            <td>
+                              {p.title}
+                              {/* a product another product's restore was written over */}
+                              {p.deletedVia === "replaced" && <span className="zs-pill">{t("replaced by a restore")}</span>}
+                              <div className="zs-muted">/{p.handle}</div>
+                            </td>
                             <td className="zs-muted">{(p.skus || "").slice(0, 40)}</td>
                             <td>{fmt(p.deletedAt)}</td>
                             <td><button type="button" className="zs-link" onClick={() => openProduct(p.productGid)}>{t("Versions")}</button></td>
@@ -323,7 +328,7 @@ export default function Backups() {
                     {history.versions.map((v, i) => (
                       <tr key={v.id}>
                         <td>{fmt(v.capturedAt)}{i === 0 && <span className="zs-pill">{t("latest")}</span>}</td>
-                        <td>{v.changes.map((c) => t(c)).join(", ")}</td>
+                        <td>{v.missing ? <span className="zs-muted">{t("Saved copy missing")}</span> : v.changes.map((c) => t(c)).join(", ")}</td>
                         <td>{v.price ?? "—"}</td>
                         <td>{v.variants}</td>
                         <td>{v.images}</td>

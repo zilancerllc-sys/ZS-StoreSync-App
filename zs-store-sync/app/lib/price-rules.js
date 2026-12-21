@@ -174,9 +174,12 @@ export function applyToAmount(raw, rule, decimals = 2) {
 // Without an active rule the result is exactly what the engine always sent:
 // the source values, untouched.
 export function priceFieldsFor(variant, rule, { existing = false, decimals = 2 } = {}) {
+  // A compare-at the source doesn't have (null) is sent as null, so a sync
+  // clears one that was removed on the source; only a variant read without the
+  // field at all (undefined) leaves the target's compare-at alone.
   const passthrough = {
     price: variant.price ?? undefined,
-    compareAtPrice: variant.compareAtPrice ?? undefined,
+    compareAtPrice: variant.compareAtPrice === undefined ? undefined : variant.compareAtPrice,
   };
   if (!ruleIsActive(rule)) return { fields: passthrough, warnings: [] };
   if (existing && rule.keepTargetPrices) return { fields: {}, warnings: [] };

@@ -798,6 +798,7 @@
   "This run can't be restored.": "Esta ejecución no se puede restaurar.",
   "This run has no backups left to restore.": "Esta ejecución ya no tiene copias de seguridad para restaurar.",
   "Live stock sync is already on in the other direction. Turn it off on that store first.": "La sincronización de stock en vivo ya está activa en la otra dirección. Desactívala primero en esa tienda.",
+  "Live stock sync can't be turned on: through your other stores' live stock sync, stock changes would come back to this store and be copied around forever. Turn live stock sync off on one store in that loop first.": "No se puede activar la sincronización de stock en vivo: a través de la sincronización de stock en vivo de tus otras tiendas, los cambios de stock volverían a esta tienda y se copiarían sin fin. Desactívala primero en una tienda de ese ciclo.",
   "Pick a location on this store for at least one source location.": "Elige una ubicación de esta tienda para al menos una ubicación de origen.",
   "Enter a price change of 0 or more.": "Introduce un cambio de precio de 0 o más.",
   "That fixed amount is too large.": "Ese importe fijo es demasiado alto.",
@@ -1014,5 +1015,10 @@
   "Restore started. It runs in the background and this page updates when it's done.": "Restauración iniciada. Se ejecuta en segundo plano y esta página se actualizará cuando termine.",
   "This source store isn't connected.": "Esta tienda de origen no está conectada.",
   "Undo started. It runs in the background and this page updates when it's done.": "Deshacer iniciado. Se ejecuta en segundo plano y esta página se actualizará cuando termine.",
-  "Zero Cost!": "¡coste cero!"
+  "Zero Cost!": "¡coste cero!",
+  "Couldn't read the product from Shopify just now. Please try again in a minute.": "No se pudo leer el producto desde Shopify en este momento. Inténtalo de nuevo en un minuto.",
+  "replaced by a restore": "reemplazado por una restauración",
+  "Saved copy missing": "Falta la copia guardada",
+  "Keep {plan}": "Mantener {plan}",
+  "Cancel subscription": "Cancelar suscripción"
 }

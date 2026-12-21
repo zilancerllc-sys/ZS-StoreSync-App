@@ -22,6 +22,7 @@
 // A store that only ever acts as a source (others pull from it) is "ok".
 import prisma from "../db.server";
 import { PLAN_LIMITS, PLAN_LABEL, ALL_DATA_TYPES, isCompShop } from "../credits.server";
+import { effectivePlan } from "./plan-state.js";
 
 const PERIOD_MS = 30 * 24 * 60 * 60 * 1000;
 const RUN_MODES = ["migrate", "sync"];
@@ -95,7 +96,9 @@ export function blockerFrom({
   // Monthly plan limits, read the way getUsage() reads them (a window older
   // than 30 days counts as already reset).
   if (sub) {
-    const plan = comp ? "pro" : sub.plan || "free";
+    // Effective plan, as getUsage reads it: frozen → free, a scheduled change
+    // whose period has ended → the new plan.
+    const plan = effectivePlan(sub, { comp, now });
     const limits = PLAN_LIMITS[plan] || PLAN_LIMITS.free;
     const started = new Date(sub.periodStart).getTime();
     if (now - started < PERIOD_MS) {
@@ -152,7 +155,7 @@ export async function setupStatus(shop) {
       })
       .catch(() => null),
     prisma.subscription
-      .findUnique({ where: { shop }, select: { plan: true, usageJson: true, periodStart: true } })
+      .findUnique({ where: { shop }, select: { plan: true, status: true, pendingPlan: true, lockedUntil: true, usageJson: true, periodStart: true } })
       .catch(() => null),
     prisma.syncSchedule
       .findMany({ where: { ownerShop: shop }, select: { sourceShop: true, enabled: true, lastError: true } })

@@ -241,9 +241,11 @@ export async function verifyPayment({ shop, admin, chargeId }) {
       console.error("[quote] purchase check failed:", err?.message || err);
       continue;
     }
-    if (!purchasePaysQuote(node, q)) continue;
+    const paidOther = paidOtherAmount(node, q);
+    if (!purchasePaysQuote(node, q) && paidOther == null) continue;
     // A test charge only counts when we asked for one (dev store/BILLING_TEST).
     if (node.test && !q.testCharge) continue;
+    if (paidOther != null) return recordMismatchedPayment({ shop, q, gid, node, paidCents: paidOther });
     const r = await db.migrationQuote.updateMany({
       where: { id: q.id, shop, status: "quoted", amountCents: q.amountCents },
       data: { status: "paid", paidAt: new Date(), purchaseId: gid, testCharge: !!node.test },
@@ -273,6 +275,51 @@ export async function verifyPayment({ shop, admin, chargeId }) {
   return false;
 }
 
+// An approved (ACTIVE) charge for this quote, in USD, for a different amount
+// than the quote now shows: the price was changed after the merchant opened
+// the old charge. The money is taken all the same, so it must not be ignored.
+// → the cents actually paid, or null.
+function paidOtherAmount(node, q) {
+  if (!node || !q || node.status !== "ACTIVE" || node.name !== chargeName(q.id)) return null;
+  const cur = node.price?.currencyCode;
+  if (cur && cur !== "USD") return null;
+  const n = Number(node.price?.amount);
+  if (!Number.isFinite(n)) return null;
+  const cents = Math.round(n * 100);
+  return cents !== q.amountCents ? cents : null;
+}
+
+// Marks the quote paid for the amount Shopify actually charged and tells the
+// team about the difference, so they can settle it with the store.
+async function recordMismatchedPayment({ shop, q, gid, node, paidCents }) {
+  const r = await db.migrationQuote.updateMany({
+    where: { id: q.id, shop, status: "quoted", amountCents: q.amountCents },
+    data: { status: "paid", paidAt: new Date(), purchaseId: gid, testCharge: !!node.test, amountCents: paidCents },
+  });
+  if (r.count !== 1) return false;
+  logAppEvent(shop, "quote", "paid");
+  const email = await contactEmail(shop);
+  await teamMail({
+    shop,
+    subject: `ZS Store Sync & Backup: migration quote PAID by ${shop} — AMOUNT DIFFERS from the quote${node.test ? " (test charge)" : ""}`,
+    heading: `Migration quote paid for a different amount${node.test ? " (test charge, no money)" : ""}`,
+    intro: "The store approved a Shopify charge made for an earlier price of this quote. The quote is marked paid for the amount charged. Settle the difference with the store (refund or a new quote), then start the migration.",
+    rows: [
+      ["Store", shop],
+      ["Email on file", email || "none"],
+      ["Charged", formatUsd(paidCents)],
+      ["Quoted price", formatUsd(q.amountCents)],
+      ["Shopify charge", gid],
+      ["Copy", (q.dataTypes || "").split(",").filter(Boolean).map((t) => TYPE_NAME[t] || t).join(", ") || "see note"],
+      ["Other store", q.sourceStore || "not given"],
+      ["Quote id", q.id],
+    ],
+    note: q.note,
+    replyTo: email,
+  });
+  return true;
+}
+
 // ── Owner dashboard (callers MUST have passed requireOwnerShop) ──────────────
 export async function listQuotesForOwner() {
   const rows = await db.migrationQuote.findMany({ orderBy: { createdAt: "desc" }, take: 100 });
@@ -297,10 +344,13 @@ export async function setQuotePrice({ id, price, message }) {
   if (!p.ok) return { ok: false, error: p.error };
   const msg = String(message || "").trim().slice(0, MESSAGE_MAX) || null;
   const from = ["requested", "quoted"].filter((s) => canTransition(s, "quoted"));
+  // The charge already offered (purchaseId / testCharge) is kept, also when
+  // the price changes: if the store approves that charge after all, the money
+  // is taken, and verifyPayment must still find it (as paid for another
+  // amount, which the team is told about). A new charge replaces it anyway.
   const r = await db.migrationQuote.updateMany({
     where: { id: String(id || ""), status: { in: from } },
-    // A new price drops the charge offered for the old one.
-    data: { status: "quoted", amountCents: p.cents, ownerMessage: msg, quotedAt: new Date(), purchaseId: null, testCharge: false },
+    data: { status: "quoted", amountCents: p.cents, ownerMessage: msg, quotedAt: new Date() },
   });
   if (r.count !== 1) return { ok: false, error: "This quote is no longer open." };
   return { ok: true, message: `Quote set to ${formatUsd(p.cents)}.` };

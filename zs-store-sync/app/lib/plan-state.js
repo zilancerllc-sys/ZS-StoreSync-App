@@ -1,0 +1,126 @@
+// Pure plan-state helpers shared by credits.server.js, the subscription
+// webhook and the owner/setup read-outs. No database or Shopify calls here, so
+// the decisions are unit-tested (tests/billing-audit.test.mjs).
+
+// The subscription "name" Shopify stores is the PLAN KEY passed to
+// billing.request (e.g. "starter", "starter_annual") — not the display name
+// from lineItems. Map every key, monthly and annual, to its base plan.
+export const NAME_TO_PLAN = {
+  starter: "starter",
+  starter_annual: "starter",
+  growth: "growth",
+  growth_annual: "growth",
+  pro: "pro",
+  pro_annual: "pro",
+};
+
+// { plan, interval } for one of our subscription names, or null.
+export function planFromSubscriptionName(name) {
+  const key = String(name || "").toLowerCase().trim();
+  const plan = NAME_TO_PLAN[key];
+  if (!plan) return null;
+  return { plan, interval: key.endsWith("_annual") ? "annual" : "monthly" };
+}
+
+// The plan a Subscription row is really on right now — the same answer
+// getUsage() gives, without writing anything:
+//   complimentary store → pro
+//   frozen subscription → free (Shopify couldn't collect payment)
+//   scheduled change whose period has ended → the scheduled plan
+//   otherwise → the stored plan
+export function effectivePlan(sub, { now = Date.now(), comp = false } = {}) {
+  if (comp) return "pro";
+  if (!sub) return "free";
+  if (sub.status === "frozen") return "free";
+  if (
+    sub.pendingPlan &&
+    sub.lockedUntil &&
+    new Date(now).getTime() >= new Date(sub.lockedUntil).getTime()
+  ) {
+    return sub.pendingPlan;
+  }
+  return sub.plan || "free";
+}
+
+// What to do with one APP_SUBSCRIPTIONS_UPDATE event, checked against the
+// shop's real active subscriptions (Shopify sends replacement events in any
+// order, and retries late).
+//   status  payload status (ACTIVE, CANCELLED, …)
+//   gid     payload admin_graphql_api_id
+//   name    payload name (plan key)
+//   active  currentAppInstallation.activeSubscriptions, or null when the
+//           lookup failed (token gone after an uninstall, network) — then the
+//           caller keeps the old event-only behaviour
+//   rec     the stored Subscription row (or null)
+// Returns { action: "set", plan, interval, gid, lockedUntil }
+//       | { action: "ignore", reason }
+//       | { action: "legacy" }   (caller runs the event-only logic)
+export function reconcileSubscriptionEvent({ status, gid, name, active, rec }) {
+  const ours = (s) =>
+    s && String(s.status || "").toUpperCase() === "ACTIVE" && planFromSubscriptionName(s.name);
+
+  if (status === "ACTIVE") {
+    const fromName = planFromSubscriptionName(name);
+    if (!fromName) return { action: "ignore", reason: "not one of our plans" };
+    if (!Array.isArray(active)) return { action: "legacy" };
+    const live = active.find((s) => String(s?.id) === String(gid));
+    if (!live) {
+      // A late or retried ACTIVE for a subscription that has since been
+      // replaced or cancelled must not overwrite the current plan.
+      return { action: "ignore", reason: "subscription is no longer active" };
+    }
+    const p = planFromSubscriptionName(live.name) || fromName;
+    // A repeat ACTIVE for the subscription we already track must not wipe a
+    // scheduled downgrade (setPlan clears pendingPlan).
+    if (
+      rec?.pendingPlan &&
+      rec.shopifyChargeId === String(live.id) &&
+      rec.plan === p.plan &&
+      rec.status !== "frozen"
+    ) {
+      return { action: "ignore", reason: "already on this subscription" };
+    }
+    return {
+      action: "set",
+      plan: p.plan,
+      interval: p.interval,
+      gid: String(live.id),
+      lockedUntil: live.currentPeriodEnd || null,
+    };
+  }
+
+  if (["CANCELLED", "EXPIRED", "DECLINED"].includes(status)) {
+    if (!Array.isArray(active)) return { action: "legacy" };
+    const still = active.find((s) => ours(s) && String(s.id) !== String(gid));
+    if (!still) return { action: "legacy" };
+    const p = planFromSubscriptionName(still.name);
+    // Already recorded exactly this subscription: nothing to change (and
+    // setPlan would wipe a scheduled change that is still valid).
+    if (
+      rec &&
+      rec.shopifyChargeId === String(still.id) &&
+      rec.plan === p.plan &&
+      rec.status !== "frozen"
+    ) {
+      return { action: "ignore", reason: "already on the active subscription" };
+    }
+    return {
+      action: "set",
+      plan: p.plan,
+      interval: p.interval,
+      gid: String(still.id),
+      lockedUntil: still.currentPeriodEnd || null,
+    };
+  }
+
+  return { action: "legacy" };
+}
+
+// Whole days (rounded up) from now until `until`, for a resubscribe trial
+// that covers what the merchant already paid for. 0 when nothing is left.
+export function trialDaysUntil(until, now = Date.now()) {
+  if (!until) return 0;
+  const ms = new Date(until).getTime() - new Date(now).getTime();
+  if (!Number.isFinite(ms) || ms <= 0) return 0;
+  return Math.ceil(ms / (24 * 60 * 60 * 1000));
+}

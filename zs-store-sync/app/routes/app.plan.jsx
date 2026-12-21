@@ -17,6 +17,7 @@ import { Lock, Undo, Zap, MessageCircle, Check } from "lucide-react";
 import { planHas } from "../lib/plan-features.js";
 import { billingIsTest } from "../lib/billing-test.js";
 import { isDevelopmentStore } from "../lib/billing-store.server.js";
+import { trialDaysUntil } from "../lib/plan-state.js";
 import MigrationQuoteCard from "../components/MigrationQuoteCard";
 import AffiliateReferralCard from "../components/AffiliateReferralCard";
 
@@ -63,6 +64,7 @@ async function loaderData(shop, extra = {}) {
     lockedUntilLabel: locked ? fmtLockDate(usage.lockedUntil) : null,
     // scheduled downgrade, if any
     pendingPlan: usage.pendingPlan || null,
+    currentInterval: usage.interval === "annual" ? "annual" : "monthly",
     frozen: !!usage.frozen,
     activated: null,
     cleanBillingParams: false,
@@ -167,7 +169,18 @@ export const action = async ({ request }) => {
   const usage = await getUsage(shop);
   const currentPlan = usage.plan;
 
-  if (plan === currentPlan && (plan === "free" || interval === usage.interval)) {
+  // After "cancel to Free" the plan runs until lockedUntil with pendingPlan
+  // "free": picking the same plan again resubscribes (undoes the cancel). A
+  // frozen subscription reads as Free but must still be able to choose a plan
+  // or cancel, so the same-plan block doesn't apply to it either.
+  const resubscribing =
+    usage.pendingPlan === "free" && !usage.frozen && plan !== "free" && plan === currentPlan;
+  if (
+    !usage.frozen &&
+    !resubscribing &&
+    plan === currentPlan &&
+    (plan === "free" || interval === usage.interval)
+  ) {
     return { error: "You're already on this plan." };
   }
 
@@ -212,10 +225,23 @@ export const action = async ({ request }) => {
     if (plan === "free") {
       // Stop the renewal now (no refund — the period was committed), keep the
       // paid plan until the period ends, then getUsage flips it to free.
-      for (const sub of appSubscriptions || []) {
-        await billing.cancel({ subscriptionId: sub.id, isTest, prorate: false });
-      }
+      // Schedule FIRST: the CANCELLED webhook (possibly on the other machine)
+      // must find pendingPlan set, or it drops the store to Free at once.
       await schedulePlanChange(shop, "free", periodEnd);
+      let cancelledAny = false;
+      try {
+        for (const sub of appSubscriptions || []) {
+          await billing.cancel({ subscriptionId: sub.id, isTest, prorate: false });
+          cancelledAny = true;
+        }
+      } catch (err) {
+        // Nothing was cancelled: the subscription still renews, so don't
+        // leave a downgrade scheduled.
+        if (!cancelledAny) {
+          await schedulePlanChange(shop, null, usage.lockedUntil || null).catch(() => {});
+        }
+        throw err;
+      }
       return { scheduled: "free", effectiveLabel: fmtLockDate(periodEnd) };
     }
 
@@ -244,10 +270,16 @@ export const action = async ({ request }) => {
   }
 
   // ── Upgrades (and changes outside a paid period) → immediate, prorated ─────
+  // Resubscribing after "cancel to Free": the period up to lockedUntil is
+  // already paid, so the new subscription starts with that many trial days
+  // instead of charging the same days twice.
+  const trialDays =
+    resubscribing && !activeSub ? trialDaysUntil(usage.lockedUntil) : 0;
   await billing.request({
     plan: billingPlan,
     isTest,
     returnUrl,
+    ...(trialDays > 0 ? { trialDays } : {}),
   });
 
   return null;
@@ -566,6 +598,7 @@ export default function Plan() {
     planLimits,
     lockedUntilLabel,
     pendingPlan,
+    currentInterval,
     activated,
     cleanBillingParams,
     frozen,
@@ -813,7 +846,37 @@ export default function Plan() {
                     <div className="zs-plan-billed">{billed}</div>
 
                     {/* CTA */}
-                    {isCurrent ? (
+                    {isCurrent && !isFree && pendingPlan === "free" && !frozen ? (
+                      // Cancelled to Free but still inside the paid period:
+                      // let the merchant undo it (resubscribe, no double charge).
+                      <planFetcher.Form method="post" style={{ marginBottom: 0 }}>
+                        <input type="hidden" name="plan" value={planId} />
+                        <input type="hidden" name="interval" value={currentInterval || "monthly"} />
+                        <button
+                          type="submit"
+                          className="zs-plan-cta primary"
+                          disabled={!!submittingPlan}
+                        >
+                          {submittingPlan === planId
+                            ? t("Redirecting to Shopify…")
+                            : t("Keep {plan}", { plan: planName(planId) })}
+                        </button>
+                      </planFetcher.Form>
+                    ) : isCurrent && isFree && frozen ? (
+                      // A frozen subscription reads as Free; it can still be
+                      // cancelled outright.
+                      <planFetcher.Form method="post" style={{ marginBottom: 0 }}>
+                        <input type="hidden" name="plan" value="free" />
+                        <input type="hidden" name="interval" value="monthly" />
+                        <button
+                          type="submit"
+                          className="zs-plan-cta"
+                          disabled={!!submittingPlan}
+                        >
+                          {t("Cancel subscription")}
+                        </button>
+                      </planFetcher.Form>
+                    ) : isCurrent ? (
                       <button
                         type="button"
                         className="zs-plan-cta current"
