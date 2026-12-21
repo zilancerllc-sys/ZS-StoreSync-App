@@ -537,7 +537,7 @@ model BackupRun {
   productsSeen  Int       @default(0)
   newVersions   Int       @default(0)
   imagesStored  Int       @default(0)
-  bytesStored   Int       @default(0)
+  bytesStored   BigInt    @default(0) // a first run can store more than 2 GB
   deletedFound  Int       @default(0)
   stockKey      String?
   summary       String?

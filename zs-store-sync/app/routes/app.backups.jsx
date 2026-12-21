@@ -118,7 +118,12 @@ export default function Backups() {
   const [onHandleTaken, setOnHandleTaken] = useState("skip");
   const [restoreStock, setRestoreStock] = useState(true);
   const [search, setSearch] = useState(q);
-  const fmt = (d) => (d ? new Date(d).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }) : "—");
+  // A fixed time zone keeps the server render and the browser's hydration
+  // producing the same text (as on History): a mismatch breaks the controls.
+  const fmt = (d) =>
+    d
+      ? `${new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" }).format(new Date(d))} UTC`
+      : "—";
 
   const running = restore?.status === "running" || overview.runs[0]?.status === "running";
   useEffect(() => {
@@ -132,8 +137,12 @@ export default function Backups() {
 
   const { rules, row, plan } = overview;
   const send = (data) => act.submit(data, { method: "post" });
-  const restoreItems = (items) =>
+  const restoreItems = (items) => {
+    // picks are cleared once sent: restored products leave the Deleted list
+    // and their histories move to new ids, so sending them again would fail
+    setPicked(new Set());
     send({ intent: "restore", items: JSON.stringify(items), onHandleTaken, restoreStock: restoreStock ? "1" : "0" });
+  };
   const toggle = (gid) =>
     setPicked((prev) => {
       const next = new Set(prev);

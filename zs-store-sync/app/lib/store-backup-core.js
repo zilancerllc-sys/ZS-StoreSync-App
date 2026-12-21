@@ -474,13 +474,50 @@ export function changedFields(from, to) {
 // Metafields in another app's namespace can't be written by this app.
 export const unwritableNamespace = (ns) => ns === "app" || String(ns).startsWith("app--");
 
+// Which live variant each saved variant updates on an in-place restore:
+// Map savedVariantId → liveVariantId. The same id first; a version captured
+// before the product (or a variant) was re-created has other ids, so it is
+// matched by its selected option values, then by SKU. A saved variant with no
+// match is created new. existing.variants: [{ id, selectedOptions, sku }].
+export function matchLiveVariants(variants, existing) {
+  const map = new Map();
+  if (!existing?.variantIds) return map;
+  const taken = new Set();
+  for (const v of variants || []) {
+    if (v.id && existing.variantIds.has(v.id)) {
+      map.set(v.id, v.id);
+      taken.add(v.id);
+    }
+  }
+  const live = existing.variants || [];
+  const optKey = (v) => JSON.stringify((v.selectedOptions || []).map((o) => [o.name, o.value]));
+  const pass = (keyOf) => {
+    for (const v of variants || []) {
+      if (!v.id || map.has(v.id)) continue;
+      const k = keyOf(v);
+      if (!k) continue;
+      const hit = live.find((l) => !taken.has(l.id) && keyOf(l) === k);
+      if (hit) {
+        map.set(v.id, hit.id);
+        taken.add(hit.id);
+      }
+    }
+  };
+  pass(optKey);
+  pass((v) => v.sku || "");
+  return map;
+}
+
 // snap → productSet input.
 // opts.imageUrl(media) → a URL Shopify can fetch the image from (R2 signed)
-// opts.existing        → { variantIds:Set, mediaIds:Set } when updating the
-//                        product in place; null when creating it again
+// opts.existing        → { variantIds:Set, mediaIds:Set, variants? } when
+//                        updating the product in place; null when creating it
+//                        again (variants: see matchLiveVariants)
 // opts.collections     → Set of collection ids still on the store
 // opts.locations       → Set of location ids still active
-// opts.stock           → { variantGid: { locationGid: qty } } (create only)
+// opts.stock           → { variantGid: { locationGid: qty } } (new variants only)
+// → { input, notes, stock: { wanted, found } }: tracked variants created new,
+//   and how many of them had saved stock
 // opts.skip            → { metafields, collections, files } for retries
 export function productSetInput(snap, opts = {}) {
   const { imageUrl = () => null, existing = null, collections = null, locations = null, stock = null, skip = {} } = opts;
@@ -540,6 +577,8 @@ export function productSetInput(snap, opts = {}) {
   if (!skip.metafields) input.metafields = metafieldsOf(snap.metafields);
 
   let lostStock = 0;
+  const stockCount = { wanted: 0, found: 0 };
+  const idMap = matchLiveVariants(snap.variants, existing);
   input.variants = (snap.variants || []).map((v) => {
     const out = {
       optionValues: (v.selectedOptions || []).map((o) => ({ optionName: o.name, name: o.value })),
@@ -548,7 +587,7 @@ export function productSetInput(snap, opts = {}) {
       sku: v.sku || "",
       position: v.position,
     };
-    if (existing?.variantIds?.has(v.id)) out.id = v.id;
+    if (idMap.has(v.id)) out.id = idMap.get(v.id);
     // all of the version's barcodes; a variant that exists gets the list even
     // when empty, so barcodes added since that version are taken off again
     const bcs = barcodesOf(v);
@@ -566,7 +605,9 @@ export function productSetInput(snap, opts = {}) {
     if (Object.keys(item).length) out.inventoryItem = item;
     if (!skip.metafields && v.metafields?.length) out.metafields = metafieldsOf(v.metafields);
     if (!skip.files && v.image && fileFor.has(v.image)) out.file = fileFor.get(v.image);
+    if (!out.id && ii.tracked) stockCount.wanted++;
     if (!out.id && ii.tracked && stock?.[v.id]) {
+      stockCount.found++;
       const q = Object.entries(stock[v.id])
         .filter(([loc]) => !locations || locations.has(loc))
         .map(([loc, qty]) => ({ locationId: loc, name: "available", quantity: Number(qty) || 0 }));
@@ -583,7 +624,7 @@ export function productSetInput(snap, opts = {}) {
     if (alive.length < all.length) notes.push(`${all.length - alive.length} collection(s) no longer exist`);
     input.collections = alive;
   }
-  return { input, notes };
+  return { input, notes, stock: stockCount };
 }
 
 // Retry ladder when Shopify refuses a productSet: what to leave out next.
