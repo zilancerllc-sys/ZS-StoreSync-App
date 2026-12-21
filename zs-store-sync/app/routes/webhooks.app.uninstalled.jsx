@@ -1,4 +1,6 @@
+import { unauthenticated } from "../shopify.server";
 import { authenticateWebhook } from "../lib/webhook-auth.server";
+import { Q_CURRENT_INSTALLATION, isStillInstalled } from "../lib/uninstall-guard.js";
 import db from "../db.server";
 import { setPlan } from "../credits.server";
 import { onAppUninstalled } from "../lifecycle.server";
@@ -7,10 +9,41 @@ import { revokeAllPullingStores } from "../connection.server";
 import { ownerUninstallOps } from "../lib/uninstall-ops.js";
 import { cancelOpenQuotesOp } from "../migration-quote.server";
 
+// Can the shop's stored offline token still read its app installation? After
+// a real uninstall the token is revoked (or no session is left), so this is
+// false; it is true only when the store has installed the app again. Any
+// error or a slow answer counts as "not installed" (today's behaviour).
+async function installedAgain(shop) {
+  try {
+    const hasSession = await db.session.findFirst({
+      where: { shop, isOnline: false },
+      select: { id: true },
+    });
+    if (!hasSession) return false;
+    const check = (async () => {
+      const { admin } = await unauthenticated.admin(shop);
+      const res = await admin.graphql(Q_CURRENT_INSTALLATION);
+      return isStillInstalled(await res.json());
+    })();
+    const timeout = new Promise((resolve) => setTimeout(() => resolve(false), 8000));
+    return await Promise.race([check.catch(() => false), timeout]);
+  } catch {
+    return false;
+  }
+}
+
 export const action = async ({ request }) => {
   const { shop, topic } = await authenticateWebhook(request);
 
   console.log(`Received ${topic} webhook for ${shop}`);
+
+  // A delivery that failed part-way is retried by Shopify for hours. If the
+  // merchant reinstalled meanwhile, the cleanup below would delete the new
+  // session, drop a freshly bought plan to Free and revoke new pairings.
+  if (await installedAgain(shop)) {
+    console.warn(`[uninstall] ${shop} is installed again, stale ${topic} skipped`);
+    return new Response();
+  }
 
   // Uninstalling cancels the subscription — stop any affiliate commission.
   void syncAffiliateAfterUninstall(shop);
