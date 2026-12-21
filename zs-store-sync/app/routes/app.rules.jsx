@@ -201,6 +201,21 @@ export const action = async ({ request }) => {
       const { admin: source } = await unauthenticated.admin(sourceShop);
       sourceLocations = await readLocations(source);
     } catch (err) {
+      if (!enabled) {
+        // Turning it off must work even when a store can't be read (frozen,
+        // token revoked, throttled): keep the saved location map as it is.
+        const saved = parseLocationMap((await getLiveSettings(shop, sourceShop))?.locationMapJson);
+        const r = await saveLiveSettings({
+          ownerShop: shop,
+          sourceShop,
+          enabled: false,
+          locationMap: saved,
+          guards: { maxZeroPerBatch: form.get("maxZeroPerBatch"), maxUnitChange: form.get("maxUnitChange") },
+          sourceLocations: Object.keys(saved).map((id) => ({ id })),
+          targetLocations: Object.values(saved).filter(Boolean).map((id) => ({ id })),
+        });
+        return r.error ? { ok: false, intent, error: r.error } : { ok: true, intent, saved: true, enabled: false };
+      }
       return {
         ok: false,
         intent,
@@ -476,7 +491,10 @@ function LiveStockCard({ source, live, canLive }) {
   const [map, setMap] = useState(live?.locationMap || {});
   const [maxZero, setMaxZero] = useState(live?.maxZeroPerBatch ?? 20);
   const [maxChange, setMaxChange] = useState(live?.maxUnitChange ?? 1000);
-  useEffect(() => setMap(live?.locationMap || {}), [live?.locationMap]);
+  // Reset only when the saved map really changes: every revalidation (any POST
+  // on the page) returns a new object, which must not wipe unsaved choices.
+  const savedMapKey = JSON.stringify(live?.locationMap || {});
+  useEffect(() => setMap(JSON.parse(savedMapKey)), [savedMapKey]);
   if (!live) return null;
   const busy = fetcher.state !== "idle";
   const res = fetcher.data;
