@@ -798,6 +798,7 @@
   "This run can't be restored.": "この実行は復元できません。",
   "This run has no backups left to restore.": "この実行には復元できるバックアップが残っていません。",
   "Live stock sync is already on in the other direction. Turn it off on that store first.": "在庫のライブ同期はすでに逆方向で有効です。先にそのストアでオフにしてください。",
+  "Live stock sync can't be turned on: through your other stores' live stock sync, stock changes would come back to this store and be copied around forever. Turn live stock sync off on one store in that loop first.": "在庫のライブ同期をオンにできません。他のストアの在庫のライブ同期を経由して在庫の変更がこのストアに戻り、際限なくコピーされてしまいます。先にそのループ内のいずれかのストアでオフにしてください。",
   "Pick a location on this store for at least one source location.": "少なくとも1つのコピー元ロケーションに、このストアのロケーションを選んでください。",
   "Enter a price change of 0 or more.": "0以上の価格変更を入力してください。",
   "That fixed amount is too large.": "その固定金額は大きすぎます。",

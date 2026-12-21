@@ -10,7 +10,7 @@ import { unauthenticated } from "./shopify.server";
 import { gql, sleep } from "./migrator.server";
 import { redactPII } from "./redact.server";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
-import { safeLogsJson } from "./jobs.server";
+import { safeLogsJson, startJobHeartbeat } from "./jobs.server";
 import { sourcesFromRuleSet, metafieldDefinitionKey } from "./lib/collection-sources";
 import {
   BACKUP_DAYS,
@@ -106,6 +106,10 @@ const Q_COLLECTION_SOURCES = `#graphql
       sources { id ... on CollectionConditionsSource { inclusion { conditions { __typename } } } }
     }
   }`;
+const Q_COLLECTION_IMAGE = `#graphql
+  query RestoreColImage($id: ID!) {
+    collection(id: $id) { id image { url } }
+  }`;
 const Q_MF_DEF_ID = `#graphql
   query RestoreMfDefId($identifier: MetafieldDefinitionIdentifierInput!) {
     metafieldDefinition(identifier: $identifier) { id }
@@ -173,7 +177,22 @@ export async function restoreOne(admin, row, ctx = {}) {
       if (!cursor) break;
     }
     const { product, variants, metafields } = productRestoreInputs(row.gid, snap, ids);
-    const d = await gql(admin, M_PRODUCT_UPDATE, { product });
+    let d;
+    try {
+      d = await gql(admin, M_PRODUCT_UPDATE, { product });
+    } catch (err) {
+      if (product.category !== null) throw err;
+      d = { productUpdate: { userErrors: [{ message: String(err?.message || err) }] } };
+    }
+    const notes = [];
+    // Clearing a category the sync added (category: null) refused: put back
+    // everything else rather than nothing, and say the category stayed.
+    if (product.category === null && d?.productUpdate?.userErrors?.length) {
+      const rest = { ...product };
+      delete rest.category;
+      d = await gql(admin, M_PRODUCT_UPDATE, { product: rest });
+      if (!d?.productUpdate?.userErrors?.length) notes.push("the category the sync set could not be cleared");
+    }
     if (d?.productUpdate?.userErrors?.length) return { ok: false, error: errs(d.productUpdate.userErrors) };
     const problems = [];
     for (let i = 0; i < variants.length; i += 250) {
@@ -185,12 +204,18 @@ export async function restoreOne(admin, row, ctx = {}) {
     return {
       ok: !problems.length,
       error: problems.join(" | ") || undefined,
-      note: added > 0 ? `${added} variant(s) added since the backup were left in place` : undefined,
+      note: [added > 0 ? `${added} variant(s) added since the backup were left in place` : null, ...notes].filter(Boolean).join("; ") || undefined,
     };
   }
   if (row.kind === "collection") {
-    const { collection, metafields } = collectionRestoreInput(row.gid, snap);
+    const { collection, metafields, hadNoImage } = collectionRestoreInput(row.gid, snap);
     let note;
+    if (hadNoImage) {
+      const ci = await gql(admin, Q_COLLECTION_IMAGE, { id: row.gid }).catch(() => null);
+      if (ci?.collection?.image?.url) {
+        note = "it had no image before the sync; the image it has now was left in place (remove it in Shopify admin if needed)";
+      }
+    }
     if (snap.ruleSet?.rules?.length) {
       if (!ctx.units) {
         const u = await gql(admin, Q_SHOP_UNITS);
@@ -225,7 +250,7 @@ export async function restoreOne(admin, row, ctx = {}) {
         snap.statusConditions || [],
       );
       if (built.skip) {
-        note = `rules not restored: ${built.skip}`;
+        note = [note, `rules not restored: ${built.skip}`].filter(Boolean).join("; ");
       } else {
         const cs = await gql(admin, Q_COLLECTION_SOURCES, { id: row.gid });
         if (!cs?.collection) return { ok: false, error: "no longer on this store" };
@@ -314,6 +339,8 @@ async function runRestore(restoreJobId, targetJobId, shop) {
   let restored = 0;
   let failed = 0;
   let stopped = false;
+  // the row is otherwise touched only every 10 items (see startJobHeartbeat)
+  const stopHeartbeat = startJobHeartbeat(restoreJobId);
   try {
     // refreshes its offline token, which expires after about an hour
     const admin = await refreshingAdmin(() => unauthenticated.admin(shop)).ready();
@@ -391,5 +418,7 @@ async function runRestore(restoreJobId, targetJobId, shop) {
         },
       })
       .catch(() => {});
+  } finally {
+    stopHeartbeat();
   }
 }

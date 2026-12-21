@@ -23,6 +23,7 @@ import {
   cleanLocationMap,
   requeueRows,
 } from "./lib/inventory-guards.js";
+import { instantSyncCycle } from "./lib/instant-sync-graph.js";
 
 const SETTLE_MS = 20 * 1000;
 const ITEMS_PER_TICK = 100; // per pair, per minute — the rate limit
@@ -31,9 +32,20 @@ const ACTIVITY_MAX = 50;
 
 // ── Which stores are live sources? Cached, because every store with the app
 // sends inventory webhooks and almost none of them are sources.
+// forgetLiveSourceCache only clears the machine that saved; the other machine
+// would drop a newly switched-on store's webhooks for up to a minute. So a
+// store missing from the set is re-checked once the set is a few seconds old
+// (a hit can stay cached: a stale hit only queues rows the drain then drops).
+const SOURCE_CACHE_MS = 60 * 1000;
+const SOURCE_MISS_RECHECK_MS = 5 * 1000;
 let sourceCache = { at: 0, set: new Set() };
-async function liveSources() {
-  if (Date.now() - sourceCache.at < 60 * 1000) return sourceCache.set;
+async function isLiveSource(sourceShop) {
+  const age = Date.now() - sourceCache.at;
+  const hit = sourceCache.set.has(sourceShop);
+  if (age < (hit ? SOURCE_CACHE_MS : SOURCE_MISS_RECHECK_MS)) return hit;
+  return (await loadLiveSources()).has(sourceShop);
+}
+async function loadLiveSources() {
   const rows = await db.liveInventorySync.findMany({
     where: { enabled: true },
     select: { sourceShop: true },
@@ -48,7 +60,7 @@ export function forgetLiveSourceCache() {
 
 export async function queueInventoryChange(sourceShop, inventoryItemId) {
   if (!/^\d+$/.test(String(inventoryItemId))) return;
-  if (!(await liveSources()).has(sourceShop)) return;
+  if (!(await isLiveSource(sourceShop))) return;
   const owners = await db.liveInventorySync.findMany({
     where: { sourceShop, enabled: true, pausedAt: null },
     select: { ownerShop: true },
@@ -114,6 +126,13 @@ export async function readLocations(admin) {
 
 export const LIVE_PAUSED_SUMMARY = "Paused by the safety check — nothing written.";
 
+// pg_advisory_xact_lock key held while live stock settings are saved (any
+// constant no other code uses; instant sync uses 720260001).
+const LIVE_STOCK_LOCK = 720260002;
+
+export const LIVE_LOOP_ERROR =
+  "Live stock sync can't be turned on: through your other stores' live stock sync, stock changes would come back to this store and be copied around forever. Turn live stock sync off on one store in that loop first.";
+
 // Returns { error } (shown through t()) or { ok: true }.
 export async function saveLiveSettings({ ownerShop, sourceShop, enabled, locationMap, guards, sourceLocations, targetLocations }) {
   if (enabled) {
@@ -121,20 +140,45 @@ export async function saveLiveSettings({ ownerShop, sourceShop, enabled, locatio
     if (!planHas(usage.plan, "liveInventory")) {
       return { error: "Live stock sync is on the Growth and Pro plans." };
     }
-    // Each store's writes would count as a change on the other, forever.
-    const reverse = await db.liveInventorySync.findFirst({
-      where: { ownerShop: sourceShop, sourceShop: ownerShop, enabled: true },
-    });
-    if (reverse) {
-      return { error: "Live stock sync is already on in the other direction. Turn it off on that store first." };
-    }
   }
   const map = cleanLocationMap(locationMap, sourceLocations, targetLocations);
   if (enabled && !Object.values(map).some(Boolean)) {
     return { error: "Pick a location on this store for at least one source location." };
   }
   const g = normalizeGuards(guards);
-  const existing = await db.liveInventorySync.findUnique({
+  // Loop check and switch-on in one transaction holding one app-wide lock, so
+  // two stores switching on at the same moment can't both pass the check
+  // (A→B and B→A at once) and close a loop that oversells.
+  const result = await db.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(${LIVE_STOCK_LOCK})`);
+    if (enabled) {
+      // Each store's writes would count as a change on the other, forever.
+      const reverse = await tx.liveInventorySync.findFirst({
+        where: { ownerShop: sourceShop, sourceShop: ownerShop, enabled: true },
+      });
+      if (reverse) {
+        return { error: "Live stock sync is already on in the other direction. Turn it off on that store first." };
+      }
+      // a longer loop through other stores (A→B→C→A) would do the same;
+      // paused pairings count, they come back on when resumed
+      const edges = await tx.liveInventorySync.findMany({
+        where: { enabled: true },
+        select: { ownerShop: true, sourceShop: true },
+      });
+      if (instantSyncCycle(edges, ownerShop, sourceShop)) {
+        return { error: LIVE_LOOP_ERROR };
+      }
+    }
+    return saveLiveRow(tx, { ownerShop, sourceShop, enabled, map, g });
+  });
+  if (result?.error) return result;
+  if (!enabled) await db.pendingInventorySync.deleteMany({ where: { ownerShop, sourceShop } });
+  forgetLiveSourceCache();
+  return { ok: true };
+}
+
+async function saveLiveRow(tx, { ownerShop, sourceShop, enabled, map, g }) {
+  const existing = await tx.liveInventorySync.findUnique({
     where: { ownerShop_sourceShop: { ownerShop, sourceShop } },
     select: { pausedAt: true, lastSummary: true },
   });
@@ -156,14 +200,12 @@ export async function saveLiveSettings({ ownerShop, sourceShop, enabled, locatio
     // "Turned off — …" reason) so the Rules page doesn't show it as news.
     ...(!enabled || staleSummary ? { lastSummary: null } : {}),
   };
-  await db.liveInventorySync.upsert({
+  await tx.liveInventorySync.upsert({
     where: { ownerShop_sourceShop: { ownerShop, sourceShop } },
     update: data,
     create: { ownerShop, sourceShop, ...data },
   });
-  if (!enabled) await db.pendingInventorySync.deleteMany({ where: { ownerShop, sourceShop } });
-  forgetLiveSourceCache();
-  return { ok: true };
+  return null;
 }
 
 // ── Reading stock ────────────────────────────────────────────────────────────
@@ -467,14 +509,20 @@ export async function drainLivePair(settings, settledBefore) {
   }
 
   const summary = `${written} updated · ${plan.unchanged} already right · ${plan.skipped.length} skipped${failed ? ` · ${failed} failed` : ""}`;
-  const fresh = await db.liveInventorySync.findUnique({ where: { id: settings.id }, select: { activityJson: true } });
-  await db.liveInventorySync.update({
-    where: { id: settings.id },
-    data: {
-      lastRunAt: new Date(),
-      lastSummary: summary,
-      activityJson: JSON.stringify([...activity.reverse(), ...parseActivity(fresh?.activityJson)].slice(0, ACTIVITY_MAX)),
-    },
+  // Read and write the log under a row lock: both machines can drain this
+  // pair in the same minute (each with the rows it claimed), and a plain
+  // read-then-write let the slower one overwrite the other's entries.
+  await db.$transaction(async (tx) => {
+    const [fresh] = await tx.$queryRaw`
+      SELECT "activityJson" FROM "LiveInventorySync" WHERE id = ${settings.id} FOR UPDATE`;
+    await tx.liveInventorySync.update({
+      where: { id: settings.id },
+      data: {
+        lastRunAt: new Date(),
+        lastSummary: summary,
+        activityJson: JSON.stringify([...activity.reverse(), ...parseActivity(fresh?.activityJson)].slice(0, ACTIVITY_MAX)),
+      },
+    });
   });
   return summary;
 }

@@ -798,6 +798,7 @@
   "This run can't be restored.": "Dieser Lauf kann nicht wiederhergestellt werden.",
   "This run has no backups left to restore.": "Für diesen Lauf sind keine Sicherungen mehr zum Wiederherstellen übrig.",
   "Live stock sync is already on in the other direction. Turn it off on that store first.": "Die Live-Bestandssynchronisierung ist bereits in die andere Richtung aktiv. Schalte sie zuerst in diesem Shop aus.",
+  "Live stock sync can't be turned on: through your other stores' live stock sync, stock changes would come back to this store and be copied around forever. Turn live stock sync off on one store in that loop first.": "Die Live-Bestandssynchronisierung kann nicht aktiviert werden: Über die Live-Bestandssynchronisierung deiner anderen Shops kämen Bestandsänderungen zu diesem Shop zurück und würden endlos weiterkopiert. Deaktiviere sie zuerst in einem Shop dieser Schleife.",
   "Pick a location on this store for at least one source location.": "Wähle für mindestens einen Quell-Standort einen Standort in diesem Shop.",
   "Enter a price change of 0 or more.": "Gib eine Preisänderung von 0 oder mehr ein.",
   "That fixed amount is too large.": "Dieser feste Betrag ist zu groß.",
