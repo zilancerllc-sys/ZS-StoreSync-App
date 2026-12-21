@@ -944,7 +944,7 @@ async function restoreOne(admin, shop, item, ctx) {
   // product's URL is overwritten): give them the saved stock. Variants that
   // already exist keep their live stock (productSetInput sets new ones only).
   const recreated = !live;
-  const stock = recreated && ctx.restoreStock ? (await ctx.stockSheet(bp))?.[item.productGid] || null : null;
+  const stock = recreated && ctx.restoreStock ? await ctx.stockFor(bp, item.productGid, snap) : null;
   const stockNote = recreated && ctx.restoreStock && !stock ? "no stock levels saved for this product, stock left at 0" : "";
 
   let lastErr = "";
@@ -1030,7 +1030,11 @@ export async function runRestore(id, { claimed = false } = {}) {
     publications: new Set(((await gql(admin, Q_SHOP))?.publications?.nodes || []).map((n) => n.id)),
     // The newest stock sheet taken while the product still existed: a sheet
     // from after the deletion has no entry for it.
-    stockSheet: async (bp) => {
+    // Stock of the saved version's variants from the newest sheet taken before
+    // the deletion. Sheets are keyed by the product ID of their day, and a
+    // product restored once has a new ID, so the variant IDs in the saved
+    // version (the ones the sheet knows) are matched too.
+    stockFor: async (bp, productGid, snap) => {
       if (!sheets) {
         sheets = await db.backupRun.findMany({
           where: { shop, stockKey: { not: null } },
@@ -1039,13 +1043,22 @@ export async function runRestore(id, { claimed = false } = {}) {
         });
       }
       const before = bp?.deletedAt || bp?.lastSeenAt || new Date();
-      const run = sheets.find((r) => r.startedAt <= before) || null;
-      if (!run) return null;
-      if (!sheetCache.has(run.id)) {
-        const buf = await backupStore().get(run.stockKey).catch(() => null);
-        sheetCache.set(run.id, buf ? unpackJson(buf) : null);
+      const wanted = (snap.variants || []).map((v) => v.id).filter(Boolean);
+      for (const run of sheets.filter((r) => r.startedAt <= before).slice(0, 12)) {
+        if (!sheetCache.has(run.id)) {
+          const buf = await backupStore().get(run.stockKey).catch(() => null);
+          const sheet = buf ? unpackJson(buf) : null;
+          const byVariant = new Map();
+          for (const per of Object.values(sheet || {})) for (const [vid, q] of Object.entries(per || {})) byVariant.set(vid, q);
+          sheetCache.set(run.id, { sheet, byVariant });
+        }
+        const { sheet, byVariant } = sheetCache.get(run.id);
+        if (sheet?.[productGid]) return sheet[productGid];
+        const found = {};
+        for (const vid of wanted) if (byVariant.has(vid)) found[vid] = byVariant.get(vid);
+        if (Object.keys(found).length) return found;
       }
-      return sheetCache.get(run.id);
+      return null;
     },
   };
   const counts = { done: job.done, restored: job.restored, failed: job.failed, skipped: job.skipped };
