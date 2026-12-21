@@ -945,7 +945,10 @@ async function restoreOne(admin, shop, item, ctx) {
   // already exist keep their live stock (productSetInput sets new ones only).
   const recreated = !live;
   const stock = recreated && ctx.restoreStock ? await ctx.stockFor(bp, item.productGid, snap) : null;
-  const stockNote = recreated && ctx.restoreStock && !stock ? "no stock levels saved for this product, stock left at 0" : "";
+  // products that don't track stock have none to save: no note for them
+  const tracksStock = (snap.variants || []).some((v) => v.inventoryItem?.tracked);
+  const stockNote =
+    recreated && ctx.restoreStock && tracksStock && !stock ? "no stock levels saved for this product, stock left at 0" : "";
 
   let lastErr = "";
   for (const skip of RESTORE_FALLBACKS) {
