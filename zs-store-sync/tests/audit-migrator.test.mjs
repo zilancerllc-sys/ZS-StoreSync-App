@@ -87,3 +87,9 @@ test("channel mirroring ignores market and B2B catalog publications", () => {
   assert.equal(isSalesChannelPublication({ id: "4", name: "Acme", catalog: { __typename: "CompanyLocationCatalog" } }), false);
   assert.equal(isSalesChannelPublication({ name: "no id" }), false);
 });
+
+import { updateIsBilled } from "../app/lib/sync-billing.js";
+test("stock/translation updates: free in a sync, billed in a migrate run", () => {
+  assert.equal(updateIsBilled("sync"), false);
+  assert.equal(updateIsBilled("migrate"), true);
+});

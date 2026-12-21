@@ -112,6 +112,7 @@ import { keepGoodMetafields, metafieldErrorIndexes, mentionsMetafields } from ".
 import { missingAddresses, defaultAddressIndex } from "./lib/address-diff.js";
 import { automaticDiscountDecision } from "./lib/discount-dedupe.js";
 import { isSalesChannelPublication } from "./lib/publication-filter.js";
+import { updateIsBilled } from "./lib/sync-billing.js";
 
 // Namespaces (metafields) and types (metaobjects) that Shopify or another app
 // owns. They already exist on every store and creating them is always refused
@@ -7497,10 +7498,9 @@ async function migrateInventory(ctx) {
   };
 
   for (const item of items) {
-    // every stock write is billed (consume() below), in a sync too: unlike
-    // product updates, there is no free "update" here, so the quota is
-    // checked before each write in both modes
-    if (!ctx.hasQuota()) {
+    // migrate: each stock write is billed, so quota is checked; sync: stock
+    // updates are free like other sync updates (lib/sync-billing.js)
+    if (ctx.stopOnQuota()) {
       onLog("Quota reached — stopping stock levels.");
       break;
     }
@@ -7569,7 +7569,7 @@ async function migrateInventory(ctx) {
         onLog(`✕ Stock failed: ${name} — ${errText(errs)}`);
       } else {
         counters.updated++;
-        consume();
+        if (updateIsBilled(ctx.mode)) consume();
         onLog(`↻ Stock: ${name}`);
       }
     } catch (err) {
@@ -7827,8 +7827,8 @@ async function migrateTranslations(ctx) {
 
   for (const locale of locales) {
     for (const type of TRANSLATION_ORDER) {
-      // every translation write is billed, in a sync too (see stock levels)
-      if (!ctx.hasQuota()) {
+      // billed in a migrate run only (see stock levels)
+      if (ctx.stopOnQuota()) {
         onLog("Quota reached — stopping translations.");
         return;
       }
@@ -7855,7 +7855,7 @@ async function migrateTranslations(ctx) {
       let unmatched = 0;
 
       for (const res of resources) {
-        if (!ctx.hasQuota()) {
+        if (ctx.stopOnQuota()) {
           onLog("Quota reached — stopping translations.");
           return;
         }
@@ -7909,7 +7909,7 @@ async function migrateTranslations(ctx) {
             onLog(`✕ Translation failed: ${label} — ${errText(errs)}`);
           } else {
             counters.updated++;
-            consume();
+            if (updateIsBilled(ctx.mode)) consume();
             onLog(`↻ Translated: ${label}`);
           }
         } catch (err) {
