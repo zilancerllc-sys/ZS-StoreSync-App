@@ -153,7 +153,13 @@ export default function Preview() {
   const jobFetcher = useFetcher();
   const jobFetcherRef = useRef(jobFetcher);
   jobFetcherRef.current = jobFetcher;
-  const jobId = data?.jobId;
+  // The dry-run job is kept in state: "Compare Counts" submits through the
+  // same fetcher and replaces fetcher.data, which must not drop a running job.
+  const [dryRun, setDryRun] = useState(null);
+  useEffect(() => {
+    if (data?.jobId) setDryRun({ jobId: data.jobId, notChecked: data.notChecked || [] });
+  }, [data]);
+  const jobId = dryRun?.jobId;
   const job = jobId && jobFetcher.data?.job?.id === jobId ? jobFetcher.data.job : null;
   const jobDone = !!job?.finished;
   useEffect(() => {
@@ -256,10 +262,10 @@ export default function Preview() {
                 </fetcher.Form>
               )}
 
-              {jobId && data?.notChecked?.length > 0 && (
+              {jobId && dryRun.notChecked.length > 0 && (
                 <p style={{ fontSize: 12.5, color: "var(--zs-muted)", marginTop: 14, lineHeight: 1.55 }}>
                   {t("Not checked item by item (a dry run can't preview them): {types}. They are counted with “Compare Counts” and copied in a real run.", {
-                    types: data.notChecked.map(typeName).join(", "),
+                    types: dryRun.notChecked.map(typeName).join(", "),
                   })}
                 </p>
               )}
