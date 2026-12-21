@@ -1020,5 +1020,8 @@
   "replaced by a restore": "substituído por uma restauração",
   "Saved copy missing": "Cópia salva ausente",
   "Keep {plan}": "Manter {plan}",
-  "Cancel subscription": "Cancelar assinatura"
+  "Cancel subscription": "Cancelar assinatura",
+  "Switch to annual billing": "Mudar para cobrança anual",
+  "Switch to monthly billing": "Mudar para cobrança mensal",
+  "Switch to monthly at period end": "Mudar para mensal no fim do período"
 }

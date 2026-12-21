@@ -1020,5 +1020,8 @@
   "replaced by a restore": "復元で置き換え済み",
   "Saved copy missing": "保存コピーがありません",
   "Keep {plan}": "{plan}を継続",
-  "Cancel subscription": "サブスクリプションを解約"
+  "Cancel subscription": "サブスクリプションを解約",
+  "Switch to annual billing": "年払いに切り替える",
+  "Switch to monthly billing": "月払いに切り替える",
+  "Switch to monthly at period end": "期間終了時に月払いに切り替える"
 }

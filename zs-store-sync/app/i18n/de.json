@@ -1020,5 +1020,8 @@
   "replaced by a restore": "durch eine Wiederherstellung ersetzt",
   "Saved copy missing": "Gespeicherte Kopie fehlt",
   "Keep {plan}": "{plan} behalten",
-  "Cancel subscription": "Abo kündigen"
+  "Cancel subscription": "Abo kündigen",
+  "Switch to annual billing": "Auf jährliche Abrechnung umstellen",
+  "Switch to monthly billing": "Auf monatliche Abrechnung umstellen",
+  "Switch to monthly at period end": "Zum Ende des Zeitraums auf monatlich umstellen"
 }

@@ -231,7 +231,13 @@ export function isCompShop(shop) {
 export async function getUsage(shop) {
   let sub = await db.subscription.findUnique({ where: { shop } });
   if (!sub) {
-    sub = await db.subscription.create({ data: { shop, plan: "free" } });
+    // upsert, not create: two loaders (layout + child, or both machines) on a
+    // first open race here, and shop is unique — create would throw P2002.
+    sub = await db.subscription.upsert({
+      where: { shop },
+      update: {},
+      create: { shop, plan: "free" },
+    });
   }
 
   // apply a scheduled downgrade once the committed period has ended

@@ -1,6 +1,6 @@
 import { unauthenticated } from "../shopify.server";
 import { authenticateWebhook } from "../lib/webhook-auth.server";
-import { setPlan, freezePlan } from "../credits.server";
+import { setPlan, freezePlan, schedulePlanChange } from "../credits.server";
 import db from "../db.server";
 import { isAffiliateEnabled, syncAffiliate } from "../lib/affiliate.server";
 import {
@@ -63,6 +63,15 @@ export const action = async ({ request }) => {
     // "active"). Only for the subscription we actually track.
     const rec = await db.subscription.findUnique({ where: { shop } });
     if (rec && !(rec.shopifyChargeId && gid && rec.shopifyChargeId !== gid)) {
+      // Events arrive out of order and are retried late: a FROZEN that lands
+      // after the merchant already paid (subscription ACTIVE again) must not
+      // freeze. Freeze when the lookup confirms it, or can't be made.
+      const active = await readActiveSubscriptions(shop);
+      const live = (active || []).find((s) => String(s?.id) === gid);
+      if (live && String(live.status || "").toUpperCase() === "ACTIVE") {
+        console.log("[billing] FROZEN event ignored, subscription is active:", { shop });
+        return new Response(null, { status: 200 });
+      }
       await freezePlan(shop);
     }
     return new Response(null, { status: 200 });
@@ -85,6 +94,16 @@ export const action = async ({ request }) => {
 
   if (d.action === "ignore") {
     console.log("[billing] subscription event ignored:", { shop, status, reason: d.reason });
+    return new Response(null, { status: 200 });
+  }
+
+  if (d.action === "schedule") {
+    // Approved deferred replacement: the current subscription stays in effect
+    // until its period ends. Record it so the Plans page shows the change.
+    if (rec && rec.pendingPlan !== d.plan) {
+      await schedulePlanChange(shop, d.plan, d.effectiveAt || undefined);
+    }
+    console.log("[billing] deferred subscription scheduled:", { shop, plan: d.plan });
     return new Response(null, { status: 200 });
   }
 
