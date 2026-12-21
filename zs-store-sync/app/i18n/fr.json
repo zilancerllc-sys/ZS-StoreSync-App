@@ -1020,5 +1020,6 @@
   "replaced by a restore": "remplacé par une restauration",
   "Saved copy missing": "Copie enregistrée manquante",
   "Keep {plan}": "Conserver {plan}",
-  "Cancel subscription": "Annuler l’abonnement"
+  "Cancel subscription": "Annuler l’abonnement",
+  "The last scheduled run was interrupted (server restarted mid-run) and did not finish.": "La dernière exécution planifiée a été interrompue (redémarrage du serveur en cours d'exécution) et ne s'est pas terminée."
 }

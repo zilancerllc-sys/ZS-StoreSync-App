@@ -102,21 +102,54 @@ export function parseLogsJson(json) {
 }
 
 // ─── Housekeeping: mark dead "running" jobs as failed ─────────────────────────
+// A run whose machine died never reaches runJob's catch block, so the
+// follow-ups that block does (requeue instant-sync ids, tell the merchant
+// about a scheduled run) happen here for each row this call marks failed.
+// Each row is marked by its own conditional update, so when two machines
+// look at once only the one whose update matched does the follow-ups.
 export async function failStaleJobs(shop) {
-  await db.migrationJob.updateMany({
-    where: {
-      shop,
-      status: "running",
-      updatedAt: { lt: new Date(Date.now() - STALE_MS) },
-    },
-    data: {
-      status: "failed",
-      error:
-        "Interrupted — the job did not finish (server restarted mid-run). " +
-        "Run it again: items that were already created will be skipped.",
-      finishedAt: new Date(),
-    },
+  const staleWhere = {
+    shop,
+    status: "running",
+    updatedAt: { lt: new Date(Date.now() - STALE_MS) },
+  };
+  const stale = await db.migrationJob.findMany({
+    where: staleWhere,
+    select: { id: true, sourceShop: true, mode: true, scheduleId: true, instantSyncIds: true },
   });
+  for (const job of stale) {
+    const marked = await db.migrationJob.updateMany({
+      where: { ...staleWhere, id: job.id },
+      data: {
+        status: "failed",
+        error:
+          "Interrupted — the job did not finish (server restarted mid-run). " +
+          "Run it again: items that were already created will be skipped.",
+        finishedAt: new Date(),
+      },
+    });
+    if (marked.count !== 1) continue;
+    if (job.instantSyncIds) {
+      await requeueInstantSync({
+        jobId: job.id,
+        shop,
+        sourceShop: job.sourceShop,
+        mode: job.mode,
+        scheduleId: job.scheduleId,
+        productFilter: { ids: parseLogsJson(job.instantSyncIds) },
+        instantSync: true,
+      });
+    }
+    if (job.scheduleId) {
+      await db.syncSchedule
+        .updateMany({
+          where: { id: job.scheduleId },
+          data: { lastError: "The last scheduled run was interrupted (server restarted mid-run) and did not finish." },
+        })
+        .catch((err) => console.error("[schedules] lastError update failed:", err?.message || err));
+      await notifyIfScheduled(job.scheduleId, job.id);
+    }
+  }
 }
 
 // ─── Keep a job's row fresh while it works ────────────────────────────────────
@@ -175,6 +208,9 @@ export async function startMigrationJob({
         status: "running",
         startedAt: new Date(),
         scheduleId,
+        // read back by failStaleJobs if this machine dies mid-run
+        instantSyncIds:
+          instantSync && productFilter?.ids?.length ? JSON.stringify(productFilter.ids.map(String)) : null,
       },
     });
   } catch (err) {

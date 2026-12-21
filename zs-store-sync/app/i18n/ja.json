@@ -1020,5 +1020,6 @@
   "replaced by a restore": "復元で置き換え済み",
   "Saved copy missing": "保存コピーがありません",
   "Keep {plan}": "{plan}を継続",
-  "Cancel subscription": "サブスクリプションを解約"
+  "Cancel subscription": "サブスクリプションを解約",
+  "The last scheduled run was interrupted (server restarted mid-run) and did not finish.": "前回の予定実行は中断され（実行中にサーバーが再起動しました）、完了しませんでした。"
 }
