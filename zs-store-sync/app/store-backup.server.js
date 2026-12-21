@@ -185,6 +185,7 @@ const Q_PRODUCT_LIVE = `#graphql
       }
       metafields(first: 200) { nodes { namespace key type value } }
       collections(first: 250) { nodes { id handle title ruleSet { appliedDisjunctively } } }
+      resourcePublications(first: 50, onlyPublished: true) { nodes { publication { id } } }
     }
   }`;
 const Q_BY_HANDLE = `#graphql
@@ -216,6 +217,8 @@ async function liveSnapshot(admin, gid) {
   };
   const collections = (p.collections?.nodes || []).filter((c) => !c.ruleSet);
   const snap = normalizeProduct(raw, { collections });
+  // the live read is not a bulk query, so channels come from resourcePublications
+  snap.publications = (p.resourcePublications?.nodes || []).map((r) => r.publication?.id).filter(Boolean).sort();
   return { snap, variantIds: new Set(raw.variants.map((v) => v.id)), mediaIds: new Set(raw.media.map((m) => m.id)) };
 }
 
