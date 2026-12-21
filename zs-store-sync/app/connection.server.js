@@ -173,6 +173,8 @@ export function revokeSourcePairingsOps(sourceShop, ownerShop = null, { deleteSc
         sourceShop,
         status: "running",
         shop: ownerShop || { not: sourceShop },
+        // Undo and restore only write to the owner's own store; let them finish.
+        mode: { notIn: ["undo", "restore"] },
       },
       data: { cancelRequested: true },
     }),

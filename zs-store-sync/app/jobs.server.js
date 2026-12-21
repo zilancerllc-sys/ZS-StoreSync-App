@@ -152,6 +152,23 @@ export async function failStaleJobs(shop) {
   }
 }
 
+// The sweep above runs only for a shop someone is looking at. The ticker calls
+// this so a dead run (say an instant-sync whose queue rows were already taken)
+// is marked failed, requeued and emailed about even when nobody opens the app.
+export async function failAllStaleJobs() {
+  const rows = await db.migrationJob.findMany({
+    where: { status: "running", updatedAt: { lt: new Date(Date.now() - STALE_MS) } },
+    distinct: ["shop"],
+    select: { shop: true },
+  });
+  for (const { shop } of rows) {
+    await failStaleJobs(shop).catch((err) =>
+      console.error("[jobs] stale sweep failed for", shop, err?.message || err),
+    );
+  }
+  return rows.length;
+}
+
 // ─── Keep a job's row fresh while it works ────────────────────────────────────
 // For runners that write their row only now and then (undo, restore: every 10
 // items, and one slow item can take minutes). Without it failStaleJobs could
