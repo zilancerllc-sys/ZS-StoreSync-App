@@ -155,8 +155,9 @@ export const STOCK_BULK_QUERY = `{
 
 const gidType = (id) => String(id || "").split("/")[3] || "";
 
-// Bulk output is one object per line, children after their parent with
-// __parentId. Products are emitted one at a time so a big store never sits in
+// Bulk output is one object per line, children with __parentId. Shopify does
+// not keep them next to their parent; runBulk (lib/bulk-jsonl-join.js) hands
+// the lines on grouped: each parent, then its children. Products are emitted one at a time so a big store never sits in
 // memory whole. A child whose parent isn't the product being built is counted
 // as an orphan (the run is then not trusted for deletion checks).
 export function createProductAssembler(onProduct) {

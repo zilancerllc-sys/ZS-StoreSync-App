@@ -15,13 +15,13 @@ import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createHash } from "node:crypto";
-import readline from "node:readline";
 import { Readable } from "node:stream";
 import db from "./db.server";
 import { unauthenticated } from "./shopify.server";
 import { gql, sleep } from "./migrator.server";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { backupStore } from "./lib/backup-store.server.js";
+import { forEachGrouped } from "./lib/bulk-jsonl-join.js";
 import { isCompShop } from "./credits.server";
 import { sendEmail, esc, APP_NAME } from "./notify.server";
 import {
@@ -102,8 +102,9 @@ const Q_BULK = `#graphql
 
 const BULK_MAX_MS = 3 * 60 * 60 * 1000;
 
-// Runs one bulk query and feeds every JSONL line to onLine, in order.
-// → { objects }
+// Runs one bulk query and feeds every JSONL line to onLine, each top-level
+// object followed by its children (and theirs).
+// → { objects, orphans } (orphans: child lines whose parent never came)
 export async function runBulk(admin, query, onLine) {
   let op = null;
   for (let attempt = 1; ; attempt++) {
@@ -135,7 +136,7 @@ export async function runBulk(admin, query, onLine) {
     }
     if (Date.now() - started > BULK_MAX_MS) throw new Error("bulk operation took over 3 hours");
   }
-  if (!node.url) return { objects: 0 };
+  if (!node.url) return { objects: 0, orphans: 0 };
   // Saved to a temp file before processing: copying images slows the reader
   // down, and Shopify's download link would otherwise stay open for hours on a
   // big first run, where one dropped connection fails the whole backup.
@@ -152,14 +153,9 @@ export async function runBulk(admin, query, onLine) {
         await sleep(10 * 1000 * attempt);
       }
     }
-    const rl = readline.createInterface({ input: fs.createReadStream(tmp), crlfDelay: Infinity });
-    let objects = 0;
-    for await (const line of rl) {
-      if (!line.trim()) continue;
-      objects++;
-      await onLine(JSON.parse(line));
-    }
-    return { objects };
+    // Lines grouped parent-first whatever order the file has (bulk output
+    // without groupObjects gives no order guarantee).
+    return await forEachGrouped(tmp, onLine);
   } finally {
     await fs.promises.unlink(tmp).catch(() => {});
   }
@@ -413,8 +409,8 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     // save a new version of each multi-barcode product with its extra barcodes
     // missing.
     const barcodes = createBarcodeIndex();
-    await runBulk(admin, BARCODES_BULK_QUERY, (o) => barcodes.push(o));
-    const { orphans: barcodeOrphans } = barcodes.end();
+    const barcodeRead = await runBulk(admin, BARCODES_BULK_QUERY, (o) => barcodes.push(o));
+    const barcodeOrphans = barcodes.end().orphans + barcodeRead.orphans;
     if (barcodeOrphans) problems.push(`${barcodeOrphans} barcode line(s) couldn't be matched to a variant`);
     await beat();
 
@@ -532,8 +528,8 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
         }),
       );
     });
-    await runBulk(admin, productsBulkQuery(pubIds), (o) => asm.push(o));
-    const { orphans } = await asm.end();
+    const productRead = await runBulk(admin, productsBulkQuery(pubIds), (o) => asm.push(o));
+    const orphans = (await asm.end()).orphans + productRead.orphans;
     await work.drain();
     await beat();
 
@@ -1086,9 +1082,11 @@ async function restoreOne(admin, shop, item, ctx) {
   // product's URL is overwritten): give them the saved stock. Variants that
   // already exist keep their live stock (productSetInput sets new ones only).
   const recreated = !live;
-  const stock = recreated && ctx.restoreStock ? await ctx.stockFor(bp, item.productGid, snap) : null;
-  // products that don't track stock have none to save: no note for them
+  // products that don't track stock have none to save: no note for them, and
+  // no sheet lookup (sheets hold tracked items only, so it would load every
+  // sheet looking for it)
   const tracksStock = (snap.variants || []).some((v) => v.inventoryItem?.tracked);
+  const stock = recreated && ctx.restoreStock && tracksStock ? await ctx.stockFor(bp, item.productGid, snap) : null;
   const stockNote =
     recreated && ctx.restoreStock && tracksStock && !stock ? "no stock levels saved for this product, stock left at 0" : "";
 
@@ -1200,59 +1198,38 @@ export async function runRestore(id, { claimed = false } = {}) {
       return [];
     }
   })();
-  const admin = adminFor(shop);
-  let sheets;
-  const sheetCache = new Map();
-  const ctx = {
-    onHandleTaken: job.onHandleTaken,
-    restoreStock: job.restoreStock,
-    collections: await pagedIds(admin, Q_CUSTOM_COLLECTIONS, "collections"),
-    locations: await pagedIds(admin, Q_LOCATIONS, "locations"),
-    publications: new Set(((await gql(admin, Q_SHOP))?.publications?.nodes || []).map((n) => n.id)),
-    // The newest stock sheet taken while the product still existed: a sheet
-    // from after the deletion has no entry for it.
-    // Stock of the saved version's variants from the newest sheet taken before
-    // the deletion. Sheets are keyed by the product ID of their day, and a
-    // product restored once has a new ID, so the variant IDs in the saved
-    // version (the ones the sheet knows) are matched too.
-    stockFor: async (bp, productGid, snap) => {
-      if (!sheets) {
-        sheets = await db.backupRun.findMany({
-          where: { shop, stockKey: { not: null } },
-          orderBy: { startedAt: "desc" },
-          select: { id: true, startedAt: true, stockKey: true },
-        });
-      }
-      // strictly before a deletion (see sheetsFor; pruning keeps the same ones)
-      const wanted = (snap.variants || []).map((v) => v.id).filter(Boolean);
-      for (const run of sheetsFor(sheets, bp).slice(0, 12)) {
-        if (!sheetCache.has(run.id)) {
-          const buf = await backupStore().get(run.stockKey).catch(() => null);
-          const sheet = buf ? unpackJson(buf) : null;
-          const byVariant = new Map();
-          for (const per of Object.values(sheet || {})) for (const [vid, q] of Object.entries(per || {})) byVariant.set(vid, q);
-          sheetCache.set(run.id, { sheet, byVariant });
-        }
-        const { sheet, byVariant } = sheetCache.get(run.id);
-        if (sheet?.[productGid]) return sheet[productGid];
-        const found = {};
-        for (const vid of wanted) if (byVariant.has(vid)) found[vid] = byVariant.get(vid);
-        if (Object.keys(found).length) return found;
-      }
-      return null;
-    },
-  };
+  const finish = (status, counts) =>
+    db.backupRestore.update({
+      where: { id },
+      data: { ...counts, status, finishedAt: new Date(), logJson: JSON.stringify(log.slice(-500)) },
+    });
+  let admin;
+  let ctx;
+  try {
+    admin = adminFor(shop);
+    ctx = await restoreContext(admin, shop, job);
+  } catch (err) {
+    // Setup failed (token revoked, store uninstalled, Shopify down). Left as
+    // "running", resumeRestores tries again once the heartbeat is stale; after
+    // RESTORE_SETUP_TRIES failures in a row, or when Stop was pressed, it ends
+    // here so it never blocks new restores for good.
+    log.push({ t: "", s: "failed", m: `couldn't start (${short(err)})`, setup: true });
+    let tries = 0;
+    for (let k = log.length - 1; k >= 0 && log[k]?.setup; k--) tries++;
+    const fresh = await db.backupRestore.findUnique({ where: { id }, select: { cancelRequested: true } }).catch(() => null);
+    const counts = { done: job.done, restored: job.restored, failed: job.failed, skipped: job.skipped };
+    if (fresh?.cancelRequested) await finish("stopped", counts);
+    else if (tries >= RESTORE_SETUP_TRIES) await finish(job.restored ? "partial" : "failed", counts);
+    else await db.backupRestore.update({ where: { id }, data: { logJson: JSON.stringify(log.slice(-500)) } });
+    return;
+  }
   const counts = { done: job.done, restored: job.restored, failed: job.failed, skipped: job.skipped };
   for (let i = job.done; i < items.length; i++) {
-    if (i % 10 === 0) {
-      const fresh = await db.backupRestore.findUnique({ where: { id }, select: { cancelRequested: true } });
-      if (fresh?.cancelRequested) {
-        await db.backupRestore.update({
-          where: { id },
-          data: { ...counts, status: "stopped", finishedAt: new Date(), logJson: JSON.stringify(log.slice(-500)) },
-        });
-        return;
-      }
+    // before every item: Stop takes effect at once (and right after a takeover)
+    const fresh = await db.backupRestore.findUnique({ where: { id }, select: { cancelRequested: true } });
+    if (fresh?.cancelRequested) {
+      await finish("stopped", counts);
+      return;
     }
     await db.backupRestore.update({ where: { id }, data: { heartbeatAt: new Date() } }).catch(() => {});
     let r;
@@ -1276,10 +1253,56 @@ export async function runRestore(id, { claimed = false } = {}) {
     await db.backupRestore.update({ where: { id }, data: { ...counts, logJson: JSON.stringify(log.slice(-500)) } });
   }
   const status = counts.failed ? (counts.restored ? "partial" : "failed") : "completed";
-  await db.backupRestore.update({
-    where: { id },
-    data: { ...counts, status, finishedAt: new Date(), logJson: JSON.stringify(log.slice(-500)) },
-  });
+  await finish(status, counts);
+}
+
+const RESTORE_SETUP_TRIES = 3;
+const SHEET_CACHE_MAX = 2;
+
+async function restoreContext(admin, shop, job) {
+  let sheets;
+  const sheetCache = new Map();
+  return {
+    onHandleTaken: job.onHandleTaken,
+    restoreStock: job.restoreStock,
+    collections: await pagedIds(admin, Q_CUSTOM_COLLECTIONS, "collections"),
+    locations: await pagedIds(admin, Q_LOCATIONS, "locations"),
+    publications: new Set(((await gql(admin, Q_SHOP))?.publications?.nodes || []).map((n) => n.id)),
+    // The newest stock sheet taken while the product still existed: a sheet
+    // from after the deletion has no entry for it.
+    // Stock of the saved version's variants from the newest sheet taken before
+    // the deletion. Sheets are keyed by the product ID of their day, and a
+    // product restored once has a new ID, so the variant IDs in the saved
+    // version (the ones the sheet knows) are matched too.
+    stockFor: async (bp, productGid, snap) => {
+      if (!sheets) {
+        sheets = await db.backupRun.findMany({
+          where: { shop, stockKey: { not: null } },
+          orderBy: { startedAt: "desc" },
+          select: { id: true, startedAt: true, stockKey: true },
+        });
+      }
+      // strictly before a deletion (see sheetsFor; pruning keeps the same ones)
+      const wanted = (snap.variants || []).map((v) => v.id).filter(Boolean);
+      for (const run of sheetsFor(sheets, bp).slice(0, 12)) {
+        if (!sheetCache.has(run.id)) {
+          // a sheet is the whole store's stock: keep only the last few in memory
+          while (sheetCache.size >= SHEET_CACHE_MAX) sheetCache.delete(sheetCache.keys().next().value);
+          const buf = await backupStore().get(run.stockKey).catch(() => null);
+          const sheet = buf ? unpackJson(buf) : null;
+          const byVariant = new Map();
+          for (const per of Object.values(sheet || {})) for (const [vid, q] of Object.entries(per || {})) byVariant.set(vid, q);
+          sheetCache.set(run.id, { sheet, byVariant });
+        }
+        const { sheet, byVariant } = sheetCache.get(run.id);
+        if (sheet?.[productGid]) return sheet[productGid];
+        const found = {};
+        for (const vid of wanted) if (byVariant.has(vid)) found[vid] = byVariant.get(vid);
+        if (Object.keys(found).length) return found;
+      }
+      return null;
+    },
+  };
 }
 
 // After a restart, a restore that was running picks up where it stopped.
