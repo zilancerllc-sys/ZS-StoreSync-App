@@ -25,6 +25,7 @@ import { isOwnerShop } from "./owner.server";
 import { isCompShop } from "../credits.server";
 import { blockerFrom, BLOCKER_LABEL } from "./setup-status.server";
 import { isNoEmail } from "./no-email";
+import { effectivePlan } from "./plan-state.js";
 
 const DAY = 24 * 3600 * 1000;
 export const PERIODS = {
@@ -60,7 +61,7 @@ export async function loadOwnerDashboard(periodKey = "7d") {
         select: { shop: true, email: true, firstName: true, lastName: true, accountOwner: true },
       }),
       prisma.appEvent.findMany({ orderBy: { createdAt: "asc" } }),
-      prisma.subscription.findMany({ select: { shop: true, plan: true, usageJson: true, periodStart: true } }),
+      prisma.subscription.findMany({ select: { shop: true, plan: true, status: true, pendingPlan: true, lockedUntil: true, usageJson: true, periodStart: true } }),
       prisma.storeConnection.groupBy({ by: ["ownerShop"], _count: { _all: true } }),
       prisma.storeConnection.findMany({ select: { sourceShop: true }, distinct: ["sourceShop"] }),
       prisma.migrationJob.groupBy({ by: ["shop", "status"], _count: { _all: true } }),
@@ -91,7 +92,9 @@ export async function loadOwnerDashboard(periodKey = "7d") {
 
   const contactOf = Object.fromEntries(contacts.map((c) => [c.shop, c]));
   const metaOf = Object.fromEntries(metas.map((m) => [m.shop, m]));
-  const planOf = Object.fromEntries(subsRows.map((r) => [r.shop, r.plan]));
+  // The plan the store is really on: a frozen subscription counts as free and
+  // a scheduled change whose period has ended as the new plan (as getUsage).
+  const planOf = Object.fromEntries(subsRows.map((r) => [r.shop, effectivePlan(r, { now })]));
   const connOf = Object.fromEntries(connGroups.map((g) => [g.ownerShop, g._count._all]));
   const sourceSet = new Set(sourceRows.map((r) => r.sourceShop));
   const jobsOf = {};

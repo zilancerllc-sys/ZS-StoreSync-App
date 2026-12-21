@@ -93,12 +93,28 @@ export function rateConditionsInput(conditions, { collections = new Map(), locat
   return { input: out, missing };
 }
 
+// Which currency an amount is written in on this store. Only amounts in the
+// source store's own currency move to this store's currency (as the same
+// numbers — the run log says so); an amount in a market's local currency
+// (4.90 EUR on a store that sells in USD) keeps its currency, so it is never
+// turned into 4.90 USD.
+//   own:            the amount's / option's currency on the source
+//   sourceCurrency: the source store's currency
+//   targetCurrency: this store's currency
+export function pickCurrency(own, { sourceCurrency, targetCurrency } = {}) {
+  if (!targetCurrency) return own || undefined;
+  if (own && sourceCurrency && own !== sourceCurrency) return own;
+  return targetCurrency;
+}
+
 // One market shipping option → DeliveryOptionDefinitionCreateInput, or
-// { skip: reason }. `currency` is this store's currency when it differs from
-// the source's (amounts are kept as the same numbers).
-export function optionCreateInput(opt, { collections, locations, carriers = new Map(), currency } = {}) {
+// { skip: reason }. `currency` is this store's currency; with `sourceCurrency`
+// it is used only for options priced in the source store's currency
+// (pickCurrency). Without `sourceCurrency` it applies to every option.
+export function optionCreateInput(opt, { collections, locations, carriers = new Map(), currency: targetCurrency, sourceCurrency } = {}) {
   const kind = OPTION_KINDS[opt?.__typename];
   if (!kind) return { skip: "unknown shipping option type" };
+  const currency = sourceCurrency ? pickCurrency(opt.currency, { sourceCurrency, targetCurrency }) : targetCurrency;
   const cur = currency || opt.currency;
   const base = { currency: cur };
   if (kind !== "carrierCalculated") {
@@ -110,7 +126,7 @@ export function optionCreateInput(opt, { collections, locations, carriers = new 
   const free = money(opt.freeDeliveryMinimumValue, currency);
   if (free) base.freeDeliveryMinimumValue = free;
 
-  const skipped = [];
+  const skipped = truncationNotes(opt);
   const rateGroups = [];
   for (const g of nodes(opt.rateGroups)) {
     const cond = rateConditionsInput(g.conditions, { collections, locations });
@@ -171,6 +187,21 @@ export function optionCreateInput(opt, { collections, locations, carriers = new 
   return { input: { [kind]: { ...base, rateGroups } }, skipped };
 }
 
+// What the source read of one option left out. Rate groups, rates and rate
+// conditions are read only up to a limit, so anything past it is listed here
+// instead of being dropped silently (needs pageInfo { hasNextPage } on those
+// connections in the query).
+export function truncationNotes(opt) {
+  const out = [];
+  if (opt?.rateGroups?.pageInfo?.hasNextPage) out.push("rate groups past the first ones read");
+  for (const g of nodes(opt?.rateGroups)) {
+    if (g?.rates?.pageInfo?.hasNextPage) out.push("rate tiers past the first ones read");
+    if (g?.conditions?.collections?.pageInfo?.hasNextPage) out.push("some collections a rate is limited to (past the first ones read; the rate is copied for the others)");
+    if (g?.conditions?.originLocations?.pageInfo?.hasNextPage) out.push("some locations a rate is limited to (past the first ones read; the rate is copied for the others)");
+  }
+  return [...new Set(out)];
+}
+
 // Which target market a source market's shipping belongs to: same handle or
 // name, and the stores' home (primary) markets map to each other.
 export function findTargetMarket(m, targetMarkets) {
@@ -195,8 +226,32 @@ export function zoneCountryCodes(zone) {
   return (zone?.countries || []).map((c) => c?.code?.countryCode).filter(Boolean);
 }
 
+// Countries that more than one of these zones covers: such a country is split
+// by provinces / states between the zones (US West: CA, OR, WA; US East: …).
+export function splitCountryCodes(zones) {
+  const seen = new Map();
+  for (const z of zones || []) {
+    for (const code of new Set(zoneCountryCodes(z) || [])) seen.set(code, (seen.get(code) || 0) + 1);
+  }
+  return new Set([...seen].filter(([, n]) => n > 1).map(([code]) => code));
+}
+
+// Why a zone can't go onto a market, or null. A market covers whole
+// countries, so a zone with only some provinces of a country (one that is
+// split between zones) would be widened to the whole country there.
+export function zoneMarketSkipReason(zone, { splitCountries = new Set() } = {}) {
+  const partial = (zone?.countries || [])
+    .filter((c) => c?.code?.countryCode && (c.provinces || []).length && splitCountries.has(c.code.countryCode))
+    .map((c) => c.code.countryCode);
+  if (!partial.length) return null;
+  return `it covers only some provinces/states of ${[...new Set(partial)].join(", ")} and a market covers whole countries — add these rates in Settings › Markets`;
+}
+
 // The target market whose countries are exactly the zone's countries.
-export function marketForZone(zone, targetMarkets) {
+// `splitCountries` (splitCountryCodes of the profile's zones): a zone limited
+// to some provinces of such a country gets no market (zoneMarketSkipReason).
+export function marketForZone(zone, targetMarkets, { splitCountries } = {}) {
+  if (splitCountries && zoneMarketSkipReason(zone, { splitCountries })) return null;
   const codes = zoneCountryCodes(zone);
   if (!codes?.length) return null;
   const want = [...new Set(codes)].sort().join(",");
@@ -218,11 +273,15 @@ function bounds(conditions, field) {
 // Legacy zone method definitions → market shipping options. Methods with the
 // same name and kind become one option with several tiers, as the market
 // model groups them.
-export function zoneMethodsToOptions(methods, { carriers = new Map(), currency } = {}) {
+// `currency` is this store's currency; with `sourceCurrency`, only amounts in
+// the source store's currency are moved to it (pickCurrency).
+export function zoneMethodsToOptions(methods, { carriers = new Map(), currency: targetCurrency, sourceCurrency } = {}) {
   const options = new Map();
   const skipped = [];
   for (const m of methods || []) {
     const rp = m?.rateProvider || {};
+    const own = rp.price?.currencyCode || rp.fixedFee?.currencyCode;
+    const currency = sourceCurrency ? pickCurrency(own, { sourceCurrency, targetCurrency }) : targetCurrency;
     const has = (f) => (m.methodConditions || []).some((c) => c.field === f);
     if (rp.__typename === "DeliveryParticipant") {
       const id = carriers.get(carrierKey(rp.carrierService));
@@ -300,6 +359,7 @@ export function marketToZoneInput(market, options, { carriers = new Map(), curre
     const kind = OPTION_KINDS[opt?.__typename];
     const name = optionName(opt);
     const active = opt.isActive !== false;
+    for (const n of truncationNotes(opt)) skipped.push(`${name}: ${n}`);
     for (const g of nodes(opt.rateGroups)) {
       if (nodes(g.conditions?.collections).length || nodes(g.conditions?.originLocations).length) {
         skipped.push(`${name}: a rate limited to some products or locations`);

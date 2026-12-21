@@ -181,18 +181,25 @@ export async function onAppInstalled({ shop, admin }) {
       // readable at install time. Send it on the next visit rather than
       // leaving that merchant permanently un-greeted.
       if (!existing.welcomeSentAt && email && existing.optedIn) {
+        // Claim first (welcomeSentAt null → now) so two afterAuth runs at the
+        // same time can't both send; released again if the send fails.
+        const claimedAt = new Date();
+        const claimed = await db.merchantContact.updateMany({
+          where: { shop, welcomeSentAt: null },
+          data: { welcomeSentAt: claimedAt },
+        });
+        if (claimed.count !== 1) return { welcomed: false, reason: "welcome already being sent" };
         const late = await sendWelcomeEmail({
           to: email,
           shop,
           token: existing.unsubscribeToken,
           apps: pickApps(0),
           ...WELCOME_CONTENT,
-        });
-        if (late) {
-          await db.merchantContact.update({
-            where: { shop },
-            data: { welcomeSentAt: new Date() },
-          });
+        }).catch(() => false);
+        if (!late) {
+          await db.merchantContact
+            .updateMany({ where: { shop, welcomeSentAt: claimedAt }, data: { welcomeSentAt: null } })
+            .catch(() => {});
         }
         return { welcomed: late, reason: "welcome was still outstanding" };
       }
@@ -430,6 +437,8 @@ export async function runDueLifecycleEmails(now = new Date()) {
 // ─── Review request from the owner dashboard ─────────────────────────────────
 // The owner presses the button; this only refuses what must never be mailed: a
 // store that left, unsubscribed, or has no address. Returns { ok, reason }.
+const REVIEW_ASK_GAP_MS = 10 * 60 * 1000;
+
 export async function requestReview(shop) {
   const c = await db.merchantContact.findUnique({ where: { shop } });
   if (!c || !c.email) return { ok: false, reason: "no email address on file" };
@@ -439,9 +448,30 @@ export async function requestReview(shop) {
   // Asked only after the app did its job for the store (lib/setup-help.js).
   const finished = await db.migrationJob.count({ where: finishedRunWhere(shop) });
   if (!finished) return { ok: false, reason: "the store has not finished a migration or sync yet, so there is nothing to review" };
+  // Claimed before sending, so a double click or a second tab within a few
+  // minutes finds it taken and doesn't mail the merchant twice; the previous
+  // value comes back if the send fails.
+  const claimedAt = new Date();
+  const claimed = await db.merchantContact.updateMany({
+    where: {
+      shop,
+      OR: [
+        { reviewAskSentAt: null },
+        { reviewAskSentAt: { lt: new Date(claimedAt.getTime() - REVIEW_ASK_GAP_MS) } },
+      ],
+    },
+    data: { reviewAskSentAt: claimedAt },
+  });
+  if (claimed.count !== 1) {
+    return { ok: false, reason: "a review request was just sent to this store, wait a few minutes" };
+  }
   const sent = await sendReviewRequestEmail({ to: c.email, shop: c.shop, token: c.unsubscribeToken }).catch(() => false);
-  if (!sent) return { ok: false, reason: "the email could not be sent" };
-  await db.merchantContact.update({ where: { shop }, data: { reviewAskSentAt: new Date() } });
+  if (!sent) {
+    await db.merchantContact
+      .updateMany({ where: { shop, reviewAskSentAt: claimedAt }, data: { reviewAskSentAt: c.reviewAskSentAt ?? null } })
+      .catch(() => {});
+    return { ok: false, reason: "the email could not be sent" };
+  }
   logAppEvent(shop, "review_request");
   return { ok: true };
 }
