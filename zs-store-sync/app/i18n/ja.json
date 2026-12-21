@@ -985,5 +985,20 @@
   "Product backup every 6 hours, restore any saved version": "6時間ごとに商品をバックアップ、保存済みのどのバージョンにも復元可能",
   "Daily product backup (up to {n} products), restore any saved version": "毎日商品をバックアップ（最大{n}商品）、保存済みのどのバージョンにも復元可能",
   "Daily product backup and one-click restore": "毎日の商品バックアップとワンクリック復元",
-  "Sync, copy and back up": "同期・コピー・バックアップ"
+  "Sync, copy and back up": "同期・コピー・バックアップ",
+  "Title": "タイトル",
+  "Handle": "ハンドル",
+  "Tags": "タグ",
+  "Description": "説明",
+  "SEO title": "SEOタイトル",
+  "SEO description": "SEOディスクリプション",
+  "Theme template": "テーマテンプレート",
+  "Category": "カテゴリ",
+  "Options": "オプション",
+  "Sales channels": "販売チャネル",
+  "Barcode": "バーコード",
+  "Cost": "原価",
+  "Weight": "重量",
+  "First backup": "最初のバックアップ",
+  "This saved copy could not be read. Try another version.": "この保存コピーを読み込めませんでした。別のバージョンをお試しください。"
 }

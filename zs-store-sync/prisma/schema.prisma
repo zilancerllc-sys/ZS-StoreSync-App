@@ -568,6 +568,8 @@ model BackupRestore {
   failed          Int       @default(0)
   skipped         Int       @default(0)
   cancelRequested Boolean   @default(false)
+  // the running machine touches this every item; another takes over only once it is stale
+  heartbeatAt     DateTime?
   logJson         String?   @db.Text
   createdAt       DateTime  @default(now())
   finishedAt      DateTime?

@@ -100,6 +100,12 @@ function mb(bytes) {
   return v < 1 ? "<1 MB" : v < 1024 ? `${v.toFixed(0)} MB` : `${(v / 1024).toFixed(1)} GB`;
 }
 
+// "Small: Price" → keep the variant name, translate the field name
+function fieldLabel(t, field) {
+  const i = field.lastIndexOf(": ");
+  return i < 0 ? t(field) : field.slice(0, i + 2) + t(field.slice(i + 2));
+}
+
 export default function Backups() {
   const { overview, restore, deleted, products, history, q, page } = useLoaderData();
   const t = useT();
@@ -352,7 +358,7 @@ export default function Backups() {
                         <thead><tr><th>{t("Field")}</th><th>{t("Now on the store")}</th><th>{t("After restore")}</th></tr></thead>
                         <tbody>
                           {preview.data.preview.rows.map((r, i) => (
-                            <tr key={i}><td>{t(r.field)}</td><td className="zs-old">{r.before || "—"}</td><td className="zs-new">{r.after || "—"}</td></tr>
+                            <tr key={i}><td>{fieldLabel(t, r.field)}</td><td className="zs-old">{r.before || "—"}</td><td className="zs-new">{r.after || "—"}</td></tr>
                           ))}
                         </tbody>
                       </table>

@@ -42,8 +42,6 @@ export const action = async ({ request }) => {
   await db.appEvent.deleteMany({ where: { shop } });
   // Migration quote requests hold the merchant's notes and the other store's address.
   await db.migrationQuote.deleteMany({ where: { shop } });
-  // Product backups (R2 copies and their index).
-  await deleteAllBackups(shop);
 
   // Jobs where this shop was the SOURCE belong to a different merchant, so the
   // rows stay (that merchant's own migration history). Their logs, however,
@@ -56,6 +54,10 @@ export const action = async ({ request }) => {
   // The early log lines kept in chunks (lib/log-chunks.js) describe the same
   // data, and these jobs aren't deleted, so the cascade never reaches them.
   await db.jobLogChunk.deleteMany({ where: { job: { sourceShop: shop } } });
+
+  // Product backups (R2 copies and their index) last and without waiting: a
+  // big store has many thousands of objects, and Shopify wants a quick 200.
+  deleteAllBackups(shop).catch((err) => console.error("[shop/redact] backup purge failed:", shop, err?.message || err));
 
   return new Response();
 };

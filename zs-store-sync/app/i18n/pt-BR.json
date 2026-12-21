@@ -985,5 +985,20 @@
   "Product backup every 6 hours, restore any saved version": "Backup de produtos a cada 6 horas, restaure qualquer versão salva",
   "Daily product backup (up to {n} products), restore any saved version": "Backup diário de produtos (até {n}), restaure qualquer versão salva",
   "Daily product backup and one-click restore": "Backup diário de produtos e restauração com um clique",
-  "Sync, copy and back up": "Sincronize, copie e faça backup"
+  "Sync, copy and back up": "Sincronize, copie e faça backup",
+  "Title": "Título",
+  "Handle": "Handle",
+  "Tags": "Tags",
+  "Description": "Descrição",
+  "SEO title": "Título de SEO",
+  "SEO description": "Descrição de SEO",
+  "Theme template": "Modelo do tema",
+  "Category": "Categoria",
+  "Options": "Opções",
+  "Sales channels": "Canais de vendas",
+  "Barcode": "Código de barras",
+  "Cost": "Custo",
+  "Weight": "Peso",
+  "First backup": "Primeiro backup",
+  "This saved copy could not be read. Try another version.": "Não foi possível ler esta cópia salva. Tente outra versão."
 }
