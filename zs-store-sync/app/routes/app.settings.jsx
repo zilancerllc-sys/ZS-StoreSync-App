@@ -11,7 +11,7 @@ import {
 } from "../connection.server";
 import { getEmailPreference, setEmailPreference } from "../lifecycle.server";
 import { brandStyles } from "./zs-styles.js";
-import { useT } from "../i18n";
+import { useLocale, useT } from "../i18n";
 import {
   Mail,
   KeyRound,
@@ -124,6 +124,7 @@ const pageStyles = `
 
 export default function Settings() {
   const t = useT();
+  const locale = useLocale();
   const { shop, code: initialCode, emailOptedIn, notifyEmail, pulling } = useLoaderData();
   const revokeFetcher = useFetcher();
   const prefFetcher = useFetcher();
@@ -291,7 +292,10 @@ export default function Settings() {
                           <b>{p.shop}</b>
                           <div className="zs-pull-date">
                             {t("Connected {date}", {
-                              date: new Date(p.connectedAt).toLocaleDateString(),
+                              // fixed locale + time zone: server render and hydration must match
+                              date: new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" }).format(
+                                new Date(p.connectedAt),
+                              ),
                             })}
                           </div>
                         </div>
