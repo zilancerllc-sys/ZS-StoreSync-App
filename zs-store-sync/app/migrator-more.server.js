@@ -30,6 +30,8 @@ import {
   inputKey,
   findTargetMarket,
   marketForZone,
+  splitCountryCodes,
+  zoneMarketSkipReason,
   zoneMethodsToOptions,
   marketToZoneInput,
   optionUndoGid,
@@ -74,7 +76,16 @@ function permissionStop(ctx, err, what) {
 // ── shared lookups ───────────────────────────────────────────────────────────
 const Q_TARGET_VARIANTS_BY_HANDLE = `#graphql
   query MoreTV($handle: String!) {
-    productByHandle: productByIdentifier(identifier: { handle: $handle }) { id variants(first: 250) { nodes { id title sku } } }
+    productByHandle: productByIdentifier(identifier: { handle: $handle }) {
+      id
+      variants(first: 250) { pageInfo { hasNextPage endCursor } nodes { id title sku } }
+    }
+  }`;
+
+// A product can have up to 2048 variants: the rest after the first 250.
+const Q_TARGET_MORE_VARIANTS = `#graphql
+  query MoreTVPage($id: ID!, $cursor: String) {
+    product(id: $id) { variants(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { id title sku } } }
   }`;
 
 const Q_TARGET_VARIANT_SKU = `#graphql
@@ -86,7 +97,14 @@ async function targetProduct(ctx, handle) {
   ctx._tp = ctx._tp || new Map();
   if (!ctx._tp.has(handle)) {
     const d = await gql(ctx.target, Q_TARGET_VARIANTS_BY_HANDLE, { handle });
-    ctx._tp.set(handle, d?.productByHandle || null);
+    const p = d?.productByHandle || null;
+    let conn = p?.variants;
+    for (let pages = 0; p && conn?.pageInfo?.hasNextPage && nodes(conn).length && pages < 20; pages++) {
+      const more = (await gql(ctx.target, Q_TARGET_MORE_VARIANTS, { id: p.id, cursor: conn.pageInfo.endCursor }))?.product?.variants;
+      p.variants.nodes.push(...nodes(more));
+      conn = more;
+    }
+    ctx._tp.set(handle, p);
   }
   return ctx._tp.get(handle);
 }
@@ -97,7 +115,8 @@ async function targetVariantId(ctx, v) {
   if (h) {
     const p = await targetProduct(ctx, h);
     const list = nodes(p?.variants);
-    const hit = list.find((x) => x.title === v.title) || (v.sku && exactSkuHit(list, v.sku));
+    // SKU first: titles can repeat or differ between stores, a SKU is exact
+    const hit = (v.sku && exactSkuHit(list, v.sku)) || list.find((x) => x.title === v.title);
     if (hit) return hit.id;
   }
   if (v?.sku) {
@@ -407,12 +426,39 @@ async function readProfileDetail(admin, id) {
 const Q_PROFILE_ITEMS = `#graphql
   query MoreProfileItems($id: ID!, $cursor: String) {
     deliveryProfile(id: $id) {
-      profileItems(first: 25, after: $cursor) {
+      profileItems(first: 8, after: $cursor) {
         pageInfo { hasNextPage endCursor }
-        nodes { product { handle } variants(first: 100) { nodes { title sku } } }
+        nodes { product { id handle } variants(first: 100) { pageInfo { hasNextPage } nodes { title sku } } }
       }
     }
   }`;
+
+// (8 items × 100 variants keeps the query under Shopify's cost limit.)
+// A profile item lists at most the first 100 of its variants; for a product
+// with more, its variants are read from the product and kept when they are in
+// this profile.
+const Q_PRODUCT_PROFILE_VARIANTS = `#graphql
+  query MoreProductProfileVariants($id: ID!, $cursor: String) {
+    product(id: $id) {
+      variants(first: 250, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { title sku deliveryProfile { id } }
+      }
+    }
+  }`;
+
+async function profileItemVariants(ctx, item, profileId) {
+  if (!item?.variants?.pageInfo?.hasNextPage || !item.product?.id) return nodes(item?.variants);
+  const out = [];
+  let cursor = null;
+  for (let pages = 0; pages < 20; pages++) {
+    const conn = (await gql(ctx.source, Q_PRODUCT_PROFILE_VARIANTS, { id: item.product.id, cursor }))?.product?.variants;
+    for (const v of nodes(conn)) if (v.deliveryProfile?.id === profileId) out.push(v);
+    cursor = conn?.pageInfo?.hasNextPage && nodes(conn).length ? conn.pageInfo.endCursor : null;
+    if (!cursor) break;
+  }
+  return out.length ? out : nodes(item.variants);
+}
 
 const Q_CARRIERS = `#graphql
   query MoreCarriers { carrierServices(first: 50) { nodes { id name formattedName active } } }`;
@@ -464,7 +510,7 @@ async function profileVariantIds(ctx, profileId) {
     const d = await gql(ctx.source, Q_PROFILE_ITEMS, { id: profileId, cursor });
     const conn = d?.deliveryProfile?.profileItems;
     for (const item of nodes(conn)) {
-      for (const v of nodes(item.variants)) {
+      for (const v of await profileItemVariants(ctx, item, profileId)) {
         const id = await targetVariantId(ctx, { ...v, product: item.product });
         if (id) ids.push(id);
         else missing++;
@@ -583,7 +629,7 @@ async function migrateShippingLegacy(ctx) {
     for (const g of groups) {
       if (!g.ids.length) continue;
       // "already there" is per the target group these locations are in
-      const tg = tGroups.find((x) => g.ids.some((id) => x.locationIds.has(id)));
+      let tg = tGroups.find((x) => g.ids.some((id) => x.locationIds.has(id)));
       const have = new Set((tg?.zones || []).map((z) => lc(z.name)));
       const todo = [];
       for (const z of g.zones) {
@@ -616,10 +662,22 @@ async function migrateShippingLegacy(ctx) {
           const fresh = await readProfileDetail(target, tDetail.id);
           const freshGroups = groupsOf(fresh);
           const zoneId = newZoneId(tGroups, freshGroups, { groupId: tg?.groupId || null, locationIds: g.ids, name: z.name });
+          const before = new Set(tGroups.map((x) => x.groupId));
           if (fresh) tGroups = freshGroups;
           ctx.consume(zoneId ? `${zoneId}?profile=${encodeURIComponent(tDetail.id)}` : null);
           onLog(`✓ ${label} › zone ${z.name} (${z.methodDefinitionsToCreate.length} rate(s))`);
-          if (!tg) break; // the new group exists now; next zones go in on a re-run
+          if (!tg) {
+            // the call made a new location group: the next zones go into it
+            tg =
+              (fresh &&
+                freshGroups.find((x) => !before.has(x.groupId) && g.ids.some((id) => x.locationIds.has(id)))) ||
+              null;
+            if (!tg) {
+              const left = todo.length - todo.indexOf(z) - 1;
+              if (left > 0) onLog(`  ⚠ ${label}: ${left} more zone(s) for these locations weren't added — run Shipping again to add them`);
+              break;
+            }
+          }
         } catch (err) {
           counters.failed++;
           onLog(`✕ ${label} › ${z.name} — ${short(err)}`);
@@ -631,8 +689,8 @@ async function migrateShippingLegacy(ctx) {
       // keep product links of an existing custom profile current
       try {
         const { ids } = await profileVariantIds(ctx, p.id);
-        if (ids.length && !ctx.dryRun) {
-          await mutate(ctx, M_PROFILE_UPDATE, { id: tDetail.id, profile: { variantsToAssociate: ids.slice(0, 250) } }, "deliveryProfileUpdate");
+        for (let i = 0; i < ids.length && !ctx.dryRun; i += 250) {
+          await mutate(ctx, M_PROFILE_UPDATE, { id: tDetail.id, profile: { variantsToAssociate: ids.slice(i, i + 250) } }, "deliveryProfileUpdate");
         }
       } catch {
         /* products stay as they are */
@@ -672,7 +730,7 @@ const Q_SHIPPING_MARKETS = `#graphql
     }
   }`;
 
-const RATE_CONDITIONS = `conditions { collections(first: 10) { nodes { handle } } originLocations(first: 10) { nodes { name } } }`;
+const RATE_CONDITIONS = `conditions { collections(first: 10) { pageInfo { hasNextPage } nodes { handle } } originLocations(first: 10) { pageInfo { hasNextPage } nodes { name } } }`;
 const MONEY = `amount currencyCode`;
 const TRANSIT = `transitTimeMinSeconds transitTimeMaxSeconds`;
 
@@ -691,15 +749,15 @@ const Q_MARKET_SHIPPING = `#graphql
               freeDeliveryMinimumValue { ${MONEY} }
               ... on DeliveryFlatRateOptionDefinition {
                 name
-                rateGroups(first: 10) { nodes { ${RATE_CONDITIONS} rate { price { ${MONEY} } ${TRANSIT} } } }
+                rateGroups(first: 10) { pageInfo { hasNextPage } nodes { ${RATE_CONDITIONS} rate { price { ${MONEY} } ${TRANSIT} } } }
               }
               ... on DeliveryValueBasedOptionDefinition {
                 name
-                rateGroups(first: 5) { nodes { ${RATE_CONDITIONS} rates(first: 10) { nodes { minValue { ${MONEY} } maxValue { ${MONEY} } price { ${MONEY} } ${TRANSIT} } } } }
+                rateGroups(first: 5) { pageInfo { hasNextPage } nodes { ${RATE_CONDITIONS} rates(first: 10) { pageInfo { hasNextPage } nodes { minValue { ${MONEY} } maxValue { ${MONEY} } price { ${MONEY} } ${TRANSIT} } } } }
               }
               ... on DeliveryWeightBasedOptionDefinition {
                 name
-                rateGroups(first: 1) { nodes { ${RATE_CONDITIONS} rates(first: 20) { nodes { minWeight { unit value } maxWeight { unit value } price { ${MONEY} } ${TRANSIT} } } } }
+                rateGroups(first: 1) { pageInfo { hasNextPage } nodes { ${RATE_CONDITIONS} rates(first: 20) { pageInfo { hasNextPage } nodes { minWeight { unit value } maxWeight { unit value } price { ${MONEY} } ${TRANSIT} } } } }
               }
               ... on DeliveryCarrierCalculatedOptionDefinition {
                 rateGroups(first: 1) { nodes {
@@ -890,8 +948,11 @@ const MANUAL_NOTE = "  Local delivery areas, packages and shipping label setting
 async function migrateShippingMarkets(ctx, { src, tgt }) {
   const { source, target, onLog, counters } = ctx;
   const currency = tgt.currency || src.currency;
+  // only amounts in the source store's own currency move to this store's;
+  // an option priced in a market's local currency keeps that currency
+  const sourceCurrency = src.currency || undefined;
   if (src.currency && tgt.currency && src.currency !== tgt.currency) {
-    onLog(`⚠ The source store sells in ${src.currency} and this store in ${tgt.currency}: rate amounts are copied as the same numbers in ${tgt.currency}. Check them after the run.`);
+    onLog(`⚠ The source store sells in ${src.currency} and this store in ${tgt.currency}: rates in ${src.currency} are copied as the same numbers in ${tgt.currency} (rates in a market's own currency keep it). Check them after the run.`);
   }
   const carriers = await targetCarriers(ctx);
 
@@ -927,7 +988,7 @@ async function migrateShippingMarkets(ctx, { src, tgt }) {
       const collections = await collectionMap(ctx, options);
       const inputs = [];
       for (const opt of options) {
-        const built = optionCreateInput(opt, { collections, locations, carriers, currency });
+        const built = optionCreateInput(opt, { collections, locations, carriers, currency, sourceCurrency });
         if (built.input) {
           for (const s of built.skipped || []) onLog(`  ⚠ Market ${m.name} › ${optionName(opt)}: ${s} — not copied`);
           inputs.push(built.input);
@@ -958,19 +1019,29 @@ async function migrateShippingMarkets(ctx, { src, tgt }) {
       return;
     }
     const sp = await readProfileDetail(source, general.id);
+    // a country in more than one zone is split by provinces/states
+    const splitCountries = splitCountryCodes(
+      (sp?.profileLocationGroups || []).flatMap((g) => nodes(g.locationGroupZones).map((z) => z.zone)),
+    );
     for (const g of sp?.profileLocationGroups || []) {
       for (const z of nodes(g.locationGroupZones)) {
         if (ctx.stopOnQuota()) {
           onLog("Quota reached — stopping shipping.");
           return;
         }
-        const tm = marketForZone(z.zone, tMarkets);
+        const partial = zoneMarketSkipReason(z.zone, { splitCountries });
+        if (partial) {
+          counters.skipped++;
+          onLog(`↪︎ Skipped zone ${z.zone.name} — ${partial}`);
+          continue;
+        }
+        const tm = marketForZone(z.zone, tMarkets, { splitCountries });
         if (!tm) {
           counters.skipped++;
           onLog(`↪︎ Skipped zone ${z.zone.name} — no market here has exactly its countries; copy Markets first or add the rates in Settings › Markets`);
           continue;
         }
-        const { options, skipped } = zoneMethodsToOptions(nodes(z.methodDefinitions), { carriers, currency });
+        const { options, skipped } = zoneMethodsToOptions(nodes(z.methodDefinitions), { carriers, currency, sourceCurrency });
         for (const s of skipped) onLog(`  ⚠ Zone ${z.zone.name} › rate ${s} — not copied`);
         if (options.length) await addMarketOptions(ctx, tm, options, { label: `Market ${tm.name}` });
       }
@@ -1012,6 +1083,12 @@ async function migrateShippingMarkets(ctx, { src, tgt }) {
       continue;
     }
     if (!shipping || !shipping.isEnabled) continue;
+    // a profile zone holds amounts in this store's currency only
+    for (const opt of nodes(shipping.optionDefinitions)) {
+      if (opt.currency && currency && opt.currency !== currency && opt.currency !== sourceCurrency) {
+        onLog(`  ⚠ Market ${m.name} › ${optionName(opt)}: priced in ${opt.currency}; a shipping profile zone takes ${currency}, so the amounts are copied as the same numbers in ${currency} — check them after the run`);
+      }
+    }
     const built = marketToZoneInput(m, nodes(shipping.optionDefinitions), { carriers, currency });
     for (const s of built.skipped) onLog(`  ⚠ Market ${m.name} › ${s} — not copied`);
     if (built.skip) {
@@ -1258,10 +1335,24 @@ const Q_MARKET_DETAIL = `#graphql
       webPresences(first: 10) {
         nodes { id subfolderSuffix domain { host } defaultLocale { locale } alternateLocales { locale } }
       }
-      catalogs(first: 5) { nodes { ${CATALOG_FIELDS} } }
+      catalogs(first: 5) { pageInfo { hasNextPage endCursor } nodes { ${CATALOG_FIELDS} } }
       ${MF}
     }
   }`;
+
+const Q_MARKET_CATALOGS = `#graphql
+  query MoreMarketCatalogs($id: ID!, $cursor: String) {
+    market(id: $id) { catalogs(first: 25, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { ${CATALOG_FIELDS} } } }
+  }`;
+
+// A market's catalogs past the first 5 the detail query reads.
+async function sourceMarketDetail(ctx, id) {
+  const sm = (await gql(ctx.source, Q_MARKET_DETAIL, { id }))?.market;
+  if (sm?.catalogs?.pageInfo?.hasNextPage) {
+    sm.catalogs = { nodes: await pageNodes(ctx.source, Q_MARKET_CATALOGS, { id }, (d) => d?.market?.catalogs, sm.catalogs) };
+  }
+  return sm;
+}
 
 const Q_WEB_PRESENCES = `#graphql
   query MoreWebPresences($cursor: String) {
@@ -1291,8 +1382,8 @@ const M_MARKET_CREATE = `#graphql
   }`;
 
 const Q_MARKET_CATALOG_TITLES = `#graphql
-  query MoreMarketCatalogTitles($id: ID!) {
-    market(id: $id) { catalogs(first: 50) { nodes { title } } }
+  query MoreMarketCatalogTitles($id: ID!, $cursor: String) {
+    market(id: $id) { catalogs(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { title } } }
   }`;
 
 // A market that is already here (or the home market) still gets the source
@@ -1300,11 +1391,11 @@ const Q_MARKET_CATALOG_TITLES = `#graphql
 async function fillMarketCatalogs(ctx, sourceMarket, targetMarket) {
   if (!targetMarket?.id) return;
   try {
-    const sm = (await gql(ctx.source, Q_MARKET_DETAIL, { id: sourceMarket.id }))?.market;
+    const sm = await sourceMarketDetail(ctx, sourceMarket.id);
     const cats = nodes(sm?.catalogs);
     if (!cats.length) return;
-    const tm = (await gql(ctx.target, Q_MARKET_CATALOG_TITLES, { id: targetMarket.id }))?.market;
-    const have = new Set(nodes(tm?.catalogs).map((c) => String(c.title).toLowerCase()));
+    const tCats = await pageNodes(ctx.target, Q_MARKET_CATALOG_TITLES, { id: targetMarket.id }, (d) => d?.market?.catalogs);
+    const have = new Set(tCats.map((c) => String(c.title).toLowerCase()));
     const label = targetMarket.name || sourceMarket.name;
     for (const cat of cats) {
       if (have.has(String(cat.title).toLowerCase())) continue;
@@ -1365,7 +1456,7 @@ export async function migrateMarkets(ctx) {
     }
     let sm;
     try {
-      sm = (await gql(source, Q_MARKET_DETAIL, { id: m.id }))?.market;
+      sm = await sourceMarketDetail(ctx, m.id);
     } catch (err) {
       counters.failed++;
       onLog(`✕ ${m.name} — couldn't read it: ${short(err)}`);
@@ -1460,24 +1551,55 @@ const Q_COMPANY_DETAIL = `#graphql
       id name note externalId customerSince
       mainContact { customer { defaultEmailAddress { emailAddress } } }
       ${MF}
-      locations(first: 50) {
+    }
+  }`;
+
+// A company's locations and contacts are read page by page (small pages keep
+// each query under Shopify's cost limit); metafields past the first 10 are
+// paged by metafieldsInput, catalogs and role assignments below.
+const Q_COMPANY_LOCATIONS = `#graphql
+  query MoreCompanyLocations($id: ID!, $cursor: String) {
+    company(id: $id) {
+      locations(first: 10, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
         nodes {
           id name phone locale note externalId
           shippingAddress { ${ADDRESS} }
           billingAddress { ${ADDRESS} }
           taxSettings { taxExempt taxExemptions taxRegistrationId }
           buyerExperienceConfiguration { checkoutToDraft editableShippingAddress paymentTermsTemplate { name } }
-          catalogs(first: 5) { nodes { ${CATALOG_FIELDS} } }
-          ${MF}
+          catalogs(first: 5) { pageInfo { hasNextPage endCursor } nodes { ${CATALOG_FIELDS} } }
+          metafields(first: 10) { pageInfo { hasNextPage endCursor } edges { node { namespace key type value } } }
         }
       }
-      contacts(first: 50) {
+    }
+  }`;
+
+const Q_LOCATION_CATALOGS = `#graphql
+  query MoreCompanyLocationCatalogs($id: ID!, $cursor: String) {
+    companyLocation(id: $id) {
+      catalogs(first: 25, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { ${CATALOG_FIELDS} } }
+    }
+  }`;
+
+const Q_COMPANY_CONTACTS = `#graphql
+  query MoreCompanyContacts($id: ID!, $cursor: String) {
+    company(id: $id) {
+      contacts(first: 5, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
         nodes {
-          title
+          id title
           customer { defaultEmailAddress { emailAddress } }
-          roleAssignments(first: 50) { nodes { role { name } companyLocation { name } } }
+          roleAssignments(first: 50) { pageInfo { hasNextPage endCursor } nodes { role { name } companyLocation { name } } }
         }
       }
+    }
+  }`;
+
+const Q_CONTACT_ROLES = `#graphql
+  query MoreCompanyContactRoles($id: ID!, $cursor: String) {
+    companyContact(id: $id) {
+      roleAssignments(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { role { name } companyLocation { name } } }
     }
   }`;
 
@@ -1485,9 +1607,79 @@ const Q_TARGET_COMPANY_PARTS = `#graphql
   query MoreCompanyParts($id: ID!) {
     company(id: $id) {
       contactRoles(first: 10) { nodes { id name } }
-      locations(first: 50) { nodes { id name } }
     }
   }`;
+
+const Q_TARGET_COMPANY_LOCATIONS = `#graphql
+  query MoreTargetCompanyLocations($id: ID!, $cursor: String) {
+    company(id: $id) { locations(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { id name } } }
+  }`;
+
+const Q_TARGET_COMPANY_CONTACTS = `#graphql
+  query MoreTargetCompanyContacts($id: ID!, $cursor: String) {
+    company(id: $id) {
+      contacts(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { customer { defaultEmailAddress { emailAddress } } } }
+    }
+  }`;
+
+// Every node of a nested connection, page by page. `pick` finds the
+// connection in a response; `start` is a connection already read (its nodes
+// are kept and paging goes on after it).
+async function pageNodes(admin, query, variables, pick, start = null) {
+  const out = start ? [...nodes(start)] : [];
+  let cursor = start ? (start.pageInfo?.hasNextPage && nodes(start).length ? start.pageInfo.endCursor : null) : undefined;
+  for (let pages = 0; cursor !== null && pages < 200; pages++) {
+    const conn = pick(await gql(admin, query, { ...variables, cursor: cursor || null }));
+    out.push(...nodes(conn));
+    cursor = conn?.pageInfo?.hasNextPage && nodes(conn).length ? conn.pageInfo.endCursor : null;
+  }
+  return out;
+}
+
+// Source company → { locations, contacts }, every page of each.
+async function sourceCompanyParts(ctx, companyId) {
+  const locations = await pageNodes(ctx.source, Q_COMPANY_LOCATIONS, { id: companyId }, (d) => d?.company?.locations);
+  for (const l of locations) {
+    if (l.catalogs?.pageInfo?.hasNextPage) {
+      l.catalogs = { nodes: await pageNodes(ctx.source, Q_LOCATION_CATALOGS, { id: l.id }, (d) => d?.companyLocation?.catalogs, l.catalogs) };
+    }
+  }
+  const contacts = await pageNodes(ctx.source, Q_COMPANY_CONTACTS, { id: companyId }, (d) => d?.company?.contacts);
+  for (const ct of contacts) {
+    if (ct.roleAssignments?.pageInfo?.hasNextPage) {
+      ct.roleAssignments = {
+        nodes: await pageNodes(ctx.source, Q_CONTACT_ROLES, { id: ct.id }, (d) => d?.companyContact?.roleAssignments, ct.roleAssignments),
+      };
+    }
+  }
+  return { locations, contacts };
+}
+
+// A company that is already here is left as it is; what the source has and
+// this one lacks (locations by name, contacts by email) is listed so it isn't
+// missed silently.
+async function reportExistingCompanyGaps(ctx, c, targetCompanyId) {
+  try {
+    const { locations, contacts } = await sourceCompanyParts(ctx, c.id);
+    const tLocs = await pageNodes(ctx.target, Q_TARGET_COMPANY_LOCATIONS, { id: targetCompanyId }, (d) => d?.company?.locations);
+    const tContacts = await pageNodes(ctx.target, Q_TARGET_COMPANY_CONTACTS, { id: targetCompanyId }, (d) => d?.company?.contacts);
+    const haveLoc = new Set(tLocs.map((l) => lc(l.name)));
+    const haveEmail = new Set(tContacts.map((x) => lc(x.customer?.defaultEmailAddress?.emailAddress)).filter(Boolean));
+    const missingLocs = locations.filter((l) => !haveLoc.has(lc(l.name))).map((l) => l.name);
+    const missingContacts = contacts.filter((x) => {
+      const e = lc(x.customer?.defaultEmailAddress?.emailAddress);
+      return e && !haveEmail.has(e);
+    }).length;
+    if (missingLocs.length) {
+      ctx.onLog(`  ⚠ ${c.name}: ${missingLocs.length} location(s) not on this store's company (${missingLocs.slice(0, 5).join(", ")}${missingLocs.length > 5 ? ", …" : ""}) — add them in Customers › Companies`);
+    }
+    if (missingContacts) {
+      ctx.onLog(`  ⚠ ${c.name}: ${missingContacts} contact(s) not on this store's company — add them in Customers › Companies`);
+    }
+  } catch (err) {
+    ctx.onLog(`  ⚠ ${c.name}: its locations and contacts weren't compared — ${short(err)}`);
+  }
+}
 
 const Q_PAYMENT_TERMS = `#graphql
   query MoreTerms { paymentTermsTemplates { id name } }`;
@@ -1580,9 +1772,11 @@ export async function migrateB2B(ctx) {
       onLog("Quota reached — stopping B2B.");
       break;
     }
-    if (findExistingCompany(c, tCompanies)) {
+    const existingCompany = findExistingCompany(c, tCompanies);
+    if (existingCompany) {
       counters.skipped++;
       onLog(`↪︎ Exists: ${c.name}`);
+      if (existingCompany.id) await reportExistingCompanyGaps(ctx, c, existingCompany.id);
       continue;
     }
     if (!ctx.canCreate()) {
@@ -1590,14 +1784,17 @@ export async function migrateB2B(ctx) {
       continue;
     }
     let sc;
+    let locs;
+    let contacts;
     try {
       sc = (await gql(source, Q_COMPANY_DETAIL, { id: c.id }))?.company;
+      if (!sc) throw new Error("not found");
+      ({ locations: locs, contacts } = await sourceCompanyParts(ctx, c.id));
     } catch (err) {
       counters.failed++;
       onLog(`✕ ${c.name} — couldn't read it: ${short(err)}`);
       continue;
     }
-    const locs = nodes(sc.locations);
     try {
       const input = { company: companyInput(sc) };
       if (locs[0]) input.companyLocation = companyLocationInput(locs[0], { termsByName });
@@ -1615,7 +1812,9 @@ export async function migrateB2B(ctx) {
 
       const parts = (await gql(target, Q_TARGET_COMPANY_PARTS, { id: companyId }))?.company;
       const roles = nodes(parts?.contactRoles);
-      const tLocs = new Map(nodes(parts?.locations).map((l) => [lc(l.name), l.id]));
+      const tLocs = new Map(
+        (await pageNodes(target, Q_TARGET_COMPANY_LOCATIONS, { id: companyId }, (d) => d?.company?.locations)).map((l) => [lc(l.name), l.id]),
+      );
       for (const l of locs.slice(1)) {
         const r = await mutate(ctx, M_COMPANY_LOCATION_CREATE, { companyId, input: companyLocationInput(l, { termsByName }) }, "companyLocationCreate");
         if (r.errs.length) onLog(`  ⚠ ${c.name} › ${l.name} — ${errText(r.errs)}`);
@@ -1631,7 +1830,7 @@ export async function migrateB2B(ctx) {
       const mainEmail = lc(sc.mainContact?.customer?.defaultEmailAddress?.emailAddress);
       let linked = 0;
       let missing = 0;
-      for (const ct of nodes(sc.contacts)) {
+      for (const ct of contacts) {
         const email = ct.customer?.defaultEmailAddress?.emailAddress;
         if (!email) continue;
         const found = await gql(target, Q_CUSTOMER_BY_EMAIL, { q: `email:${qv(email)}` });
