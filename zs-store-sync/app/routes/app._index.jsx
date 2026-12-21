@@ -10,7 +10,7 @@ import { recordFeedback, requestSetupHelp } from "../feedback.server";
 import { listConnections, listPullingStores } from "../connection.server";
 import { brandStyles } from "./zs-styles.js";
 import { RECOMMENDED_APPS } from "../recommended-apps";
-import { useT } from "../i18n";
+import { useT, useLocale } from "../i18n";
 import MigrationQuoteCard from "../components/MigrationQuoteCard";
 import { isNoEmail } from "../lib/no-email.js";
 import { reviewPromptDue, reviewPromptCode, PROMPT_GAP_DAYS } from "../lib/review-ask.js";
@@ -35,8 +35,11 @@ export const loader = async ({ request }) => {
   // jobs left "running" by a server restart are marked failed
   await failStaleJobs(shop);
 
+  // Only real runs count on the dashboard: previews (dryrun), undo and restore
+  // jobs share the table but copied nothing into this store.
+  const RUN_MODES = { in: ["migrate", "sync"] };
   const dbJobs = await db.migrationJob.findMany({
-    where: { shop },
+    where: { shop, mode: RUN_MODES },
     orderBy: { createdAt: "desc" },
     take: 6,
   });
@@ -67,7 +70,7 @@ export const loader = async ({ request }) => {
   const monthlyPct = topType ? Math.min(Math.round(topType.ratio * 100), 100) : 0;
 
   const totalMigrated = await db.migrationJob.aggregate({
-    where: { shop },
+    where: { shop, mode: RUN_MODES },
     _sum: { createdCount: true },
   });
 
@@ -123,12 +126,11 @@ export const loader = async ({ request }) => {
     needsSetup: readyConnections === 0 && pullingStores.length === 0,
     sourceFor: pullingStores,
     stats: {
-      totalJobs: await db.migrationJob.count({ where: { shop } }),
+      totalJobs: await db.migrationJob.count({ where: { shop, mode: RUN_MODES } }),
       itemsMigrated: totalMigrated._sum.createdCount || 0,
       monthlyUsed,
-      lastRun: jobs[0]?.createdAt
-        ? new Date(jobs[0].createdAt).toLocaleDateString()
-        : "—",
+      // Formatted in the page with the app's locale (see fmtDate there).
+      lastRun: jobs[0]?.createdAt ? new Date(jobs[0].createdAt).toISOString() : null,
     },
     plan: {
       current: usage.plan,
@@ -298,6 +300,10 @@ const pageStyles = `
   .zs-badge-run::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--zs-clay);}
   .zs-badge-fail{background:#fbeaea;color:#9a3412;font-size:11px;font-weight:600;padding:4px 11px;border-radius:20px;display:inline-flex;align-items:center;gap:6px;}
   .zs-badge-fail::before{content:"";width:6px;height:6px;border-radius:50%;background:#9a3412;}
+  .zs-badge-warn{background:#fdf3d8;color:#8a5a00;font-size:11px;font-weight:600;padding:4px 11px;border-radius:20px;display:inline-flex;align-items:center;gap:6px;}
+  .zs-badge-warn::before{content:"";width:6px;height:6px;border-radius:50%;background:#c58a00;}
+  .zs-badge-stop{background:#eee;color:#555;font-size:11px;font-weight:600;padding:4px 11px;border-radius:20px;display:inline-flex;align-items:center;gap:6px;}
+  .zs-badge-stop::before{content:"";width:6px;height:6px;border-radius:50%;background:#888;}
   .zs-plan-card{background:var(--zs-dark);border-radius:var(--zs-r-lg);padding:1.75rem;position:relative;overflow:hidden;box-shadow:var(--zs-shadow-md);}
   .zs-plan-card::before{content:"";position:absolute;inset:0;background:radial-gradient(circle at 100% 0%,rgba(186,191,148,.28) 0%,transparent 55%);pointer-events:none;}
   .zs-plan-inner{position:relative;z-index:1;}
@@ -734,8 +740,18 @@ const TYPE_LABEL = {
   orders: "Orders", customers: "Customers", inventory: "Stock levels", translations: "Translations", giftCards: "Gift cards", policies: "Store policies", theme: "Theme", locations: "Locations", shipping: "Shipping", markets: "Markets", b2b: "B2B companies", sellingPlans: "Selling plans",
 };
 
+// Recent-run badges: the same status words as the History page.
+const RECENT_BADGE = {
+  running: { cls: "zs-badge-run", label: "Running" },
+  completed: { cls: "zs-badge-done", label: "Completed" },
+  partial: { cls: "zs-badge-warn", label: "Partial" },
+  failed: { cls: "zs-badge-fail", label: "Failed" },
+  stopped: { cls: "zs-badge-stop", label: "Stopped" },
+};
+
 export default function Index() {
   const t = useT();
+  const locale = useLocale();
   const { stats, plan, jobs, needsSetup, reviewAsk, reviewPrompt, sourceFor, setupHelpAt } = useLoaderData();
   // "Set it up for me, free" (lib/setup-help.js): pressed, or pressed in the last day.
   const setupHelpFetcher = useFetcher();
@@ -814,11 +830,17 @@ export default function Index() {
     }
   };
 
+  // Same text on the server render and in the browser: the app's locale, not
+  // the browser's, and a fixed time zone for dates (a mismatch breaks hydration).
+  const fmtNum = (n) => new Intl.NumberFormat(locale).format(Number(n) || 0);
+  const fmtDate = (d) =>
+    d ? new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" }).format(new Date(d)) : "—";
+
   const statCards = [
-    { icon: <ArrowLeftRight size={18} />, cls: "clay", label: t("Total Migrations"), value: stats.totalJobs },
-    { icon: <Boxes size={18} />, cls: "camel", label: t("Items Migrated"), value: Number(stats.itemsMigrated).toLocaleString() },
-    { icon: <Zap size={18} />, cls: "sage", label: t("Items copied this month"), value: Number(stats.monthlyUsed).toLocaleString() },
-    { icon: <ShieldCheck size={18} />, cls: "cream", label: t("Last Run"), value: stats.lastRun },
+    { icon: <ArrowLeftRight size={18} />, cls: "clay", label: t("Total Migrations"), value: fmtNum(stats.totalJobs) },
+    { icon: <Boxes size={18} />, cls: "camel", label: t("Items Migrated"), value: fmtNum(stats.itemsMigrated) },
+    { icon: <Zap size={18} />, cls: "sage", label: t("Items copied this month"), value: fmtNum(stats.monthlyUsed) },
+    { icon: <ShieldCheck size={18} />, cls: "cream", label: t("Last Run"), value: fmtDate(stats.lastRun) },
   ];
 
   const dataTypes = [
@@ -853,7 +875,7 @@ export default function Index() {
     plan.topType
       ? {
           label: t("Closest to its limit: {type}", { type: t(TYPE_LABEL[plan.topType.type] || plan.topType.type) }),
-          value: `${plan.topType.used.toLocaleString()} / ${plan.topType.limit.toLocaleString()}`,
+          value: `${fmtNum(plan.topType.used)} / ${fmtNum(plan.topType.limit)}`,
           pct: plan.monthlyPct,
         }
       : { label: t("Items copied this month"), value: "0", pct: 0 },
@@ -1024,22 +1046,8 @@ export default function Index() {
                           <div className="zs-recent-sub">{j.summary}</div>
                         </div>
                       </div>
-                      <span
-                        className={
-                          j.status === "running"
-                            ? "zs-badge-run"
-                            : j.status === "failed"
-                              ? "zs-badge-fail"
-                              : "zs-badge-done"
-                        }
-                      >
-                        {j.status === "running"
-                          ? t("Running")
-                          : j.status === "failed"
-                            ? t("Failed")
-                            : j.status === "partial"
-                              ? t("Partial")
-                              : t("Done")}
+                      <span className={RECENT_BADGE[j.status]?.cls || "zs-badge-run"}>
+                        {t(RECENT_BADGE[j.status]?.label || j.status)}
                       </span>
                     </div>
                   ))

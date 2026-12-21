@@ -73,8 +73,11 @@ function ProductPicker({ sourceShop, input }) {
   const search = useFetcher();
   const [q, setQ] = useState("");
   const [picked, setPicked] = useState([]);
-  const find = () =>
+  // No source store picked yet: nothing to search (the loader has nothing to read).
+  const find = () => {
+    if (!sourceShop || search.state !== "idle") return;
     search.load(`/app/source-products?source=${encodeURIComponent(sourceShop)}&q=${encodeURIComponent(q)}`);
+  };
   const toggle = (p) =>
     setPicked((list) =>
       list.some((x) => x.id === p.id) ? list.filter((x) => x.id !== p.id) : [...list, p].slice(0, 50),
@@ -125,7 +128,10 @@ function ProductPicker({ sourceShop, input }) {
           ))}
         </div>
       )}
-      {search.data && results.length === 0 && (
+      {search.data?.error && (
+        <p role="alert" style={{ margin: "8px 0 0", fontSize: 12.5, color: "#b42318" }}>{t(search.data.error)}</p>
+      )}
+      {search.data && !search.data.error && results.length === 0 && (
         <p style={{ margin: "8px 0 0", fontSize: 12.5, color: "#8a7d70" }}>{t("No products found.")}</p>
       )}
     </div>
@@ -176,7 +182,8 @@ export function ProductFilterFields({ sourceShop }) {
           </select>
         </label>
       </div>
-      <ProductPicker sourceShop={sourceShop} input={input} />
+      {/* Keyed by source store: products picked from store A must never be sent with a run from store B. */}
+      <ProductPicker key={sourceShop || ""} sourceShop={sourceShop} input={input} />
     </details>
   );
 }

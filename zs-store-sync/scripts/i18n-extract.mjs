@@ -24,6 +24,7 @@ const SOURCES = [
   "app/lib/affiliate.server.js",
   "app/lib/manual-steps.js",
   "app/routes/webhooks.app.uninstalled.jsx",
+  "app/jobs.server.js", // job errors (e.g. failStaleJobs) shown on History / Migrate / Sync
 ];
 
 function files(p) {
@@ -39,7 +40,8 @@ const unescape = (s) => s.replace(/\\(["'\\])/g, "$1");
 const keys = new Set();
 
 for (const file of [...new Set(SOURCES.flatMap(files))]) {
-  const src = fs.readFileSync(file, "utf8");
+  // Join "a " +\n "b" string concatenations so a message split over lines is one key.
+  const src = fs.readFileSync(file, "utf8").replace(/"\s*\+\s*\r?\n\s*"/g, "");
 
   for (const m of src.matchAll(/\bt\(\s*"((?:[^"\\]|\\.)*)"/g)) keys.add(unescape(m[1]));
 

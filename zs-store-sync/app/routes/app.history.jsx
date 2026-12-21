@@ -13,6 +13,7 @@ import { restorableCounts, startRestoreJob } from "../backup.server";
 import { Download } from "lucide-react";
 import { StopRunButton } from "../components/StopRunButton";
 import { downloadFile } from "../lib/download";
+import { tStatus } from "../lib/status-text.js";
 import {
   ArrowLeftRight, ChevronDown, CheckCircle2, AlertCircle, Clock, XCircle,
 } from "lucide-react";
@@ -243,6 +244,35 @@ function UndoneBadge({ undone, t }) {
 
 const MODE_LABEL = { migrate: "Migration", sync: "Sync", undo: "Undo", dryrun: "Dry run", restore: "Restore" };
 
+// Download a run's CSV report: busy while it downloads, a toast if it fails
+// (a rejected promise used to vanish silently).
+// eslint-disable-next-line react/prop-types
+function ReportButton({ jobId }) {
+  const t = useT();
+  const [busy, setBusy] = useState(false);
+  const download = () => {
+    if (busy) return;
+    setBusy(true);
+    downloadFile(`/app/job-report.csv?id=${encodeURIComponent(jobId)}`, "zs-storesync-report.csv")
+      .catch((e) =>
+        window.shopify?.toast?.show?.(e?.message ? t(e.message) : t("Download failed. Try again."), { isError: true }),
+      )
+      .finally(() => setBusy(false));
+  };
+  return (
+    <button
+      type="button"
+      className="zs-btn zs-btn-ghost"
+      style={{ marginBottom: 12 }}
+      disabled={busy}
+      aria-busy={busy}
+      onClick={download}
+    >
+      <Download size={14} /> {busy ? t("Downloading…") : t("Download report (CSV)")}
+    </button>
+  );
+}
+
 export default function History() {
   const t = useT();
   const locale = useLocale();
@@ -267,12 +297,27 @@ export default function History() {
       timeZone: "UTC",
     }).format(new Date(d))} UTC`;
 
-  // Logs are fetched per job the first time its row is expanded, then cached
-  // for the rest of the visit. /app/jobs/:id is already scoped to the
-  // authenticated shop, so this cannot reach another merchant's job.
+  // Logs are fetched per job when its row is expanded and cached for the visit,
+  // together with the job status they were fetched at. A running job's log is
+  // fetched again on every revalidation, and a cached log whose job has since
+  // changed status is fetched again, so an open row never shows a frozen log.
+  // /app/jobs/:id is already scoped to the authenticated shop, so this cannot
+  // reach another merchant's job.
   const logFetcher = useFetcher();
   const [logsById, setLogsById] = useState({});
   const requestedRef = useRef(null);
+  const fetchedStatusRef = useRef({});
+
+  const statusOf = (id) => jobs.find((x) => x.id === id)?.status;
+  const loadLog = (id) => {
+    requestedRef.current = id;
+    fetchedStatusRef.current[id] = statusOf(id);
+    logFetcher.load(`/app/jobs/${id}`);
+  };
+  const isStale = (id) =>
+    logsById[id] === undefined ||
+    statusOf(id) === "running" ||
+    fetchedStatusRef.current[id] !== statusOf(id);
 
   const toggle = (id) => {
     const next = open === id ? null : id;
@@ -281,22 +326,27 @@ export default function History() {
     // still loading must still fetch, otherwise that row shows "Loading log…"
     // forever. React Router replaces the in-flight request, and the effect
     // below files each response under its own job id.
-    if (next && logsById[next] === undefined) {
-      requestedRef.current = next;
-      logFetcher.load(`/app/jobs/${next}`);
-    }
+    if (next && isStale(next)) loadLog(next);
   };
+
+  // The page revalidates every few seconds while a job runs: refresh the open
+  // row's log with it (and once more when its status changes, e.g. finishes).
+  useEffect(() => {
+    if (!open || logFetcher.state !== "idle") return;
+    if (fetchedStatusRef.current[open] === undefined) return; // first load is toggle's
+    if (isStale(open)) loadLog(open);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobs]);
 
   useEffect(() => {
     if (logFetcher.state !== "idle") return;
     const job = logFetcher.data?.job;
     const id = job?.id ?? requestedRef.current;
     if (!id) return;
-    // job is undefined when the request failed (404, network). Cache an empty
-    // log rather than leaving the row stuck on "Loading log…".
-    setLogsById((prev) =>
-      prev[id] === undefined ? { ...prev, [id]: job?.logs || [] } : prev,
-    );
+    // job is undefined when the request failed (404, network): keep the log
+    // already shown, or an empty one rather than leaving the row stuck on
+    // "Loading log…".
+    setLogsById((prev) => ({ ...prev, [id]: job?.logs || prev[id] || [] }));
   }, [logFetcher.state, logFetcher.data]);
 
   return (
@@ -420,20 +470,11 @@ export default function History() {
                       )}
                       {j.error && (
                         <div style={{ color: "#9a3412", fontSize: 13, marginBottom: 12 }}>
-                          {t("Error: {message}", { message: j.error })}
+                          {t("Error: {message}", { message: tStatus(t, j.error) })}
                         </div>
                       )}
                       {j.status === "running" && <StopRunButton jobId={j.id} />}
-                      {j.status !== "running" && (
-                        <button
-                          type="button"
-                          className="zs-btn zs-btn-ghost"
-                          style={{ marginBottom: 12 }}
-                          onClick={() => downloadFile(`/app/job-report.csv?id=${j.id}`, "zs-storesync-report.csv")}
-                        >
-                          <Download size={14} /> {t("Download report (CSV)")}
-                        </button>
-                      )}
+                      {j.status !== "running" && <ReportButton jobId={j.id} />}
                       {j.undoable > 0 && <UndoRunButton jobId={j.id} count={j.undoable} />}
                       {j.restorable > 0 && <RestoreRunButton jobId={j.id} count={j.restorable} />}
                       {logsById[j.id] === undefined ? (

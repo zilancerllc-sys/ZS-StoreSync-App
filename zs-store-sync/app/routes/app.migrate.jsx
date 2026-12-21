@@ -25,6 +25,7 @@ import {
 import { startMigrationJob, getActiveJob } from "../jobs.server";
 import { brandStyles } from "./zs-styles.js";
 import { useT } from "../i18n";
+import { tStatus } from "../lib/status-text.js";
 import { ProductFilterFields, NewTypeNotes } from "../components/ProductFilterFields";
 import { Languages, Warehouse, Gift, ScrollText, MapPin, Truck, Globe, Building2, Repeat, ListChecks } from "lucide-react";
 import { StopRunButton } from "../components/StopRunButton";
@@ -244,6 +245,7 @@ export const action = async ({ request }) => {
         ok: false,
         error: "Your plan doesn't include: {types}. Upgrade to continue.",
         errorVars: { types: blocked.join(", ") },
+        errorTypes: blocked, // type keys: the page shows them as translated labels
       };
     }
 
@@ -273,6 +275,7 @@ export const action = async ({ request }) => {
         ok: false,
         error: "Monthly limit reached for: {types}. Upgrade your plan for more.",
         errorVars: { types: exhaustedTypes.join(", ") },
+        errorTypes: exhaustedTypes,
       };
     }
 
@@ -915,7 +918,7 @@ export default function Migrate() {
                 <input type="hidden" name="intent" value="migrate" />
                 <input type="hidden" name="sourceShop" value={selectedSource} />
                 <input type="hidden" name="types" value={picked.join(",")} />
-                {picked.includes("products") && <ProductFilterFields sourceShop={selectedSource} />}
+                {picked.includes("products") && <ProductFilterFields key={selectedSource || ""} sourceShop={selectedSource} />}
                 <NewTypeNotes picked={picked} />
                 <p style={{ margin: "8px 0", fontSize: 12.5, color: "#8a7d70" }}>
                   <ListChecks size={13} style={{ verticalAlign: "-2px" }} />{" "}
@@ -942,7 +945,12 @@ export default function Migrate() {
 
               {result?.error && (
                 <div className="zs-banner err">
-                  <AlertCircle size={16} /> {t(result.error, result.errorVars)}
+                  <AlertCircle size={16} /> {t(
+                    result.error,
+                    result.errorTypes
+                      ? { ...result.errorVars, types: result.errorTypes.map(typeName).join(", ") }
+                      : result.errorVars,
+                  )}
                 </div>
               )}
 
@@ -977,7 +985,7 @@ export default function Migrate() {
                   {job.status === "failed" ? (
                     <div className="zs-banner err">
                       <AlertCircle size={16} /> {t("Migration failed")}
-                      {job.error ? ` — ${job.error}` : "."}
+                      {job.error ? ` — ${tStatus(t, job.error)}` : "."}
                     </div>
                   ) : (
                     <div className="zs-banner ok">

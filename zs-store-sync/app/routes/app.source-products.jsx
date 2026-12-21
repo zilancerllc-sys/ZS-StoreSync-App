@@ -20,12 +20,21 @@ export const loader = async ({ request }) => {
   const q = (url.searchParams.get("q") || "").trim().slice(0, 100);
 
   // SECURITY: only code-verified pairings may read the source store.
+  // Errors come back as data, never thrown: a fetcher calls this route, and a
+  // thrown Response would replace the whole Sync/Migrate page with the error boundary.
+  if (!sourceShop) return { products: [], error: "Pick a source store first." };
   const conn = await getVerifiedConnection(session.shop, sourceShop);
-  if (!conn) throw new Response("Not found", { status: 404 });
+  if (!conn) return { products: [], error: "This source store isn't connected." };
 
-  const { admin } = await unauthenticated.admin(sourceShop);
-  const safe = q.replace(/[\\"*]/g, " ").trim();
-  const data = await gql(admin, Q_SEARCH, { query: safe ? `title:*${safe}*` : null });
+  let data;
+  try {
+    const { admin } = await unauthenticated.admin(sourceShop);
+    const safe = q.replace(/[\\"*]/g, " ").trim();
+    data = await gql(admin, Q_SEARCH, { query: safe ? `title:*${safe}*` : null });
+  } catch (err) {
+    console.error("[source-products] search failed:", err?.message || err);
+    return { products: [], error: "Couldn't search the source store. Reconnect it and try again." };
+  }
   return {
     products: (data?.products?.edges || []).map(({ node }) => ({
       id: node.id.split("/").pop(),

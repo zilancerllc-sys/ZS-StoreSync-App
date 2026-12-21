@@ -13,6 +13,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useFetcher, useLocation } from "react-router";
 import { useLocale, useT } from "../i18n";
 import { downloadFile } from "../lib/download";
+import { tStatus } from "../lib/status-text.js";
 
 const WAS_BLOCKED = "zsss-setup-was-blocked";
 const WELCOME_DONE = "zsss-welcome-done";
@@ -233,7 +234,7 @@ export default function SetupStatus({ status: first }) {
       copy = {
         tone: "red",
         title: t("Your automatic sync from {shop} is paused.", { shop }),
-        text: status.reason ? t(status.reason) : "",
+        text: status.reason ? tStatus(t, status.reason) : "",
       };
       actions = <Link className="zsss-ss-btn" to="/app/sync">{t("Open Sync")}</Link>;
       break;

@@ -11,6 +11,15 @@ export function RestoreRunButton({ jobId, count }) {
   const busy = fetcher.state !== "idle";
   const error = fetcher.data?.error;
 
+  // Started: close the confirm panel so it can't be submitted a second time.
+  if (fetcher.data?.ok) {
+    return (
+      <p role="status" style={{ margin: "0 0 12px", fontSize: 13, fontWeight: 600 }}>
+        <History size={14} /> {t("Restore started. It runs in the background and this page updates when it's done.")}
+      </p>
+    );
+  }
+
   if (!confirming) {
     return (
       <button

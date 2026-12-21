@@ -4,6 +4,7 @@
 // store, email), so nothing is sent on their behalf. Dismissible for 7 days: Built for Shopify asks that
 // admin banners can be closed.
 import { useEffect, useState } from "react";
+import { useT } from "../i18n";
 
 const WHATSAPP = "8801408270201";
 const EMAIL = "contact@zilancer.com";
@@ -45,6 +46,7 @@ const CSS = `
 `;
 
 export default function SetupBar({ appName, shop, email }) {
+  const t = useT();
   const [hidden, setHidden] = useState(true);
 
   useEffect(() => {
@@ -58,6 +60,7 @@ export default function SetupBar({ appName, shop, email }) {
 
   if (hidden) return null;
 
+  // The prefilled message goes to our support team, so it stays in English.
   const message =
     `Hi! Please set up ${appName} on my store for free.\n` +
     `Store: ${shop || ""}` +
@@ -79,16 +82,18 @@ export default function SetupBar({ appName, shop, email }) {
   return (
     <div className="zs-sb-wrap">
       <style dangerouslySetInnerHTML={{ __html: CSS }} />
-      <div className="zs-sb" role="region" aria-label="Free setup">
+      <div className="zs-sb" role="region" aria-label={t("Free setup")}>
         <span className="zs-sb-gift" aria-hidden="true">🎁</span>
         <span className="zs-sb-sep" aria-hidden="true" />
         <span className="zs-sb-head">
-          <span className="zs-sb-hl">Free Setup,</span>Zero Cost!
+          <span className="zs-sb-hl">{t("Free Setup,")}</span>{t("Zero Cost!")}
         </span>
         <span className="zs-sb-sep" aria-hidden="true" />
         <span className="zs-sb-text">
-          Let our team set up <span className="zs-sb-app">{appName}</span> in your store for{" "}
-          <span className="zs-sb-free">FREE</span>.
+          {t("Let our team set up {app} in your store for {free}.", {
+            app: <span className="zs-sb-app">{appName}</span>,
+            free: <span className="zs-sb-free">{t("FREE")}</span>,
+          })}
         </span>
         <span className="zs-sb-btns">
         <a className="zs-sb-btn" href={href} target="_blank" rel="noopener noreferrer">
@@ -97,15 +102,15 @@ export default function SetupBar({ appName, shop, email }) {
               <path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2zm4.5 12.1c-.2-.1-1.5-.7-1.7-.8-.2-.1-.4-.1-.6.1l-.8 1c-.1.2-.3.2-.5.1a6.7 6.7 0 0 1-3.3-2.9c-.3-.4.2-.4.7-1.4.1-.2 0-.3 0-.4l-.8-1.8c-.2-.5-.4-.4-.6-.4h-.5a1 1 0 0 0-.7.3 3 3 0 0 0-.9 2.2 5.2 5.2 0 0 0 1.1 2.7 11.8 11.8 0 0 0 4.5 4c1.7.7 2.3.8 3.2.6a2.7 2.7 0 0 0 1.8-1.3 2.2 2.2 0 0 0 .1-1.3c0-.1-.2-.2-.5-.3z" />
             </svg>
           </span>
-          Chat on WhatsApp
+          {t("Chat on WhatsApp")}
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
         </a>
         <a className="zs-sb-btn zs-sb-mail" href={mailHref} target="_blank" rel="noopener noreferrer">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 7l9 6 9-6" /></svg>
-          Email us
+          {t("Email us")}
         </a>
         </span>
-        <button type="button" className="zs-sb-x" onClick={close} aria-label="Close">×</button>
+        <button type="button" className="zs-sb-x" onClick={close} aria-label={t("Close")}>×</button>
       </div>
     </div>
   );

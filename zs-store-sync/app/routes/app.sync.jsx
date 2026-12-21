@@ -486,7 +486,7 @@ export default function Sync() {
                     })}
                   </div>
                   <input type="hidden" name="types" value={picked.join(",")} />
-                  {picked.includes("products") && <ProductFilterFields sourceShop={src} />}
+                  {picked.includes("products") && <ProductFilterFields key={src} sourceShop={src} />}
                   <NewTypeNotes picked={picked} />
                   <button className="zs-btn" disabled={busy || picked.length === 0}>
                     {busy ? (<><Loader2 size={15} className="zs-spin" /> {t("Syncing…")}</>) : (<><Zap size={15} /> {t("Sync Now")}</>)}
@@ -514,7 +514,7 @@ export default function Sync() {
                 <>
                   {job.status === "failed" ? (
                     <div className="zs-banner err">
-                      <AlertCircle size={16} /> {t("Sync failed")}{job.error ? ` — ${job.error}` : "."}
+                      <AlertCircle size={16} /> {t("Sync failed")}{job.error ? ` — ${tStatus(t, job.error)}` : "."}
                     </div>
                   ) : (
                     <div className="zs-banner ok">
@@ -552,9 +552,10 @@ export default function Sync() {
               <OrphanSchedules items={orphanSchedules} />
             )}
             {connections.length > 0 && (
-              <InstantSyncCard src={src} canUse={canSchedule} on={instantSources.includes(src)} />
+              <InstantSyncCard key={src} src={src} canUse={canSchedule} on={instantSources.includes(src)} />
             )}
             <AutoSyncCard
+              key={src}
               src={src}
               picked={picked}
               connections={connections}
