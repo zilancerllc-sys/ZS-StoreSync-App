@@ -16,8 +16,13 @@ const rule = (r) => normalizePriceRule({ enabled: true, ...r }).rule;
 
 test("no rule or a disabled rule passes prices through untouched", () => {
   const v = { price: "10.00", compareAtPrice: null };
-  assert.deepEqual(priceFieldsFor(v, null).fields, { price: "10.00", compareAtPrice: undefined });
-  assert.deepEqual(priceFieldsFor(v, DEFAULT_PRICE_RULE).fields, { price: "10.00", compareAtPrice: undefined });
+  // no compare-at on the source → null, so a sync clears a removed one
+  assert.deepEqual(priceFieldsFor(v, null).fields, { price: "10.00", compareAtPrice: null });
+  assert.deepEqual(priceFieldsFor(v, DEFAULT_PRICE_RULE).fields, { price: "10.00", compareAtPrice: null });
+  assert.deepEqual(priceFieldsFor(v, null, { existing: true }).fields, { price: "10.00", compareAtPrice: null });
+  assert.equal(JSON.stringify(priceFieldsFor(v, null, { existing: true }).fields), '{"price":"10.00","compareAtPrice":null}');
+  // a variant read without the field leaves the target's compare-at alone
+  assert.equal(priceFieldsFor({ price: "10.00" }, null).fields.compareAtPrice, undefined);
   const off = normalizePriceRule({ enabled: false, adjust: "percent", amount: 50 }).rule;
   assert.equal(ruleIsActive(off), false);
   assert.equal(priceFieldsFor({ price: "10.00", compareAtPrice: "12.00" }, off).fields.compareAtPrice, "12.00");
