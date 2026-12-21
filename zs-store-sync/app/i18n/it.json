@@ -1001,5 +1001,8 @@
   "Weight": "Peso",
   "First backup": "Primo backup",
   "This saved copy could not be read. Try another version.": "Impossibile leggere questa copia salvata. Prova un'altra versione.",
-  "Store → Store · Backup & one-click restore": "Negozio → Negozio · Backup e ripristino con un clic"
+  "Store → Store · Backup & one-click restore": "Negozio → Negozio · Backup e ripristino con un clic",
+  "Couldn't read the product from Shopify just now. Please try again in a minute.": "Al momento non è possibile leggere il prodotto da Shopify. Riprova tra un minuto.",
+  "replaced by a restore": "sostituito da un ripristino",
+  "Saved copy missing": "Copia salvata mancante"
 }
