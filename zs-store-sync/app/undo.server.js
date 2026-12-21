@@ -11,7 +11,7 @@ import { unauthenticated } from "./shopify.server";
 import { gql, sleep } from "./migrator.server";
 import { redactPII } from "./redact.server";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
-import { safeLogsJson } from "./jobs.server";
+import { safeLogsJson, startJobHeartbeat } from "./jobs.server";
 import { zoneUndoVariables, metafieldUndoVariables, policyUndoVariables, undoOrder } from "./lib/undo-gids.js";
 import { OPTION_GID_TYPES, optionUndoVariables } from "./lib/market-shipping-core.js";
 import { undoneGiftCardNote } from "./lib/gift-card-note.js";
@@ -520,6 +520,8 @@ async function runUndo(undoJobId, targetJobId, shop) {
   let removed = 0;
   let failed = 0;
   let stopped = false;
+  // the row is otherwise touched only every 10 items (see startJobHeartbeat)
+  const stopHeartbeat = startJobHeartbeat(undoJobId);
 
   try {
     // refreshes its offline token, which expires after about an hour
@@ -591,5 +593,7 @@ async function runUndo(undoJobId, targetJobId, shop) {
         },
       })
       .catch(() => {});
+  } finally {
+    stopHeartbeat();
   }
 }

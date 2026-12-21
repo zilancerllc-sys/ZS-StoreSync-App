@@ -294,8 +294,11 @@ export function productRestoreInputs(gid, snap, currentVariantIds = null) {
     seo: { title: snap.seo?.title || "", description: snap.seo?.description || "" },
   };
   // Older snapshots don't have these; only put back what was kept. A product
-  // that had no category is left with the one the sync set (not cleared).
+  // that had no category (a newer snapshot records that as null) gets the one
+  // the sync set cleared: category is a nullable ID, and an explicit null
+  // unsets it (backup.server.js retries without it if Shopify refuses).
   if (snap.category) product.category = snap.category;
+  else if ("category" in snap && snap.category === null) product.category = null;
   if (typeof snap.requiresSellingPlan === "boolean") product.requiresSellingPlan = snap.requiresSellingPlan;
   const alive = currentVariantIds ? new Set(currentVariantIds) : null;
   const kept = snap.variants.filter((v) => !alive || alive.has(v.id));
@@ -338,8 +341,14 @@ export function collectionRestoreInput(gid, snap) {
     seo: { title: snap.seo?.title || "", description: snap.seo?.description || "" },
   };
   if (snap.image?.src) collection.image = { src: snap.image.src, altText: snap.image.altText || "" };
+  // Every collection has a sort order, so a missing one only means an older
+  // snapshot that didn't keep it: nothing to put back.
   if (snap.sortOrder) collection.sortOrder = snap.sortOrder;
-  return { collection, metafields: metafieldRestore(gid, snap.metafields) };
+  // A collection that had no image: the 2026-10 API has no documented way to
+  // remove one (CollectionUpdateInput.image only sets), so an image the sync
+  // added stays; backup.server.js logs a note when the collection has one now.
+  const hadNoImage = "image" in snap && !snap.image?.src;
+  return { collection, metafields: metafieldRestore(gid, snap.metafields), hadNoImage };
 }
 
 export function pageRestoreInput(gid, snap) {

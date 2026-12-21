@@ -105,19 +105,39 @@ async function drainPair(ownerShop, sourceShop, settledBefore) {
   if (!allowed.includes("products")) return "none";
 
   const remaining = Math.max((usage.limits.products || 0) - (usage.usage.products || 0), 0);
-  const jobId = await startMigrationJob({
-    shop: ownerShop,
-    sourceShop,
-    mode: "sync",
-    types: ["products"],
-    limits: { products: remaining },
-    productFilter: { ids: rows.map((r) => r.productId) },
-    // a product new to this store gets its stock levels too (plan permitting)
-    options: { stockForNewProducts: allowed.includes("inventory") },
-  });
-  if (!jobId) return "busy";
-
+  // Off the queue before the run starts: a run that fails fast puts its ids
+  // back, and that requeue must not land before this delete removes it again.
+  // Not started (busy, or an error) → the rows go back as they were.
   await db.pendingProductSync.deleteMany({ where: { id: { in: rows.map((r) => r.id) } } });
+  const putBack = () =>
+    db.pendingProductSync
+      .createMany({
+        data: rows.map((r) => ({ ownerShop, sourceShop, productId: r.productId, createdAt: r.createdAt })),
+        skipDuplicates: true,
+      })
+      .catch((e) => console.error("[instant-sync] put back failed:", e?.message || e));
+  let jobId;
+  try {
+    jobId = await startMigrationJob({
+      shop: ownerShop,
+      sourceShop,
+      mode: "sync",
+      types: ["products"],
+      limits: { products: remaining },
+      productFilter: { ids: rows.map((r) => r.productId) },
+      // a product new to this store gets its stock levels too (plan permitting)
+      options: { stockForNewProducts: allowed.includes("inventory") },
+      // a failed run puts its ids back on the queue (jobs.server.js)
+      instantSync: true,
+    });
+  } catch (err) {
+    await putBack();
+    throw err;
+  }
+  if (!jobId) {
+    await putBack();
+    return "busy";
+  }
   return "started";
 }
 

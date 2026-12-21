@@ -20,6 +20,11 @@ import {
   versionKey,
   imageKey,
   PURGE_GRACE_DAYS,
+  createBarcodeIndex,
+  barcodesOf,
+  sheetsFor,
+  tombstoneKey,
+  isProductGid,
 } from "../app/lib/store-backup-core.js";
 
 const P = "gid://shopify/Product/1";
@@ -201,4 +206,72 @@ test("diff of 300 identical variants is empty, and a late variant's price shows"
   const rows = diffSnapshots(a, b);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].field, "V280: Price");
+});
+
+test("barcodes: the separate read keeps only lists `barcode` can't hold", () => {
+  const b = createBarcodeIndex();
+  b.push({ id: V1 });
+  b.push({ value: "111", type: null, __parentId: V1 });
+  b.push({ value: "222", type: "EAN", __parentId: V1 });
+  b.push({ id: V2 });
+  b.push({ value: "333", type: null, __parentId: V2 });
+  b.push({ value: "x", __parentId: "gid://shopify/ProductVariant/404" });
+  assert.deepEqual(b.end(), { orphans: 1 });
+  assert.deepEqual(b.byVariant.get(V1), [{ value: "111", type: null }, { value: "222", type: "EAN" }]);
+  assert.equal(b.byVariant.has(V2), false);
+});
+
+test("barcodes: snapshot keeps the full list, plain products hash as before", () => {
+  const plain = normalizeProduct(rawProduct());
+  assert.equal(plain.variants[0].barcodes, undefined);
+  const before = snapshotHash(plain);
+  const raw = rawProduct();
+  raw.variants[1].barcodes = [{ value: "9300000000017", type: null }]; // one plain barcode: same as `barcode`
+  assert.equal(snapshotHash(normalizeProduct(raw)), before);
+  raw.variants[1].barcodes = [{ value: "9300000000017", type: null }, { value: "0123456789012", type: "UPC" }];
+  const rich = normalizeProduct(raw);
+  assert.equal(rich.variants[0].barcode, "9300000000017");
+  assert.deepEqual(rich.variants[0].barcodes.map((x) => x.value), ["9300000000017", "0123456789012"]);
+  assert.notEqual(snapshotHash(rich), before);
+  // a live read: connection shape, no deprecated `barcode`
+  const live = rawProduct();
+  delete live.variants[1].barcode;
+  live.variants[1].barcodes = { nodes: [{ value: "9300000000017", type: null }] };
+  assert.equal(normalizeProduct(live).variants[0].barcode, "9300000000017");
+  assert.deepEqual(barcodesOf({ barcode: "5" }), [{ value: "5", type: null }]);
+  assert.deepEqual(barcodesOf({}), []);
+});
+
+test("barcodes: restore sends the whole list (old snapshots: the one barcode); live variants get [] to clear", () => {
+  const snap = normalizeProduct(rawProduct());
+  snap.variants[0].barcodes = [{ value: "1", type: "EAN" }, { value: "2", type: null }];
+  const { input } = productSetInput(snap);
+  assert.deepEqual(input.variants[0].barcodes, [{ value: "1", type: "EAN" }, { value: "2" }]);
+  assert.equal(input.variants[1].barcodes, undefined); // new variant, no barcode: nothing sent
+  const old = normalizeProduct(rawProduct());
+  const live = productSetInput(old, { existing: { variantIds: new Set([V1, V2]), mediaIds: new Set() } }).input;
+  assert.deepEqual(live.variants[0].barcodes, [{ value: "9300000000017" }]);
+  assert.deepEqual(live.variants[1].barcodes, []);
+  const rows = diffSnapshots(old, snap);
+  assert.ok(rows.find((r) => r.field === "A4: Barcode" && r.after === "1, 2"));
+});
+
+test("stock sheet choice: strictly before a deletion, up to the last sighting otherwise", () => {
+  const at = (h) => new Date(`2026-12-21T${String(h).padStart(2, "0")}:00:00Z`);
+  const sheets = [{ id: "r3", startedAt: at(12) }, { id: "r2", startedAt: at(6) }, { id: "r1", startedAt: at(0) }];
+  // found deleted by run r2's own check: r2's sheet (read after the check) lacks it
+  assert.deepEqual(sheetsFor(sheets, { deletedAt: at(6) }).map((r) => r.id), ["r1"]);
+  // deleted by webhook during r2
+  assert.deepEqual(sheetsFor(sheets, { deletedAt: at(7) }).map((r) => r.id), ["r2", "r1"]);
+  // not known as deleted: last seen by r2 (lastSeenAt = r2's start) → r2's sheet has it
+  assert.deepEqual(sheetsFor(sheets, { deletedAt: null, lastSeenAt: at(6) }).map((r) => r.id), ["r2", "r1"]);
+  assert.equal(sheetsFor(sheets, null).length, 3);
+});
+
+test("a product replaced by a restore keeps its history under a key that is no product id", () => {
+  const k = tombstoneKey("gid://shopify/Product/42", 1700000000000);
+  assert.equal(k, "replaced:gid://shopify/Product/42:1700000000000");
+  assert.equal(isProductGid(k), false);
+  assert.equal(isProductGid("gid://shopify/Product/42"), true);
+  assert.equal(isProductGid(""), false);
 });
