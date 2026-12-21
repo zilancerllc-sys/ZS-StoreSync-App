@@ -152,6 +152,10 @@ model MigrationJob {
   // is only known when the runner finishes, so this is how completion knows
   // whether anyone asked to be emailed about it.
   scheduleId    String?
+  // Instant sync: JSON array of the product ids this run was started for
+  // (drainPair takes them off PendingProductSync). Kept on the row so a run
+  // whose machine died can still put them back (failStaleJobs). Null otherwise.
+  instantSyncIds String? @db.Text
 
   startedAt     DateTime?
   finishedAt    DateTime?

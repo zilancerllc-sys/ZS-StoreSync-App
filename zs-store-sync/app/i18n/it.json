@@ -1021,6 +1021,7 @@
   "Saved copy missing": "Copia salvata mancante",
   "Keep {plan}": "Mantieni {plan}",
   "Cancel subscription": "Annulla abbonamento",
+  "The last scheduled run was interrupted (server restarted mid-run) and did not finish.": "L'ultima esecuzione pianificata è stata interrotta (riavvio del server durante l'esecuzione) e non è terminata.",
   "Switch to annual billing": "Passa alla fatturazione annuale",
   "Switch to monthly billing": "Passa alla fatturazione mensile",
   "Switch to monthly at period end": "Passa al mensile a fine periodo",

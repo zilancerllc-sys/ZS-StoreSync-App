@@ -94,12 +94,12 @@ async function drainPair(ownerShop, sourceShop, settledBefore) {
   // Busy is fine: the rows wait for the next tick.
   if (await getActiveJob(ownerShop)) return "busy";
 
-  const rows = await db.pendingProductSync.findMany({
+  const found = await db.pendingProductSync.findMany({
     where: { ownerShop, sourceShop, createdAt: { lt: settledBefore } },
     orderBy: { createdAt: "asc" },
     take: BATCH,
   });
-  if (!rows.length) return "none";
+  if (!found.length) return "none";
 
   const { allowed } = await filterAllowedTypes(ownerShop, ["products", "inventory"]);
   if (!allowed.includes("products")) return "none";
@@ -108,7 +108,13 @@ async function drainPair(ownerShop, sourceShop, settledBefore) {
   // Off the queue before the run starts: a run that fails fast puts its ids
   // back, and that requeue must not land before this delete removes it again.
   // Not started (busy, or an error) → the rows go back as they were.
-  await db.pendingProductSync.deleteMany({ where: { id: { in: rows.map((r) => r.id) } } });
+  // The delete is also the claim: when both machines read the same rows, only
+  // the rows this machine actually deleted are its to run (and to put back).
+  const claimed = await db.$queryRaw`
+    DELETE FROM "PendingProductSync" WHERE id = ANY(${found.map((r) => r.id)}::text[]) RETURNING id`;
+  const claimedIds = new Set(claimed.map((r) => r.id));
+  const rows = found.filter((r) => claimedIds.has(r.id));
+  if (!rows.length) return "none";
   const putBack = () =>
     db.pendingProductSync
       .createMany({
