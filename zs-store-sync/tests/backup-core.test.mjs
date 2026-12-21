@@ -98,7 +98,7 @@ test("product restore puts back fields, variants that still exist, and metafield
     id: "V1",
     price: "10.00",
     compareAtPrice: null,
-    barcode: "111",
+    barcodes: [{ value: "111" }],
     inventoryItem: { sku: "S-1", measurement: { weight: { value: 1, unit: "KILOGRAMS" } } },
   });
   assert.deepEqual(metafields.set, [{ ownerId: "P1", namespace: "custom", key: "fit", type: "single_line_text_field", value: "slim" }]);

@@ -252,7 +252,7 @@ test("old snapshots without the new fields restore as before", () => {
   const { product, variants, metafields } = productRestoreInputs("P1", old, ["V1"]);
   assert.equal("category" in product, false);
   assert.equal("requiresSellingPlan" in product, false);
-  assert.deepEqual(Object.keys(variants[0]).sort(), ["barcode", "compareAtPrice", "id", "inventoryItem", "price"]);
+  assert.deepEqual(Object.keys(variants[0]).sort(), ["barcodes", "compareAtPrice", "id", "inventoryItem", "price"]);
   assert.deepEqual(metafields, { set: [], remove: [] });
 });
 

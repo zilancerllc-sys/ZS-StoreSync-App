@@ -707,6 +707,12 @@ function hasRealOptions(p) {
 // `existing`: the variant is already on the target (a sync update), which is
 // where "keep this store's prices" applies. Price rules are applied here, the
 // one place every variant write goes through.
+// null/undefined → leave as is; "" → clear; value → that one barcode.
+export function barcodesInput(code) {
+  if (code == null) return undefined;
+  return code ? [{ value: String(code) }] : [];
+}
+
 function variantBulkInput(v, withOptionValues, metafields, ctx = null, existing = false) {
   const { fields, warnings } = priceFieldsFor(v, ctx?.priceRule, {
     existing,
@@ -715,7 +721,8 @@ function variantBulkInput(v, withOptionValues, metafields, ctx = null, existing 
   for (const w of warnings) ctx?.onLog?.(`  ⚠ ${v.sku || v.title || "variant"}: ${w}`);
   const input = {
     ...fields,
-    barcode: v.barcode ?? undefined,
+    // API 2026-10 dropped ProductVariantsBulkInput.barcode for a barcodes list.
+    barcodes: barcodesInput(v.barcode),
   };
   const selling = variantSellingFields(v);
   Object.assign(input, selling.variant);

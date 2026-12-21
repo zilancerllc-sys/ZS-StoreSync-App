@@ -304,7 +304,7 @@ export function productRestoreInputs(gid, snap, currentVariantIds = null) {
       id: v.id,
       price: v.price,
       compareAtPrice: v.compareAtPrice ?? null,
-      barcode: v.barcode || null,
+      barcodes: v.barcode ? [{ value: v.barcode }] : [],
       inventoryItem: { sku: v.sku || null },
     };
     if (v.weight?.value != null) {
