@@ -293,12 +293,17 @@ export const action = async ({ request }) => {
   }
 
   // ── Upgrades (and changes outside a paid period) → immediate, prorated ─────
-  // Any paid plan picked after "cancel to Free" (same plan or another tier):
+  // The same or a lower paid plan picked after "cancel to Free":
   // the period up to lockedUntil is already paid and the old subscription is
   // gone, so Shopify can't prorate — start the new one with that many trial
   // days instead of charging the same days twice.
+  // Only for the same or a lower tier: a higher tier must not ride free on a
+  // cheaper plan's paid period (e.g. Starter annual → cancel → Pro for a year).
   const afterCancel =
-    usage.pendingPlan === "free" && !usage.frozen && plan !== "free";
+    usage.pendingPlan === "free" &&
+    !usage.frozen &&
+    plan !== "free" &&
+    targetIdx <= currentIdx;
   const trialDays =
     afterCancel && !activeSub ? trialDaysUntil(usage.lockedUntil) : 0;
   await billing.request({
