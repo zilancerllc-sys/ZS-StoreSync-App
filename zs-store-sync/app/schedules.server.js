@@ -11,7 +11,7 @@
 import db from "./db.server";
 import { getUsage, filterAllowedTypes } from "./credits.server";
 import { getVerifiedConnection } from "./connection.server";
-import { startMigrationJob } from "./jobs.server";
+import { startMigrationJob, failAllStaleJobs } from "./jobs.server";
 // Pure scheduling rules live in a client-safe module so the Sync page can
 // render cadence labels without pulling this file into the browser bundle.
 import {
@@ -241,6 +241,8 @@ export function startScheduleTicker() {
       },
       (err) => console.error("[live-stock] tick failed:", err),
     );
+    // Mark runs whose machine died as failed (requeue / email) for every shop.
+    failAllStaleJobs().catch((err) => console.error("[jobs] stale sweep failed:", err));
     purgeAllOldBackups().catch((err) => console.error("[backups] purge failed:", err));
     runDueBackups().then(
       (r) => {
