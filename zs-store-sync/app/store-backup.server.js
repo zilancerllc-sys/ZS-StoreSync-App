@@ -10,6 +10,10 @@
 //  sheets and image copies live in R2 (lib/backup-store.server.js).
 //  The pure parts are in lib/store-backup-core.js.
 // ═════════════════════════════════════════════════════════════════════════════
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import { createHash } from "node:crypto";
 import readline from "node:readline";
 import { Readable } from "node:stream";
@@ -65,6 +69,9 @@ const short = (e) => String(e?.message || e).slice(0, 300);
 export function effectivePlan(sub, shop) {
   if (isCompShop(shop)) return "pro";
   if (!sub || sub.status === "frozen") return "free";
+  // a scheduled downgrade whose paid period is over (getUsage applies it
+  // lazily, only when the merchant opens the app)
+  if (sub.pendingPlan && sub.lockedUntil && Date.now() >= new Date(sub.lockedUntil).getTime()) return sub.pendingPlan;
   return sub.plan || "free";
 }
 async function planOf(shop) {
@@ -123,16 +130,33 @@ export async function runBulk(admin, query, onLine) {
     if (Date.now() - started > BULK_MAX_MS) throw new Error("bulk operation took over 3 hours");
   }
   if (!node.url) return { objects: 0 };
-  const res = await fetch(node.url);
-  if (!res.ok || !res.body) throw new Error(`bulk result download ${res.status}`);
-  const rl = readline.createInterface({ input: Readable.fromWeb(res.body), crlfDelay: Infinity });
-  let objects = 0;
-  for await (const line of rl) {
-    if (!line.trim()) continue;
-    objects++;
-    await onLine(JSON.parse(line));
+  // Saved to a temp file before processing: copying images slows the reader
+  // down, and Shopify's download link would otherwise stay open for hours on a
+  // big first run, where one dropped connection fails the whole backup.
+  const tmp = path.join(os.tmpdir(), `zs-bulk-${Date.now()}-${Math.random().toString(36).slice(2)}.jsonl`);
+  try {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const res = await fetch(node.url);
+        if (!res.ok || !res.body) throw new Error(`bulk result download ${res.status}`);
+        await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tmp));
+        break;
+      } catch (err) {
+        if (attempt >= 3) throw err;
+        await sleep(10 * 1000 * attempt);
+      }
+    }
+    const rl = readline.createInterface({ input: fs.createReadStream(tmp), crlfDelay: Infinity });
+    let objects = 0;
+    for await (const line of rl) {
+      if (!line.trim()) continue;
+      objects++;
+      await onLine(JSON.parse(line));
+    }
+    return { objects };
+  } finally {
+    await fs.promises.unlink(tmp).catch(() => {});
   }
-  return { objects };
 }
 
 // ─── Small queries ───────────────────────────────────────────────────────────
@@ -164,6 +188,7 @@ const Q_PRODUCT_LIVE = `#graphql
       category { id }
       options { name position values }
       variants(first: 250) {
+        pageInfo { hasNextPage endCursor }
         nodes {
           id title position sku barcode price compareAtPrice taxable inventoryPolicy
           selectedOptions { name value }
@@ -173,7 +198,7 @@ const Q_PRODUCT_LIVE = `#graphql
             unitCost { amount }
             measurement { weight { value unit } }
           }
-          metafields(first: 100) { nodes { namespace key type value } }
+          metafields(first: 100) { pageInfo { hasNextPage endCursor } nodes { namespace key type value } }
         }
       }
       media(first: 250) {
@@ -183,7 +208,7 @@ const Q_PRODUCT_LIVE = `#graphql
           ... on ExternalVideo { originUrl }
         }
       }
-      metafields(first: 200) { nodes { namespace key type value } }
+      metafields(first: 200) { pageInfo { hasNextPage endCursor } nodes { namespace key type value } }
       collections(first: 250) { nodes { id handle title ruleSet { appliedDisjunctively } } }
       resourcePublications(first: 50, onlyPublished: true) { nodes { publication { id } } }
     }
@@ -204,16 +229,73 @@ const M_PUBLISH = `#graphql
     publishablePublish(id: $id, input: $input) { userErrors { field message } }
   }`;
 
+// Follow-up pages for a live product with more than 250 variants or more
+// metafields than the first page holds. Without them an in-place restore would
+// send the missing variants without an id, and productSet would recreate them
+// with new ids and no stock.
+const Q_LIVE_VARIANTS = `#graphql
+  query BackupLiveVariants($id: ID!, $cursor: String) {
+    product(id: $id) {
+      variants(first: 250, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id title position sku barcode price compareAtPrice taxable inventoryPolicy
+          selectedOptions { name value }
+          image { url }
+          inventoryItem {
+            tracked requiresShipping countryCodeOfOrigin harmonizedSystemCode
+            unitCost { amount }
+            measurement { weight { value unit } }
+          }
+          metafields(first: 100) { pageInfo { hasNextPage endCursor } nodes { namespace key type value } }
+        }
+      }
+    }
+  }`;
+const Q_LIVE_PRODUCT_MF = `#graphql
+  query BackupLiveProductMetafields($id: ID!, $cursor: String) {
+    product(id: $id) {
+      metafields(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { namespace key type value } }
+    }
+  }`;
+const Q_LIVE_VARIANT_MF = `#graphql
+  query BackupLiveVariantMetafields($id: ID!, $cursor: String) {
+    productVariant(id: $id) {
+      metafields(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { namespace key type value } }
+    }
+  }`;
+
+async function restOfConnection(first, fetchPage) {
+  const nodes = [...(first?.nodes || [])];
+  let info = first?.pageInfo;
+  while (info?.hasNextPage) {
+    const page = await fetchPage(info.endCursor);
+    if (!page) break;
+    nodes.push(...(page.nodes || []));
+    info = page.pageInfo;
+  }
+  return nodes;
+}
+
 // The live product, normalised like a backup snapshot (null if it's gone).
 async function liveSnapshot(admin, gid) {
   const d = await gql(admin, Q_PRODUCT_LIVE, { id: gid });
   const p = d?.product;
   if (!p) return null;
+  const variantNodes = await restOfConnection(p.variants, async (cursor) =>
+    (await gql(admin, Q_LIVE_VARIANTS, { id: gid, cursor }))?.product?.variants);
+  const variants = [];
+  for (const v of variantNodes) {
+    const metafields = await restOfConnection(v.metafields, async (cursor) =>
+      (await gql(admin, Q_LIVE_VARIANT_MF, { id: v.id, cursor }))?.productVariant?.metafields);
+    variants.push({ ...v, metafields });
+  }
   const raw = {
     ...p,
-    variants: (p.variants?.nodes || []).map((v) => ({ ...v, metafields: v.metafields?.nodes || [] })),
+    variants,
     media: p.media?.nodes || [],
-    metafields: p.metafields?.nodes || [],
+    metafields: await restOfConnection(p.metafields, async (cursor) =>
+      (await gql(admin, Q_LIVE_PRODUCT_MF, { id: gid, cursor }))?.product?.metafields),
   };
   const collections = (p.collections?.nodes || []).filter((c) => !c.ruleSet);
   const snap = normalizeProduct(raw, { collections });
@@ -223,7 +305,7 @@ async function liveSnapshot(admin, gid) {
 }
 
 // ─── One backup run ──────────────────────────────────────────────────────────
-const RUN_STALE_MS = 4 * 60 * 60 * 1000;
+const RUN_STALE_MS = 12 * 60 * 60 * 1000;
 const IMAGE_MAX_BYTES = 25 * 1024 * 1024;
 
 async function pool(limit) {
@@ -364,7 +446,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     const asm = createProductAssembler(async (raw) => {
       stats.productsSeen++;
       seen.add(raw.id);
-      if (kept >= rules.maxProducts && !known.has(raw.id)) {
+      if (kept >= rules.maxProducts) {
         stats.overCap++;
         return;
       }
@@ -474,6 +556,21 @@ async function pruneStockSheets(shop) {
     select: { id: true, stockKey: true },
   });
   if (!old.length) return;
+  // a deleted product's stock lives in the newest sheet taken before it went;
+  // keep those sheets while the product can still be restored
+  const all = await db.backupRun.findMany({
+    where: { shop, stockKey: { not: null } },
+    orderBy: { startedAt: "desc" },
+    select: { id: true, startedAt: true },
+  });
+  const deleted = await db.backupProduct.findMany({ where: { shop, deletedAt: { not: null } }, select: { deletedAt: true } });
+  const needed = new Set();
+  for (const d of deleted) {
+    const run = all.find((r) => r.startedAt <= d.deletedAt);
+    if (run) needed.add(run.id);
+  }
+  old.splice(0, old.length, ...old.filter((r) => !needed.has(r.id)));
+  if (!old.length) return;
   await backupStore().remove(old.map((r) => r.stockKey));
   await db.backupRun.updateMany({ where: { id: { in: old.map((r) => r.id) } }, data: { stockKey: null } });
 }
@@ -491,6 +588,15 @@ export async function recordDeletion(shop, numericId) {
   const recentDeletes = await db.productDeletion.count({ where: { shop, deletedAt: { gte: since } } });
   const row = await db.storeBackup.findUnique({ where: { shop } });
   if (!shouldAlert({ recentDeletes, lastAlertAt: row?.lastAlertAt })) return;
+  // the merchant's own Undo deletes the products a run created: no alarm
+  const undoing = await db.migrationJob.count({
+    where: {
+      shop,
+      mode: "undo",
+      OR: [{ status: "running" }, { finishedAt: { gte: new Date(Date.now() - 10 * 60 * 1000) } }],
+    },
+  });
+  if (undoing) return;
 
   // claim the alert so a burst of webhooks sends one email
   const cooldown = new Date(Date.now() - DELETE_ALERT.cooldownHours * 3600 * 1000);
@@ -603,10 +709,9 @@ export async function reconcilePlans(now = new Date()) {
     const { purgeAfter } = purgeAfterFor(plan, row.purgeAfter, now);
     if (purgeAfter !== undefined && purgeAfter !== null) {
       await db.storeBackup.update({ where: { shop: row.shop }, data: { purgeAfter, enabled: false } });
-      if (!row.purgeWarnedAt) {
-        await sendPurgeWarning(row.shop, row.alertEmail, purgeAfter).catch(() => {});
-        await db.storeBackup.update({ where: { shop: row.shop }, data: { purgeWarnedAt: now } });
-      }
+      // claimed first: both machines run this, and the warning goes out once
+      const claimed = await db.storeBackup.updateMany({ where: { shop: row.shop, purgeWarnedAt: null }, data: { purgeWarnedAt: now } });
+      if (claimed.count === 1) await sendPurgeWarning(row.shop, row.alertEmail, purgeAfter).catch(() => {});
       out.push(`${row.shop}: backups stop, delete on ${purgeAfter.toISOString().slice(0, 10)}`);
     }
   }
@@ -619,6 +724,8 @@ const g = global;
 export async function runDueBackups(now = new Date()) {
   if (!backupStore()) return [];
   const notes = await reconcilePlans(now).catch((err) => [`plans: ${short(err)}`]);
+  // a restore whose machine stopped is taken over here
+  await resumeRestores().catch((err) => notes.push(`resume: ${short(err)}`));
   if (g.zsBackupBusy) return notes;
   const due = await db.storeBackup.findMany({
     where: { enabled: true, purgeAfter: null, nextRunAt: { lte: now } },
@@ -742,7 +849,9 @@ export async function productHistory(shop, productGid, { limit = 30 } = {}) {
 export async function restorePreview(shop, versionId) {
   const v = await db.productVersion.findFirst({ where: { id: versionId, shop } });
   if (!v) return { error: "Version not found." };
-  const snap = unpackJson(await backupStore().get(v.r2Key));
+  const buf = backupStore() ? await backupStore().get(v.r2Key).catch(() => null) : null;
+  if (!buf) return { error: "This saved copy could not be read. Try another version." };
+  const snap = unpackJson(buf);
   const live = await liveSnapshot(adminFor(shop), v.productGid).catch(() => null);
   if (!live) return { gone: true, rows: [], snap: { title: snap.title, handle: snap.handle } };
   return { gone: false, rows: diffSnapshots(live.snap, snap), snap: { title: snap.title, handle: snap.handle } };
@@ -755,18 +864,26 @@ export async function startRestore(shop, items, { onHandleTaken = "skip", restor
   if (!backupPlan(await planOf(shop))) return { error: "Restoring needs a paid plan." };
   const clean = (items || []).filter((i) => i?.productGid).slice(0, 10000);
   if (!clean.length) return { error: "Nothing selected." };
+  const busy = { error: "A restore is already running. Wait for it to finish." };
   const running = await db.backupRestore.count({ where: { shop, status: "running" } });
-  if (running) return { error: "A restore is already running. Wait for it to finish." };
-  const job = await db.backupRestore.create({
-    data: {
-      shop,
-      itemsJson: JSON.stringify(clean),
-      onHandleTaken: onHandleTaken === "overwrite" ? "overwrite" : "skip",
-      restoreStock: !!restoreStock,
-      total: clean.length,
-    },
-  });
-  runRestore(job.id).catch((err) => console.error("[store-backup] restore", job.id, short(err)));
+  if (running) return busy;
+  let job;
+  try {
+    job = await db.backupRestore.create({
+      data: {
+        shop,
+        itemsJson: JSON.stringify(clean),
+        onHandleTaken: onHandleTaken === "overwrite" ? "overwrite" : "skip",
+        restoreStock: !!restoreStock,
+        total: clean.length,
+        heartbeatAt: new Date(),
+      },
+    });
+  } catch (err) {
+    if (err?.code === "P2002") return busy; // a double click: the other request won
+    throw err;
+  }
+  runRestore(job.id, { claimed: true }).catch((err) => console.error("[store-backup] restore", job.id, short(err)));
   return { id: job.id };
 }
 
@@ -823,7 +940,8 @@ async function restoreOne(admin, shop, item, ctx) {
   for (const m of snap.media || []) {
     if (m.type === "IMAGE" && m.key && !existing?.mediaIds?.has(m.id)) urls.set(m.id, await store.signedUrl(m.key));
   }
-  const stock = !existing && ctx.restoreStock ? (await ctx.stockSheet())?.[item.productGid] || null : null;
+  const stock = !existing && ctx.restoreStock ? (await ctx.stockSheet(bp))?.[item.productGid] || null : null;
+  const stockNote = !existing && ctx.restoreStock && !stock ? "no stock levels saved for this product, stock left at 0" : "";
 
   let lastErr = "";
   for (const skip of RESTORE_FALLBACKS) {
@@ -856,7 +974,7 @@ async function restoreOne(admin, shop, item, ctx) {
       } else {
         await db.backupProduct.update({ where: { id: bp.id }, data: { deletedAt: null, deletedVia: null, restoredAt: new Date() } });
       }
-      const note = [fallbackNote(skip), ...notes].filter(Boolean).join("; ");
+      const note = [fallbackNote(skip), ...notes, stockNote].filter(Boolean).join("; ");
       return { status: "restored", note, newId };
     }
     lastErr = errs(ue) || "Shopify returned no product";
@@ -864,26 +982,56 @@ async function restoreOne(admin, shop, item, ctx) {
   return { status: "failed", error: lastErr };
 }
 
-export async function runRestore(id) {
+// A restore belongs to the machine that last touched heartbeatAt. Another
+// machine takes it over only once that is RESTORE_STALE_MS old, so a restart or
+// deploy never runs the same restore twice (which would create duplicates).
+const RESTORE_STALE_MS = 10 * 60 * 1000;
+async function claimRestore(id) {
+  const r = await db.backupRestore.updateMany({
+    where: {
+      id,
+      status: "running",
+      OR: [{ heartbeatAt: null }, { heartbeatAt: { lt: new Date(Date.now() - RESTORE_STALE_MS) } }],
+    },
+    data: { heartbeatAt: new Date() },
+  });
+  return r.count === 1;
+}
+
+export async function runRestore(id, { claimed = false } = {}) {
+  if (!claimed && !(await claimRestore(id))) return;
   const job = await db.backupRestore.findUnique({ where: { id } });
   if (!job || job.status !== "running") return;
   const shop = job.shop;
   const items = JSON.parse(job.itemsJson);
   const log = [];
   const admin = adminFor(shop);
-  let sheet;
+  let sheets;
+  const sheetCache = new Map();
   const ctx = {
     onHandleTaken: job.onHandleTaken,
     restoreStock: job.restoreStock,
     collections: await pagedIds(admin, Q_CUSTOM_COLLECTIONS, "collections"),
     locations: await pagedIds(admin, Q_LOCATIONS, "locations"),
     publications: new Set(((await gql(admin, Q_SHOP))?.publications?.nodes || []).map((n) => n.id)),
-    stockSheet: async () => {
-      if (sheet !== undefined) return sheet;
-      const run = await db.backupRun.findFirst({ where: { shop, stockKey: { not: null } }, orderBy: { startedAt: "desc" } });
-      const buf = run ? await backupStore().get(run.stockKey) : null;
-      sheet = buf ? unpackJson(buf) : null;
-      return sheet;
+    // The newest stock sheet taken while the product still existed: a sheet
+    // from after the deletion has no entry for it.
+    stockSheet: async (bp) => {
+      if (!sheets) {
+        sheets = await db.backupRun.findMany({
+          where: { shop, stockKey: { not: null } },
+          orderBy: { startedAt: "desc" },
+          select: { id: true, startedAt: true, stockKey: true },
+        });
+      }
+      const before = bp?.deletedAt || bp?.lastSeenAt || new Date();
+      const run = sheets.find((r) => r.startedAt <= before) || null;
+      if (!run) return null;
+      if (!sheetCache.has(run.id)) {
+        const buf = await backupStore().get(run.stockKey).catch(() => null);
+        sheetCache.set(run.id, buf ? unpackJson(buf) : null);
+      }
+      return sheetCache.get(run.id);
     },
   };
   const counts = { done: job.done, restored: job.restored, failed: job.failed, skipped: job.skipped };
@@ -898,6 +1046,7 @@ export async function runRestore(id) {
         return;
       }
     }
+    await db.backupRestore.update({ where: { id }, data: { heartbeatAt: new Date() } }).catch(() => {});
     let r;
     try {
       r = await restoreOne(admin, shop, items[i], ctx);
@@ -925,10 +1074,14 @@ export async function runRestore(id) {
 }
 
 // After a restart, a restore that was running picks up where it stopped.
+// Safe to call on every tick: runRestore only takes a restore whose heartbeat
+// has gone quiet (its machine stopped).
 export async function resumeRestores() {
-  if (g.zsRestoresResumed) return;
-  g.zsRestoresResumed = true;
-  const open = await db.backupRestore.findMany({ where: { status: "running" }, select: { id: true } });
+  const stale = new Date(Date.now() - RESTORE_STALE_MS);
+  const open = await db.backupRestore.findMany({
+    where: { status: "running", OR: [{ heartbeatAt: null }, { heartbeatAt: { lt: stale } }] },
+    select: { id: true },
+  });
   for (const r of open) runRestore(r.id).catch((err) => console.error("[store-backup] resume", r.id, short(err)));
 }
 

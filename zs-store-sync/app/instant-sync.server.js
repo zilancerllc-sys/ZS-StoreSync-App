@@ -148,8 +148,14 @@ export async function runDueInstantSyncs() {
   });
   const results = [];
   for (const { ownerShop, sourceShop } of pairs) {
-    const outcome = await drainPair(ownerShop, sourceShop, settledBefore);
-    results.push({ shop: ownerShop, outcome });
+    // one broken pair must not starve the others every tick
+    try {
+      const outcome = await drainPair(ownerShop, sourceShop, settledBefore);
+      results.push({ shop: ownerShop, outcome });
+    } catch (err) {
+      console.error("[instant-sync] pair failed:", ownerShop, sourceShop, err?.message || err);
+      results.push({ shop: ownerShop, outcome: "error" });
+    }
   }
   return results;
 }
