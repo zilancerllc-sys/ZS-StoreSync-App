@@ -19,6 +19,7 @@ import { productSearchQuery } from "./lib/product-filter";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { logChunksToWrite, mergeLogTail, LOG_TRIMMED } from "./lib/log-chunks.js";
 import { createdStamp, isCreatedForPairing } from "./lib/undo-gids.js";
+import { instantSyncRequeueRows, REQUEUE_WINDOW_MS } from "./lib/instant-sync-requeue.js";
 
 // A "running" job whose row hasn't been touched in this long is considered
 // dead (machine stopped, deploy, crash). This keys off updatedAt, not
@@ -118,6 +119,22 @@ export async function failStaleJobs(shop) {
   });
 }
 
+// ─── Keep a job's row fresh while it works ────────────────────────────────────
+// For runners that write their row only now and then (undo, restore: every 10
+// items, and one slow item can take minutes). Without it failStaleJobs could
+// declare a working job dead and let a second run start beside it. Guarded on
+// status "running" so a tick landing after the final write changes nothing.
+// Returns the function that stops it.
+export function startJobHeartbeat(jobId) {
+  const timer = setInterval(() => {
+    db.migrationJob
+      .updateMany({ where: { id: jobId, status: "running" }, data: { status: "running" } })
+      .catch(() => {});
+  }, HEARTBEAT_MS);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 // ─── One migration/sync at a time per shop ────────────────────────────────────
 export async function getActiveJob(shop) {
   await failStaleJobs(shop);
@@ -140,7 +157,12 @@ export async function startMigrationJob({
   scheduleId = null, // set only when a SyncSchedule started this run
   productFilter = null,
   options = {},
+  instantSync = false, // started by instant sync: its product ids are requeued if it fails
 }) {
+  // Clear a dead "running" row first. Callers that skip getActiveJob (the
+  // schedule runner) otherwise hit the one-running-job index on a row left by
+  // a restarted machine and get "busy" on every try until someone opens the app.
+  await failStaleJobs(shop);
   let job;
   try {
     job = await db.migrationJob.create({
@@ -164,7 +186,7 @@ export async function startMigrationJob({
   }
 
   // fire-and-forget: the runner keeps going after this request responds
-  runJob(job.id, { shop, sourceShop, types, limits, mode, scheduleId, productFilter, options }).catch((err) => {
+  runJob(job.id, { shop, sourceShop, types, limits, mode, scheduleId, productFilter, options, instantSync }).catch((err) => {
     console.error(`Migration job ${job.id} crashed:`, err);
   });
 
@@ -196,7 +218,34 @@ async function notifyIfScheduled(scheduleId, jobId) {
   }
 }
 
-async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId, productFilter, options }) {
+// An instant-sync run that failed puts its product ids back on the queue
+// (drainPair removed them when the run started). Bounded by
+// lib/instant-sync-requeue.js so a pairing that always fails stops retrying.
+async function requeueInstantSync(job) {
+  if (!job.instantSync) return;
+  try {
+    const recentFailures = await db.migrationJob.count({
+      where: {
+        shop: job.shop,
+        sourceShop: job.sourceShop,
+        mode: "sync",
+        scheduleId: null,
+        status: "failed",
+        finishedAt: { gte: new Date(Date.now() - REQUEUE_WINDOW_MS) },
+      },
+    });
+    const rows = instantSyncRequeueRows(job, recentFailures);
+    if (!rows.length) {
+      console.warn(`[instant-sync] job ${job.jobId} failed; product ids not requeued (${recentFailures} failed runs in the last hour)`);
+      return;
+    }
+    await db.pendingProductSync.createMany({ data: rows, skipDuplicates: true });
+  } catch (err) {
+    console.error(`[instant-sync] requeue after failed job ${job.jobId} failed:`, err?.message || err);
+  }
+}
+
+async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId, productFilter, options, instantSync }) {
   const logs = [];
   let dirty = false;
   const onLog = (msg) => {
@@ -483,6 +532,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
         },
       })
       .catch(() => {});
+    await requeueInstantSync({ jobId, shop, sourceShop, mode, scheduleId, productFilter, instantSync });
     // A scheduled run that died is exactly the case the merchant cannot see
     // for themselves, so this path always notifies.
     await notifyIfScheduled(scheduleId, jobId);

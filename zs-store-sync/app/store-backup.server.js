@@ -576,14 +576,28 @@ async function pruneStockSheets(shop) {
 }
 
 // ─── Deletions (webhook) and the alert ───────────────────────────────────────
+// The database writes are awaited (the webhook answers 500 when they fail, so
+// Shopify retries) and are safe to repeat for one product: both happen in one
+// transaction, and a deletion already counted in the last day isn't counted
+// again. The alert check runs after, without holding the webhook up.
 export async function recordDeletion(shop, numericId) {
   if (!numericId) return;
   const gid = `gid://shopify/Product/${numericId}`;
-  await db.productDeletion.create({ data: { shop, productGid: gid } });
-  await db.backupProduct.updateMany({
-    where: { shop, productGid: gid, deletedAt: null },
-    data: { deletedAt: new Date(), deletedVia: "webhook", restoredAt: null, restoredAs: null },
+  await db.$transaction(async (tx) => {
+    const seen = await tx.productDeletion.findFirst({
+      where: { shop, productGid: gid, deletedAt: { gte: new Date(Date.now() - 24 * 3600 * 1000) } },
+      select: { id: true },
+    });
+    if (!seen) await tx.productDeletion.create({ data: { shop, productGid: gid } });
+    await tx.backupProduct.updateMany({
+      where: { shop, productGid: gid, deletedAt: null },
+      data: { deletedAt: new Date(), deletedVia: "webhook", restoredAt: null, restoredAs: null },
+    });
   });
+  checkDeletionAlert(shop).catch((err) => console.error("[store-backup] delete alert check:", short(err)));
+}
+
+async function checkDeletionAlert(shop) {
   const since = new Date(Date.now() - DELETE_ALERT.windowMinutes * 60 * 1000);
   const recentDeletes = await db.productDeletion.count({ where: { shop, deletedAt: { gte: since } } });
   const row = await db.storeBackup.findUnique({ where: { shop } });
