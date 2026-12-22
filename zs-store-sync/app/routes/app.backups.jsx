@@ -135,7 +135,7 @@ export default function Backups() {
     if (act.state === "idle" && act.data) revalidator.revalidate();
   }, [act.state, act.data]);
 
-  const { rules, row, plan } = overview;
+  const { rules, row, plan, canRestore } = overview;
   const send = (data) => act.submit(data, { method: "post" });
   const restoreItems = (items) => {
     // picks are cleared once sent: restored products leave the Deleted list
@@ -189,6 +189,7 @@ export default function Backups() {
                   {row?.purgeAfter && (
                     <p className="zs-warn">
                       {t("Your saved backups will be deleted on {date}. Choose a paid plan before then to keep them.", { date: fmt(row.purgeAfter) })}
+                      {canRestore && <> {t("Until then you can still restore products from them below.")}</>}
                     </p>
                   )}
                   <RouterLink to="/app/plan" className="zs-btn">{t("See plans")}</RouterLink>
@@ -258,7 +259,7 @@ export default function Backups() {
               </div>
             )}
 
-            {rules && (
+            {canRestore && (
               <div className="zs-card">
                 <div className="zs-card-t"><Trash2 size={16} /> {t("Deleted products")} ({deleted.total})</div>
                 {deleted.total === 0 ? (
@@ -322,7 +323,7 @@ export default function Backups() {
               </div>
             )}
 
-            {rules && history && (
+            {canRestore && history && (
               <div className="zs-card" id="versions">
                 <div className="zs-card-t">
                   <History size={16} /> {t("Versions of {title}", { title: history.product.title })}
@@ -382,7 +383,7 @@ export default function Backups() {
               </div>
             )}
 
-            {rules && (
+            {canRestore && (
               <div className="zs-card">
                 <div className="zs-card-t"><Search size={16} /> {t("All backed-up products")} ({products.total})</div>
                 <form

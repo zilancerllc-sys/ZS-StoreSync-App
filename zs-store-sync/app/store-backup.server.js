@@ -65,6 +65,7 @@ import {
   shouldAlert,
   purgeAfterFor,
 } from "./lib/store-backup-core.js";
+import { canRestoreBackups, interruptedRetryAt } from "./lib/backup-access.js";
 
 const adminFor = (shop) => refreshingAdmin(() => unauthenticated.admin(shop));
 const errs = (list) =>
@@ -330,16 +331,29 @@ async function liveSnapshot(admin, gid) {
 // as failed so the next backup and "Back up now" aren't blocked for hours.
 const RUN_HEARTBEAT_MS = 60 * 1000;
 const RUN_STALE_MS = 30 * 60 * 1000;
+// The claim already moved nextRunAt to the next slot (up to 24h away), so a
+// closed run's store is brought forward to retry within minutes. shop = null
+// sweeps every store (the scheduler does this each tick, so a dead run is
+// noticed even when nobody opens the Backups page).
 async function failStaleRuns(shop) {
   const stale = new Date(Date.now() - RUN_STALE_MS);
+  const where = {
+    ...(shop ? { shop } : {}),
+    status: "running",
+    OR: [{ heartbeatAt: { lt: stale } }, { heartbeatAt: null, startedAt: { lt: stale } }],
+  };
+  const dead = await db.backupRun.findMany({ where, select: { id: true, shop: true } });
+  if (!dead.length) return;
   await db.backupRun.updateMany({
-    where: {
-      shop,
-      status: "running",
-      OR: [{ heartbeatAt: { lt: stale } }, { heartbeatAt: null, startedAt: { lt: stale } }],
-    },
+    where: { ...where, id: { in: dead.map((r) => r.id) } },
     data: { status: "failed", finishedAt: new Date(), error: "interrupted (server restarted)" },
   });
+  const retryAt = interruptedRetryAt();
+  for (const s of new Set(dead.map((r) => r.shop))) {
+    await db.storeBackup
+      .updateMany({ where: { shop: s, enabled: true, purgeAfter: null, nextRunAt: { gt: retryAt } }, data: { nextRunAt: retryAt } })
+      .catch(() => {});
+  }
 }
 const IMAGE_MAX_BYTES = 25 * 1024 * 1024;
 
@@ -746,7 +760,7 @@ async function sendPurgeWarning(shop, to, when) {
   if (!to) return;
   const date = when.toISOString().slice(0, 10);
   const html = `<p>Your store is no longer on a paid ${APP_NAME} plan, so product backups have stopped.</p>
-    <p>Your saved backups will be <b>deleted on ${date}</b>. Choose any paid plan before then to keep them, or restore what you need now.</p>
+    <p>Your saved backups will be <b>deleted on ${date}</b>. Choose any paid plan before then to keep them. Until that date you can still open Backups and restore what you need.</p>
     <p><a href="${esc(appUrl(shop))}">Open Backups</a></p>`;
   await sendEmail({ type: "alert", shop, to, subject: `Your product backups will be deleted on ${date}`, html, text: html.replace(/<[^>]+>/g, "") });
 }
@@ -804,6 +818,8 @@ export async function reconcilePlans(now = new Date()) {
     }
     if (!holds) continue;
     if (row.purgeAfter && row.purgeAfter <= now) {
+      // a restore started inside the grace window finishes first
+      if (await db.backupRestore.count({ where: { shop: row.shop, status: "running" } })) continue;
       await deleteAllBackups(row.shop);
       out.push(`${row.shop}: backups deleted (plan ended ${PURGE_GRACE_DAYS}+ days ago)`);
       continue;
@@ -828,6 +844,8 @@ export async function runDueBackups(now = new Date()) {
   const notes = await reconcilePlans(now).catch((err) => [`plans: ${short(err)}`]);
   // a restore whose machine stopped is taken over here
   await resumeRestores().catch((err) => notes.push(`resume: ${short(err)}`));
+  // runs left "running" by a stopped machine: closed, and their stores retried soon
+  await failStaleRuns(null).catch((err) => notes.push(`stale runs: ${short(err)}`));
   if (g.zsBackupBusy) return notes;
   const due = await db.storeBackup.findMany({
     where: { enabled: true, purgeAfter: null, nextRunAt: { lte: now } },
@@ -900,6 +918,8 @@ export async function backupOverview(shop) {
   return {
     plan,
     rules: backupPlan(plan),
+    // Free stores keep restoring until their backups are purged
+    canRestore: canRestoreBackups(plan, row?.purgeAfter),
     configured: !!backupStore(),
     row,
     held,
@@ -992,7 +1012,8 @@ export async function restorePreview(shop, versionId) {
 // items: [{ productGid, versionId? }] — no versionId = the newest version
 export async function startRestore(shop, items, { onHandleTaken = "skip", restoreStock = true } = {}) {
   if (!backupStore()) return { error: "Backup storage is not configured." };
-  if (!backupPlan(await planOf(shop))) return { error: "Restoring needs a paid plan." };
+  const held = await db.storeBackup.findUnique({ where: { shop }, select: { purgeAfter: true } });
+  if (!canRestoreBackups(await planOf(shop), held?.purgeAfter)) return { error: "Restoring needs a paid plan." };
   const clean = (items || []).filter((i) => i?.productGid).slice(0, 10000);
   if (!clean.length) return { error: "Nothing selected." };
   const busy = { error: "A restore is already running. Wait for it to finish." };
