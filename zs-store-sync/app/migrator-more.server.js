@@ -36,6 +36,7 @@ import {
   marketToZoneInput,
   optionUndoGid,
   createdOptionId,
+  canAssociateProfileVariants,
 } from "./lib/market-shipping-core.js";
 import {
   COPYABLE_MARKET_TYPES,
@@ -592,6 +593,12 @@ async function migrateShippingLegacy(ctx) {
         ctx.notCreated(`shipping ${label}`);
         continue;
       }
+      // its products would leave the General profile and have no rates at all
+      if (!canAssociateProfileVariants(groups)) {
+        counters.skipped++;
+        onLog(`↪︎ Skipped ${label}: none of its locations are on this store, so its products would have no shipping rates — copy Locations first, then run Shipping again`);
+        continue;
+      }
       const { ids: variantIds, missing } = await profileVariantIds(ctx, p.id);
       if (missing) onLog(`  ⚠ ${label}: ${missing} product variant(s) aren't on this store — copy Products first, then run Shipping again`);
       const profile = {
@@ -625,7 +632,6 @@ async function migrateShippingLegacy(ctx) {
     // an existing profile (General, or a custom one with the same name):
     // add only the zones it doesn't have yet
     let tGroups = groupsOf(tDetail);
-    let added = 0;
     for (const g of groups) {
       if (!g.ids.length) continue;
       // "already there" is per the target group these locations are in
@@ -658,7 +664,6 @@ async function migrateShippingLegacy(ctx) {
             onLog(`✕ ${label} › ${z.name} — ${errText(errs)}`);
             continue;
           }
-          added++;
           counters.created++;
           // find the new zone's id for Undo: only an id that wasn't there
           // before, inside the group the zone went into — never a same-name
@@ -689,8 +694,11 @@ async function migrateShippingLegacy(ctx) {
         await sleep(200);
       }
     }
-    if (!added && !p.default) {
-      // keep product links of an existing custom profile current
+    if (!p.default && !ctx.dryRun && !canAssociateProfileVariants(groups, tGroups)) {
+      onLog(`  ⚠ ${label}: it has no shipping zones here, so its products weren't moved into it — copy Locations first, then run Shipping again`);
+    } else if (!p.default) {
+      // keep product links of an existing custom profile current (also when
+      // this run added zones to it)
       try {
         const { ids } = await profileVariantIds(ctx, p.id);
         for (let i = 0; i < ids.length && !ctx.dryRun; i += 250) {

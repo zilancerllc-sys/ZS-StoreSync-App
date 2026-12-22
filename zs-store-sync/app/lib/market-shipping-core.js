@@ -429,3 +429,17 @@ export function createdOptionId(beforeIds, afterOptions, key) {
   if (fresh.length === 1) return fresh[0].id;
   return null;
 }
+
+// Products moved into a custom delivery profile leave the General profile and
+// only get the custom profile's rates. So variants may be associated only when
+// that profile has rates on this store — or when it had none on the source
+// either (then nothing is lost compared with the source).
+//   sourceGroups: [{ ids: [target location ids], zones: [...] }] (mapped source groups)
+//   targetGroups: optional, the target profile's groups [{ zones: [...] }]
+export function canAssociateProfileVariants(sourceGroups, targetGroups = null) {
+  const src = sourceGroups || [];
+  const sourceHasRates = src.some((g) => (g?.zones || []).length);
+  if (!sourceHasRates) return true;
+  if (targetGroups) return targetGroups.some((g) => (g?.zones || []).length);
+  return src.some((g) => (g?.ids || []).length && (g?.zones || []).length);
+}
