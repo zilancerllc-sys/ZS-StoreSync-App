@@ -1026,5 +1026,6 @@
   "Switch to monthly billing": "Passa alla fatturazione mensile",
   "Switch to monthly at period end": "Passa al mensile a fine periodo",
   "That looks like a custom domain. Use the store's .myshopify.com address: open ZS Store Sync & Backup on that store, choose “Copy FROM this store”, and copy the address shown there.": "Sembra un dominio personalizzato. Usa l'indirizzo .myshopify.com del negozio: apri ZS Store Sync & Backup su quel negozio, scegli “Copia DA questo negozio” e copia l'indirizzo mostrato.",
-  "Enter the other store's address, like my-store.myshopify.com": "Inserisci l'indirizzo dell'altro negozio, come my-store.myshopify.com"
+  "Enter the other store's address, like my-store.myshopify.com": "Inserisci l'indirizzo dell'altro negozio, come my-store.myshopify.com",
+  "Until then you can still restore products from them below.": "Fino ad allora puoi ancora ripristinare i prodotti da questi backup qui sotto."
 }
