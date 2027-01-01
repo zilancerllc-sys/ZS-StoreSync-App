@@ -283,7 +283,9 @@ async function requeueInstantSync(job) {
         sourceShop: job.sourceShop,
         mode: "sync",
         scheduleId: null,
-        status: "failed",
+        // a run whose products step failed ends "partial" and is requeued too,
+        // so it counts towards the limit (manual partial syncs don't)
+        OR: [{ status: "failed" }, { status: "partial", instantSyncIds: { not: null } }],
         finishedAt: { gte: new Date(Date.now() - REQUEUE_WINDOW_MS) },
       },
     });
@@ -348,6 +350,19 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
     }
   };
 
+  // At the end of a run there is no later timer flush to retry a failed quota
+  // write, so it is tried up to 2 more times.
+  const flushQuotaFinal = async () => {
+    await flushQuota();
+    for (let attempt = 0; attempt < 2 && Object.values(pendingQuota).some((n) => n > 0); attempt++) {
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      await flushQuota();
+    }
+    if (Object.values(pendingQuota).some((n) => n > 0)) {
+      console.error(`[jobs] ${jobId}: quota not recorded:`, JSON.stringify(pendingQuota));
+    }
+  };
+
   // Flush logs every 2s so polling clients see live progress, and touch the row
   // at least every HEARTBEAT_MS so failStaleJobs can tell "still working" from
   // "machine went away".
@@ -362,7 +377,14 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
   // removes them newest first even when a whole batch lands in one write.
   const createdGids = [];
   const stamp = createdStamp();
-  const flushCreated = async () => {
+  // Chained like flushQuota: the final flush waits for a timer flush still in
+  // flight, so a batch that tick puts back is seen (and retried) by it.
+  let inFlightCreated = Promise.resolve();
+  const flushCreated = () => {
+    inFlightCreated = inFlightCreated.then(flushCreatedNow);
+    return inFlightCreated;
+  };
+  const flushCreatedNow = async () => {
     const batch = createdGids.splice(0);
     if (!batch.length) return;
     try {
@@ -533,7 +555,9 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
         },
       },
     });
-    await flushQuota();
+    // Timer flushes stop first so none is left running beside the final ones.
+    clearInterval(flusher);
+    await flushQuotaFinal();
     await flushCreatedFinal();
     await flushChunks(true);
     // one more try for a final chunk write that failed (readFullJobLog falls
@@ -547,7 +571,6 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
         ? `${result.created} new · ${result.updated} updated · ${result.skipped} unchanged`
         : result.summary;
 
-    clearInterval(flusher);
     await db.migrationJob.update({
       where: { id: jobId },
       data: {
@@ -567,11 +590,17 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
       where: { ownerShop: shop, sourceShop },
       data: { lastUsedAt: new Date() },
     });
+    // The products step itself failing (Shopify down, throttled) ends the run
+    // "partial" rather than in the catch below; its ids were already taken
+    // off the queue, so they go back the same way (bounded per hour).
+    if (instantSync && !result.stopped && result.failed > 0) {
+      await requeueInstantSync({ jobId, shop, sourceShop, mode, scheduleId, productFilter, instantSync });
+    }
     await notifyIfScheduled(scheduleId, jobId);
   } catch (err) {
     clearInterval(flusher);
     // Bill whatever the run managed to create before it died.
-    await flushQuota();
+    await flushQuotaFinal().catch(() => {});
     await flushCreatedFinal().catch(() => {});
     await flushChunks(true).catch(() => {});
     await db.migrationJob
