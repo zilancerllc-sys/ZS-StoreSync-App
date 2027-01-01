@@ -188,3 +188,20 @@ export function trialDaysUntil(until, now = Date.now()) {
   if (!Number.isFinite(ms) || ms <= 0) return 0;
   return Math.ceil(ms / (24 * 60 * 60 * 1000));
 }
+
+// Replacement behavior for a plan change billed now. Upgrades must take effect
+// at once: without an explicit value Shopify uses STANDARD, which defers an
+// annual → monthly replacement (e.g. Starter annual → Growth monthly) to the
+// end of the annual term. Other immediate changes keep Shopify's default.
+export function upgradeReplacementBehavior(isUpgradeChange) {
+  return isUpgradeChange ? "APPLY_IMMEDIATELY" : undefined;
+}
+
+// ACTIVE event whose subscription list couldn't be read. While the shop is
+// still installed (offline session exists) the lookup failure is transient:
+// answer "retry" (503) so Shopify resends it, instead of trusting the event
+// alone (it may be a deferred downgrade or a stale retry). Without a session
+// there is nothing to retry with, so apply the event as before.
+export function legacyActiveDecision({ installed }) {
+  return installed ? "retry" : "set";
+}

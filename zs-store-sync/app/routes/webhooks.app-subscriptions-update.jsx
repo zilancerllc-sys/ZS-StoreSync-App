@@ -6,6 +6,7 @@ import { isAffiliateEnabled, syncAffiliate } from "../lib/affiliate.server";
 import {
   planFromSubscriptionName,
   reconcileSubscriptionEvent,
+  legacyActiveDecision,
 } from "../lib/plan-state.js";
 
 const Q_ACTIVE_SUBSCRIPTIONS = `#graphql
@@ -121,6 +122,20 @@ export const action = async ({ request }) => {
   // "legacy": the subscription list couldn't be read (active === null), or (for an end event)
   // none of our plans is still active — the event-only logic below.
   if (status === "ACTIVE") {
+    // Lookup failed while the shop is still installed: a transient error, and
+    // the event alone can't tell a deferred downgrade or a stale retry from a
+    // real change. Answer 503 so Shopify retries (same as end events below).
+    if (active === null) {
+      // A DB error here throws (500) and Shopify retries.
+      const installed = await db.session.findFirst({
+        where: { shop, isOnline: false },
+        select: { id: true },
+      });
+      if (legacyActiveDecision({ installed: !!installed }) === "retry") {
+        console.warn("[billing] ACTIVE event deferred, subscription lookup failed:", { shop });
+        return new Response(null, { status: 503 });
+      }
+    }
     // Also applies deferred (APPLY_ON_NEXT_BILLING_CYCLE) downgrades when
     // they activate: setPlan clears any pendingPlan.
     await setPlan(shop, plan, gid, {

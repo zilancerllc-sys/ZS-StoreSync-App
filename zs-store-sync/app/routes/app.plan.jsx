@@ -20,6 +20,7 @@ import { isDevelopmentStore } from "../lib/billing-store.server.js";
 import {
   trialDaysUntil,
   otherLiveSubscription,
+  upgradeReplacementBehavior,
   SCHEDULABLE_STATUSES,
 } from "../lib/plan-state.js";
 import MigrationQuoteCard from "../components/MigrationQuoteCard";
@@ -328,11 +329,16 @@ export const action = async ({ request }) => {
     targetIdx <= currentIdx;
   const trialDays =
     afterCancel && !activeSub ? trialDaysUntil(usage.lockedUntil) : 0;
+  // Upgrades replace the current subscription at once (prorated). Without
+  // this Shopify's STANDARD default defers annual → monthly upgrades to the
+  // end of the annual term.
+  const replacementBehavior = upgradeReplacementBehavior(isUpgradeChange);
   await billing.request({
     plan: billingPlan,
     isTest,
     returnUrl,
     ...(trialDays > 0 ? { trialDays } : {}),
+    ...(replacementBehavior ? { replacementBehavior } : {}),
   });
 
   return null;
@@ -663,7 +669,9 @@ export default function Plan() {
   // attached), keeping us authenticated for both billing redirects and the
   // in-place free downgrade.
   const planFetcher = useFetcher();
-  const [annual, setAnnual] = useState(false);
+  // Start on the merchant's current billing interval, so an annual subscriber
+  // sees (and upgrades to) annual prices first.
+  const [annual, setAnnual] = useState(currentInterval === "annual");
 
   const submittingPlan =
     planFetcher.state !== "idle" ? planFetcher.formData?.get("plan") : null;
