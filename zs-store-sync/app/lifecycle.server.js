@@ -148,6 +148,11 @@ function pickApps(offset = 0, count = 3) {
 }
 
 // ─── Install ─────────────────────────────────────────────────────────────────
+// In-app chat hello and the team's alert; not awaited, never throws.
+function greetInChat(args) {
+  void import("./lib/chat-identity.server").then((m) => m.sayHelloOnInstall(args)).catch(() => {});
+}
+
 // Called from the afterAuth hook. Must never throw: a failure here cannot be
 // allowed to break the merchant's install.
 export async function onAppInstalled({ shop, admin }) {
@@ -168,7 +173,10 @@ export async function onAppInstalled({ shop, admin }) {
     if (existing) {
       // Back after an uninstall (before the 48h redact): a fresh install for the
       // owner dashboard. An ordinary re-auth of an installed store is not.
-      if (existing.uninstalledAt) logAppEvent(shop, "install", "reinstall");
+      if (existing.uninstalledAt) {
+        logAppEvent(shop, "install", "reinstall");
+        greetInChat({ admin, shop, email, kind: "reinstall" });
+      }
       await db.merchantContact.update({
         where: { shop },
         data: {
@@ -217,6 +225,7 @@ export async function onAppInstalled({ shop, admin }) {
       },
     });
     logAppEvent(shop, "install");
+    greetInChat({ admin, shop, email });
 
     if (!email) return { welcomed: false, reason: "no email available" };
 

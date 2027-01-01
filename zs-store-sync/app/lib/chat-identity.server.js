@@ -7,6 +7,7 @@
 // token = base64url(JSON payload) + "." + base64url(HMAC-SHA256(secret, body))
 // payload = { app, shop, name, email, store: {flat facts, <=30 keys}, exp }
 import crypto from "node:crypto";
+import { isNoEmail } from "./no-email.js";
 
 const TTL_S = 12 * 60 * 60;
 const FACTS_TTL_MS = 60 * 60 * 1000; // the shop's name/plan/country change rarely
@@ -102,4 +103,70 @@ export async function chatIdentity({ admin, shop, email, plan, setupP }) {
     console.error("[chat-identity]", e?.message || e);
     return null;
   }
+}
+
+// A store has just installed the app (owner, 2027-01-01, same as ZS Bundles): most stores that leave
+// do so within minutes. The chat gets a hello offering the free setup, waiting on the bubble when
+// the merchant first uses the page, and the team is told at once. Nothing is emailed to the
+// merchant. Stores the owner said not to contact are left out. Never throws.
+const WELCOME_URL = "https://support.zilancer.com/api/support/welcome";
+const HELLO_GAP_MS = 10 * 60 * 1000; // afterAuth can run twice at once
+const helloAt = new Map(); // shop -> ms
+export const INSTALL_HELLO = [
+  "Hi, thanks for installing ZS Store Sync & Backup!",
+  "",
+  "Want us to set up your first copy for you? It's free. Tell us which store you're copying from and what you'd like to move, and we'll help you get it running.",
+  "",
+  "The Free plan copies up to 30 products, 10 collections and 20 pages, so you can try it first. You don't need a card. Any question, just write here.",
+].join("\n");
+
+export async function sayHelloOnInstall({ admin, shop, email, kind = "install" }) {
+  if (!chatSecret() || isNoEmail({ shop, email })) return false;
+  if (Date.now() - (helloAt.get(shop) || 0) < HELLO_GAP_MS) return false;
+  helloAt.set(shop, Date.now());
+  try {
+    const f = await shopFacts(admin, shop);
+    if (isNoEmail({ shop, email: f.email })) return false;
+    const token = signChatToken({
+      app: "zs-store-sync",
+      shop,
+      purpose: "install",
+      kind,
+      message: INSTALL_HELLO,
+      name: f.name || shop.replace(/\.myshopify\.com$/, ""),
+      email: email || f.email || "",
+      store: flatStore({
+        storeName: f.name,
+        storeUrl: f.storeUrl,
+        appPlan: "free",
+        shopifyPlan: f.shopifyPlan,
+        country: f.country,
+        currency: f.currency,
+        installedAt: new Date().toISOString().slice(0, 10),
+      }),
+      exp: Math.floor(Date.now() / 1000) + 600,
+    });
+    for (let tries = 0; tries < 2; tries++) {
+      try {
+        const res = await fetch(WELCOME_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Support-App": "zs-store-sync" },
+          body: JSON.stringify({ token }),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (res.ok) {
+          console.log(`[install hello] ${shop}: sent (${kind})`);
+          return true;
+        }
+        console.error("[install hello]", res.status);
+        if (res.status < 500) return false;
+      } catch (e) {
+        console.error("[install hello]", e?.message || e);
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  } catch (e) {
+    console.error("[install hello]", e?.message || e);
+  }
+  return false;
 }
