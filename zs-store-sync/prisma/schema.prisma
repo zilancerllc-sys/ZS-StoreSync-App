@@ -184,6 +184,10 @@ model MigrationJob {
   // (drainPair takes them off PendingProductSync). Kept on the row so a run
   // whose machine died can still put them back (failStaleJobs). Null otherwise.
   instantSyncIds String? @db.Text
+  // What the run was started with ({ productFilter, options }), and how often it
+  // went on by itself after a server restart (jobs.server.js, resumeJob).
+  resumeJson    String?  @db.Text
+  resumeCount   Int      @default(0)
 
   startedAt     DateTime?
   finishedAt    DateTime?

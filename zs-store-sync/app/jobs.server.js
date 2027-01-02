@@ -9,7 +9,8 @@
 import db from "./db.server";
 import { unauthenticated } from "./shopify.server";
 import { runMigration } from "./migrator.server";
-import { consumeQuota, getUsage } from "./credits.server";
+import { consumeQuota, getUsage, filterAllowedTypes } from "./credits.server";
+import { getVerifiedConnection } from "./connection.server";
 import { backupWriter, purgeOldBackups } from "./backup.server";
 import { parsePriceRule, ruleIsActive, describePriceRule } from "./lib/price-rules.js";
 import { planHas } from "./lib/plan-features.js";
@@ -129,9 +130,31 @@ export async function failStaleJobs(shop) {
   const staleWhere = { shop, ...isStale() };
   const stale = await db.migrationJob.findMany({
     where: staleWhere,
-    select: { id: true, sourceShop: true, mode: true, scheduleId: true, instantSyncIds: true },
+    select: {
+      id: true, shop: true, sourceShop: true, mode: true, scheduleId: true, instantSyncIds: true,
+      dataTypes: true, resumeJson: true, resumeCount: true, cancelRequested: true,
+    },
   });
   for (const job of stale) {
+    // still going in this very process: only the database was away
+    if (working.has(job.id)) continue;
+    if (job.cancelRequested) {
+      // Stop was pressed and nobody was left to hear it
+      await db.migrationJob.updateMany({
+        where: { ...staleWhere, id: job.id },
+        data: { status: "stopped", finishedAt: new Date() },
+      });
+      continue;
+    }
+    if (canResume(job)) {
+      // claimed like the "failed" below: one server takes it
+      const mine = await db.migrationJob.updateMany({
+        where: { ...staleWhere, id: job.id, resumeCount: job.resumeCount },
+        data: { resumeCount: job.resumeCount + 1, status: "running" },
+      });
+      if (mine.count === 1) resumeJob({ ...job, resumeCount: job.resumeCount + 1 });
+      continue;
+    }
     const marked = await db.migrationJob.updateMany({
       where: { ...staleWhere, id: job.id },
       data: {
@@ -163,6 +186,56 @@ export async function failStaleJobs(shop) {
         .catch((err) => console.error("[schedules] lastError update failed:", err?.message || err));
       await notifyIfScheduled(job.scheduleId, job.id);
     }
+  }
+}
+
+// ─── Going on after a restart ─────────────────────────────────────────────────
+// A copy or sync that a deploy or crash cut off is started again with what it
+// was started with, in the same row: the same as "Run it again", which finds
+// what is there already and finishes a half-made product. At most RESUME_MAX
+// times, so a run that itself brings the server down ends as failed. Not for
+// undo, restore and preview runs, nor instant syncs (their ids are requeued).
+const RESUME_MAX = 2;
+// the runs this process is working on
+const working = new Set();
+const canResume = (job) =>
+  ["migrate", "sync"].includes(job.mode) && !!job.resumeJson && !job.instantSyncIds && (job.resumeCount || 0) < RESUME_MAX;
+
+async function resumeJob(job) {
+  const { shop, sourceShop, scheduleId, mode } = job;
+  working.add(job.id);
+  try {
+    const { productFilter = null, options = {} } = JSON.parse(job.resumeJson);
+    // everything the start checked can have changed since
+    if (!(await getVerifiedConnection(shop, sourceShop))) throw new Error("This store pairing was removed while the run was interrupted.");
+    const { allowed } = await filterAllowedTypes(shop, (job.dataTypes || "").split(",").filter(Boolean));
+    if (!allowed.length) throw new Error("Your plan no longer includes these data types.");
+    const usage = await getUsage(shop);
+    const limits = Object.fromEntries(
+      allowed.map((t) => [t, usage.allowsOverage ? Infinity : Math.max((usage.limits[t] || 0) - (usage.usage[t] || 0), 0)]),
+    );
+    const [chunks, last, row] = await Promise.all([
+      db.jobLogChunk.findMany({ where: { jobId: job.id }, orderBy: { seq: "asc" }, select: { linesJson: true } }),
+      db.jobLogChunk.findFirst({ where: { jobId: job.id }, orderBy: { seq: "desc" }, select: { seq: true } }),
+      db.migrationJob.findUnique({ where: { id: job.id }, select: { logJson: true } }),
+    ]);
+    const saved = chunks.flatMap((c) => parseLogsJson(c.linesJson));
+    await runJob(job.id, {
+      shop, sourceShop, types: allowed, limits, mode, scheduleId, productFilter, options, instantSync: false,
+      epoch: job.resumeCount,
+      earlier: { logs: mergeLogTail(saved, parseLogsJson(row?.logJson)), chunked: saved.length, seq: last ? last.seq + 1 : 0 },
+    });
+  } catch (err) {
+    console.error(`[jobs] ${job.id} not continued:`, err?.message || err);
+    await db.migrationJob
+      .updateMany({
+        where: { id: job.id, status: "running", resumeCount: job.resumeCount },
+        data: { status: "failed", error: String(err?.message || err).slice(0, 500), finishedAt: new Date() },
+      })
+      .catch(() => {});
+    await notifyIfScheduled(scheduleId, job.id);
+  } finally {
+    working.delete(job.id);
   }
 }
 
@@ -239,6 +312,7 @@ export async function startMigrationJob({
         status: "running",
         startedAt: new Date(),
         scheduleId,
+        resumeJson: JSON.stringify({ productFilter, options }),
         // read back by failStaleJobs if this machine dies mid-run
         instantSyncIds:
           instantSync && productFilter?.ids?.length ? JSON.stringify(productFilter.ids.map(String)) : null,
@@ -253,9 +327,10 @@ export async function startMigrationJob({
   }
 
   // fire-and-forget: the runner keeps going after this request responds
+  working.add(job.id);
   runJob(job.id, { shop, sourceShop, types, limits, mode, scheduleId, productFilter, options, instantSync }).catch((err) => {
     console.error(`Migration job ${job.id} crashed:`, err);
-  });
+  }).finally(() => working.delete(job.id));
 
   return job.id;
 }
@@ -327,8 +402,10 @@ async function requeueInstantSync(job) {
   }
 }
 
-async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId, productFilter, options, instantSync }) {
-  const logs = [];
+async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId, productFilter, options, instantSync, epoch = 0, earlier = null }) {
+  const logs = earlier ? [...earlier.logs] : [];
+  // this runner's row: not one that another server went on with since
+  const mine = { id: jobId, resumeCount: epoch };
   let dirty = false;
   const onLog = (msg) => {
     // Single chokepoint: job logs are persisted and shown on History, so every
@@ -420,8 +497,8 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
 
   // Full-log chunks (see readFullJobLog). Writes are chained so chunk rows
   // land in order and a failed write is retried by the next one.
-  let chunkedUpTo = 0;
-  let chunkSeq = 0;
+  let chunkedUpTo = earlier?.chunked || 0;
+  let chunkSeq = earlier?.seq || 0;
   let chunkWrite = Promise.resolve();
   const flushChunks = (final = false) => {
     chunkWrite = chunkWrite.then(async () => {
@@ -448,12 +525,12 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
     flushCreated();
     flushChunks();
     db.migrationJob
-      .findUnique({ where: { id: jobId }, select: { cancelRequested: true, status: true } })
+      .findUnique({ where: { id: jobId }, select: { cancelRequested: true, status: true, resumeCount: true } })
       .then((j) => {
         // No longer "running": after minutes without the database this run was
         // given up as dead, and the merchant may have started it again. Two
         // runs at once could make items twice, so this one ends.
-        if (!j || j.cancelRequested || (j.status && j.status !== "running")) stopRequested = true;
+        if (!j || j.cancelRequested || (j.status && j.status !== "running") || (j.resumeCount ?? epoch) !== epoch) stopRequested = true;
       })
       .catch(() => {});
     if (dirty) {
@@ -461,7 +538,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
       lastWriteAt = Date.now();
       db.migrationJob
         .updateMany({
-          where: { id: jobId, status: "running" },
+          where: { ...mine, status: "running" },
           data: { logJson: safeLogsJson(logs) },
         })
         .catch(() => {});
@@ -470,12 +547,15 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
       // No content change — this exists purely to bump updatedAt.
       db.migrationJob
         .updateMany({
-          where: { id: jobId, status: "running" },
+          where: { ...mine, status: "running" },
           data: { status: "running" },
         })
         .catch(() => {});
     }
   }, 2000);
+  if (earlier) {
+    onLog("↻ The server was restarted, so this run was interrupted for a few minutes. It goes on by itself now: what was already copied is found and skipped.");
+  }
 
   try {
     // Offline tokens expire after about an hour; these clients refresh
@@ -581,10 +661,11 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
         ? `${result.created} new · ${result.updated} updated · ${result.skipped} unchanged`
         : result.summary;
     const limitNote = result.limitReached ? " · monthly plan limit reached, the rest was not copied" : "";
+    const resumeNote = earlier ? " · interrupted once by a restart, so items copied before that count as already here" : "";
 
     clearInterval(flusher);
-    await db.migrationJob.update({
-      where: { id: jobId },
+    const ended = await db.migrationJob.updateMany({
+      where: mine,
       data: {
         status: result.stopped ? "stopped" : result.failed > 0 ? "partial" : "completed",
         itemCount: result.total,
@@ -592,12 +673,13 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
         updatedCount: result.updated,
         skippedCount: result.skipped,
         failedCount: result.failed,
-        summary: summary + limitNote,
+        summary: summary + limitNote + resumeNote,
         statsJson: JSON.stringify(result.statsByType || {}),
         logJson: safeLogsJson(logs),
         finishedAt: new Date(),
       },
     });
+    if (!ended.count) return; // another server goes on with it
     await db.storeConnection.updateMany({
       where: { ownerShop: shop, sourceShop },
       data: { lastUsedAt: new Date() },
@@ -609,9 +691,9 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
     await flushQuota();
     await flushCreatedFinal().catch(() => {});
     await flushChunks(true).catch(() => {});
-    await db.migrationJob
-      .update({
-        where: { id: jobId },
+    const ended = await db.migrationJob
+      .updateMany({
+        where: mine,
         data: {
           status: "failed",
           error: String(err?.message || err).slice(0, 500),
@@ -619,7 +701,8 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
           finishedAt: new Date(),
         },
       })
-      .catch(() => {});
+      .catch(() => null);
+    if (ended && !ended.count) return; // another server goes on with it
     await requeueInstantSync({ jobId, shop, sourceShop, mode, scheduleId, productFilter, instantSync });
     // A scheduled run that died is exactly the case the merchant cannot see
     // for themselves, so this path always notifies.

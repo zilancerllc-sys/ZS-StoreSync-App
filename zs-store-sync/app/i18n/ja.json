@@ -1196,5 +1196,9 @@
   "HS code": "HSコード",
   "Product photos, and images inside product and collection descriptions, pages and blog posts, are copied. Texts copied before January 2027, and images in metafields or theme sections, can still load from the old store's file address and may stop working when that store is closed. Before you close it, run Sync Changes once for the older texts, and look at the rest.": "商品写真と、商品・コレクションの説明文、ページ、ブログ記事の中の画像はコピーされます。2027年1月より前にコピーした文章や、メタフィールド・テーマセクション内の画像は、元のストアのファイルから読み込まれ続けることがあり、そのストアを閉鎖すると表示されなくなる可能性があります。閉鎖する前に、古い文章については「変更を同期」を一度実行し、残りを確認してください。",
   "Catalogs left as drafts": "下書きのままのカタログ",
-  "A market or B2B catalog whose prices or product list couldn't be copied in full is left as a draft, so nobody sees wrong prices or products. Open it, check its products and prices, then set it to Active.": "価格または商品リストをすべてコピーできなかったマーケット・B2Bカタログは、誤った価格や商品が表示されないよう下書きのままになります。開いて商品と価格を確認し、「有効」に設定してください。"
+  "A market or B2B catalog whose prices or product list couldn't be copied in full is left as a draft, so nobody sees wrong prices or products. Open it, check its products and prices, then set it to Active.": "価格または商品リストをすべてコピーできなかったマーケット・B2Bカタログは、誤った価格や商品が表示されないよう下書きのままになります。開いて商品と価格を確認し、「有効」に設定してください。",
+  "This can't be undone for: {types}. What this store has now is replaced by the source store's version, and no copy of it is kept. If you changed any of these on this store only, leave them out.": "次の項目は元に戻せません：{types}。このストアの現在の内容はコピー元ストアの内容に置き換えられ、控えは保存されません。このストアだけで変更したものがある場合は、選択から外してください。",
+  "This happens again on every automatic run.": "自動実行のたびに同じ処理が行われます。",
+  "This store pairing was removed while the run was interrupted.": "処理が中断している間に、このストアの連携が解除されました。",
+  "Your plan no longer includes these data types.": "ご利用のプランには、これらのデータの種類が含まれなくなりました。"
 }

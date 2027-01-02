@@ -23,11 +23,12 @@ import {
 } from "../schedule-config";
 import { brandStyles } from "./zs-styles.js";
 import { useT } from "../i18n";
-import { ProductFilterFields, NewTypeNotes } from "../components/ProductFilterFields";
+import { ProductFilterFields, NewTypeNotes, OverwriteNote } from "../components/ProductFilterFields";
 import { setInstantSync } from "../instant-sync.server";
 import { StopRunButton } from "../components/StopRunButton";
 import ConfirmPanel from "../components/ConfirmPanel";
 import { runInProgress, runTone } from "../lib/admin-ui.js";
+import { planHas } from "../lib/plan-features.js";
 import { productFilterFromForm } from "../lib/product-filter";
 import { tStatus } from "../lib/status-text.js";
 import { pickedForSource, frequencyForSchedule } from "../lib/sync-schedule-ui.js";
@@ -513,6 +514,7 @@ export default function Sync() {
                   <input type="hidden" name="types" value={picked.join(",")} />
                   {picked.includes("products") && <ProductFilterFields key={src} sourceShop={src} />}
                   <NewTypeNotes picked={picked} />
+                  <OverwriteNote picked={picked} keepsBackups={planHas(plan, "backups")} />
                   <button className="zs-btn" disabled={busy || picked.length === 0}>
                     {busy ? (<><Loader2 size={15} className="zs-spin" /> {t("Syncing…")}</>) : (<><Zap size={15} /> {t("Sync Now")}</>)}
                   </button>
@@ -898,6 +900,9 @@ function AutoSyncCard({
               </label>
             )}
 
+            <div style={{ flexBasis: "100%" }}>
+              <OverwriteNote picked={picked} keepsBackups={planHas(plan, "backups")} auto />
+            </div>
             <button className="zs-btn" disabled={saving || picked.length === 0}>
               {saving ? (
                 <>

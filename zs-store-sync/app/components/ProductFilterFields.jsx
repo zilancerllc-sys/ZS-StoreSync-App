@@ -1,10 +1,37 @@
 import { useState } from "react";
 import { useFetcher } from "react-router";
+import { AlertCircle } from "lucide-react";
 import { useT } from "../i18n";
 
 // Optional fields inside the Migrate and Sync run forms; read on the server by
 // productFilterFromForm (app/lib/product-filter.js).
 // What the two overwrite-style data types do, shown once they're picked.
+// What a sync replaces here for good: nothing of it is kept for a restore.
+// Without a paid plan that is true of every type a sync updates.
+const NOT_KEPT = { inventory: "Stock levels", metaobjects: "Metaobjects", translations: "Translations", customers: "Customers" };
+const KEPT_WHEN_PAID = {
+  products: "Products", collections: "Collections", pages: "Pages", blogPosts: "Blog Posts", menus: "Menus",
+  redirects: "Redirects", metafields: "Metafields", policies: "Store policies",
+};
+export function overwrittenForGood(picked, keepsBackups) {
+  const names = { ...NOT_KEPT, ...(keepsBackups ? {} : KEPT_WHEN_PAID) };
+  return picked.filter((id) => names[id]).map((id) => names[id]);
+}
+export function OverwriteNote({ picked, keepsBackups, auto = false }) {
+  const t = useT();
+  const names = overwrittenForGood(picked, keepsBackups).map((n) => t(n)).join(", ");
+  if (!names) return null;
+  return (
+    <div className="zs-banner warn" style={{ marginBottom: 14 }}>
+      <AlertCircle size={16} />
+      <span>
+        {t("This can't be undone for: {types}. What this store has now is replaced by the source store's version, and no copy of it is kept. If you changed any of these on this store only, leave them out.", { types: names })}
+        {auto ? ` ${t("This happens again on every automatic run.")}` : ""}
+      </span>
+    </div>
+  );
+}
+
 export function NewTypeNotes({ picked }) {
   const t = useT();
   const note = { margin: "8px 0", fontSize: 12.5, color: "#706455" };

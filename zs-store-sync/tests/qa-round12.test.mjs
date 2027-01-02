@@ -2,7 +2,8 @@
 // copies that go on by themselves after a restart.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { client, conn, load, product, runEngine, sourceStore, targetStore, variant } from "./helpers/engine-harness.mjs";
+import { stub, client, conn, load, product, runEngine, sourceStore, targetStore, variant } from "./helpers/engine-harness.mjs";
+import { memoryDb } from "./helpers/memory-db.mjs";
 
 const SRC = "//cdn.shopify.com/s/files/1/0639/6657/6725/files/";
 const shop = { TextImagesShop: { shop: { id: "gid://shopify/Shop/63966576725", myshopifyDomain: "src.myshopify.com", primaryDomain: { host: "old.com" } } } };
@@ -113,3 +114,71 @@ for (const [name, over] of Object.entries({
     assert.ok(r.failed > 0);
   });
 }
+
+// ── a copy cut off by a restart goes on by itself ───────────────────────────
+const SHOP = "own.myshopify.com", FROM = "src.myshopify.com";
+const waitFor = async (ok) => { for (const end = Date.now() + 8000; !ok() && Date.now() < end; ) await new Promise((f) => setImmediate(f)); };
+function rig(row = {}, { verified = true, plan = "pro" } = {}) {
+  const tables = Object.fromEntries("session subscription jobCreatedItem jobLogChunk mediaLink productLink syncBackup usageCounter syncSchedule pendingProductSync".split(" ").map((t) => [t, {}]));
+  const old = new Date(Date.now() - 5 * 3600e3);
+  const db = memoryDb({
+    ...tables,
+    subscription: { rows: [{ id: "s", shop: SHOP, plan, status: "active" }] },
+    storeConnection: { rows: [{ id: "c", ownerShop: SHOP, sourceShop: FROM, codeVerified: verified }] },
+    migrationJob: { rows: [{
+      id: "j", shop: SHOP, sourceShop: FROM, mode: "migrate", dataTypes: "products", status: "running", createdAt: old,
+      updatedAt: new Date(Date.now() - 180e3), resumeCount: 0, resumeJson: JSON.stringify({ productFilter: null, options: {} }),
+      logJson: JSON.stringify(["first line"]), ...row,
+    }] },
+  });
+  db.storeConnection.findUnique = async () => db.tables.storeConnection[0];
+  stub.db = new Proxy(db, { get: (d, k) => d[k] ?? new Proxy({}, { get: () => async () => null }) });
+  const target = targetStore([{ id: "gid://shopify/Product/1", handle: "p1", title: "P1", status: "ACTIVE", vs: [{ id: "V1", sku: "S1", price: "10.00", title: "Default Title", selectedOptions: [] }] }]);
+  const sent = [];
+  const real = target.graphql;
+  target.graphql = (q, o) => { if (/mutation CreateProduct/.test(q)) sent.push(o.variables.product.handle); return real.call(target, q, o); };
+  const source = sourceStore([item(1, "x"), item(2, "x")]);
+  stub.admin = async (s) => ({ admin: s === FROM ? source : target });
+  return { job: db.tables.migrationJob[0], sent, db };
+}
+test("a copy cut off by a restart goes on in the same row; what is there is not made twice", async () => {
+  const J = await load("jobs.server.js");
+  const { job, sent } = rig();
+  await Promise.all([J.failStaleJobs(SHOP), J.failAllStaleJobs(), J.failStaleJobs(SHOP)]);
+  await waitFor(() => job.finishedAt);
+  assert.equal(job.status, "completed", job.logJson);
+  assert.deepEqual(sent, ["p2"]);
+  assert.equal(job.resumeCount, 1);
+  const log = JSON.parse(job.logJson);
+  assert.equal(log[0], "first line");
+  assert.ok(log.some((l) => /goes on by itself/.test(l)));
+});
+test("a run is not started again a third time, when Stop was pressed, or when it is a preview, undo or instant sync", async () => {
+  const J = await load("jobs.server.js");
+  for (const [row, status] of [
+    [{ resumeCount: 2 }, "failed"], [{ cancelRequested: true }, "stopped"], [{ mode: "dryrun" }, "failed"], [{ mode: "undo" }, "failed"],
+    [{ instantSyncIds: '["1"]', mode: "sync" }, "failed"], [{ resumeJson: null }, "failed"],
+  ]) {
+    const { job, sent } = rig(row);
+    await J.failStaleJobs(SHOP);
+    await waitFor(() => job.finishedAt);
+    assert.equal(job.status, status, JSON.stringify(row));
+    assert.equal(sent.length, 0);
+  }
+});
+test("a run doesn't go on when the stores were disconnected or the plan no longer covers it", async () => {
+  const J = await load("jobs.server.js");
+  for (const [row, opt, error] of [[{}, { verified: false }, /pairing was removed/], [{ dataTypes: "b2b" }, { plan: "free" }, /plan no longer/]]) {
+    const { job, sent } = rig(row, opt);
+    await J.failStaleJobs(SHOP);
+    await waitFor(() => job.finishedAt);
+    assert.equal(job.status, "failed");
+    assert.match(job.error, error);
+    assert.equal(sent.length, 0);
+  }
+});
+test("the sync page names what is overwritten for good before the sync is started", async () => {
+  const { overwrittenForGood } = await load("components/ProductFilterFields.jsx");
+  assert.deepEqual(overwrittenForGood(["products", "inventory", "metaobjects", "translations"], true), ["Stock levels", "Metaobjects", "Translations"]);
+  assert.deepEqual(overwrittenForGood(["products", "pages", "files"], false), ["Products", "Pages"]);
+});

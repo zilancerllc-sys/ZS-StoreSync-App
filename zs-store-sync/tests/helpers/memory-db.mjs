@@ -51,7 +51,7 @@ export function memoryDb(models) {
       return out.slice(0, take ?? Infinity).map((r) => ({ ...r }));
     };
     const insert = (data) => {
-      const r = { id: `${name}-${++n}`, createdAt: new Date(), ...defaults(), ...data };
+      const r = { id: `${name}-${++n}`, createdAt: new Date(), ...(name === "migrationJob" && { resumeCount: 0 }), ...defaults(), ...data };
       if (clash(r)) throw Object.assign(new Error(`unique constraint on ${name}`), { code: "P2002" });
       table.push(r);
       return { ...r };

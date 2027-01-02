@@ -112,6 +112,9 @@ export const STATUS_LINES = [
   "stock levels could not be read in full",
   "it is a draft or archived on the source store, and an active product there has the same SKU or barcode",
   "not reached in this round",
+  // a copy that could not go on after a restart (jobs.server.js)
+  "This store pairing was removed while the run was interrupted.",
+  "Your plan no longer includes these data types.",
   "on more than one variant each, so their stock isn't copied: give each variant its own SKU, or the product the same handle and options on both stores",
 ];
 
