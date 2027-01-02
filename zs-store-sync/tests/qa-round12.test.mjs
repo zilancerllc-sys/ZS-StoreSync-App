@@ -196,3 +196,10 @@ test("owner page: a store that only ran a preview doesn't count as having copied
   assert.equal(rows[0].jobsDone, 0);
   assert.equal(rows[0].stuck, true);
 });
+test("a text made to keep the search for images busy is done quickly", async () => {
+  const { textImages } = await load("lib/text-images.js");
+  const t = textImages({ gql: async () => ({ shop: { id: "gid://shopify/Shop/1" } }), sleep: async () => {} });
+  const at = Date.now();
+  for (const s of ["/".repeat(500000), "//a".repeat(170000)]) assert.equal((await t.move(s)).html, s);
+  assert.ok(Date.now() - at < 5000, `${Date.now() - at} ms`);
+});

@@ -21,7 +21,9 @@ const Q_READY = `#graphql
     nodes(ids: $ids) { ... on MediaImage { id fileStatus image { url } } }
   }`;
 
-const IMAGE_URL = /(?:https?:)?\/\/[^\s"'<>()\\]+?\.(?:png|jpe?g|gif|webp|avif|heic)(?:\?[^\s"'<>()\\]*)?(?=[\s"'<>(),\\]|$)/gi;
+// (at most 600 characters a name: a text of nothing but slashes must not keep
+// the server busy)
+const IMAGE_URL = /(?:https?:)?\/\/(?!\/)[^\s"'<>()\\]{1,600}?\.(?:png|jpe?g|gif|webp|avif|heic)(?:\?[^\s"'<>()\\]*)?(?=[\s"'<>(),\\]|$)/gi;
 const pathOf = (url) => url.split("?")[0].replace(/^https?:/i, "");
 export const textImageKey = (url) => `text:${createHash("sha1").update(pathOf(url)).digest("hex")}`;
 

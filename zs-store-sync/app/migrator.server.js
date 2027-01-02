@@ -1770,7 +1770,7 @@ async function migrateProducts(ctx) {
       continue;
     }
 
-    if (ctx.mode === "sync" || !existing) p.descriptionHtml = await ctx.moveTextImages(p.descriptionHtml, existing);
+    if (existing ? ctx.mode === "sync" : !variantLimit) p.descriptionHtml = await ctx.moveTextImages(p.descriptionHtml, existing);
 
     const realOptions = hasRealOptions(p);
     const product = {
