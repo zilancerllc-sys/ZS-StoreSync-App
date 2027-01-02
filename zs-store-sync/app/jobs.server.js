@@ -482,6 +482,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
       onLog,
       onConsume,
       onCreated: (gid) => createdGids.push({ gid, createdAt: stamp() }),
+      saveCreated: flushCreated,
       productQuery: productSearchQuery(productFilter),
       shouldStop: () => stopRequested,
       priceRule,

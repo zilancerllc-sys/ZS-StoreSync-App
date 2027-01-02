@@ -767,7 +767,7 @@ const Q_TARGET_PRODUCT_VARIANTS = `#graphql
       variants(first: 250, after: $cursor) {
         pageInfo { hasNextPage endCursor }
         edges { node {
-          id sku title
+          id sku title price
           selectedOptions { name value }
         } }
       }
@@ -1408,6 +1408,39 @@ function pricePreview(ctx, p, existing) {
   return ` — price ${v.price} → ${fields.price}${more > 0 ? ` (+${more} more variant${more === 1 ? "" : "s"})` : ""}`;
 }
 
+// Statuses a shopper can't buy from. A product goes from one of these to a
+// live one only after its variants are right (an empty copy has a $0.00 one).
+const OFF_SALE = new Set(["DRAFT", "ARCHIVED"]);
+
+// → what went wrong, or null. Setting a status twice is harmless, so a call
+// that got no answer is simply sent again.
+async function setProductStatus(ctx, id, status) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const d = await gql(ctx.target, M_PRODUCT_UPDATE, { product: { id, status } });
+      const errs = d?.productUpdate?.userErrors;
+      return errs?.length ? errText(errs) : null;
+    } catch (err) {
+      if (attempt >= 3) return String(err.message).slice(0, 100);
+      await sleep(2000 * attempt);
+    }
+  }
+}
+
+// A copy this pairing started and never finished (the server stopped between
+// productCreate and its variants): still a draft with Shopify's $0.00
+// placeholder. Migrate finishes it instead of skipping it as "exists".
+async function isUnfinishedCopy(ctx, existing, p) {
+  if (existing.status !== "DRAFT" || p.status === "DRAFT" || !ctx.isCreatedItem) return false;
+  try {
+    if (!(await ctx.isCreatedItem(existing.id))) return false;
+    const vs = (await readTargetVariants(ctx, existing.id))?.variants?.edges || [];
+    return vs.length === 1 && !vs[0].node.sku && Number(vs[0].node.price) === 0;
+  } catch {
+    return false;
+  }
+}
+
 async function migrateProducts(ctx) {
   const { source, target, onLog, counters, consume } = ctx;
 
@@ -1490,9 +1523,12 @@ async function migrateProducts(ctx) {
     // EXISTING item: sync mode updates it (overwrite), migrate mode skips it.
     if (existing) {
       if (ctx.mode !== "sync") {
-        counters.skipped++;
-        onLog(`↪︎ Skipped (exists): ${p.title}${ctx.dryRun ? pricePreview(ctx, p, true) : ""}`);
-        continue;
+        if (ctx.dryRun || !(await isUnfinishedCopy(ctx, existing, p))) {
+          counters.skipped++;
+          onLog(`↪︎ Skipped (exists): ${p.title}${ctx.dryRun ? pricePreview(ctx, p, true) : ""}`);
+          continue;
+        }
+        onLog(`  … finishing ${p.title}, which an earlier run was stopped on`);
       }
       const input = productUpdateInput(product, existing.id);
       // Keep what this store has before overwriting it (paid plans): taken
@@ -1513,6 +1549,9 @@ async function migrateProducts(ctx) {
       // product fields the same here already: not sent; the product is
       // counted below, once its variants, media and channels are done
       const detailsUnchanged = await syncUnchanged(ctx, "product", existing.id, input);
+      // off sale here, live on the source: goes live after its variants
+      const goLive = OFF_SALE.has(existing.status) && !OFF_SALE.has(product.status);
+      if (goLive) delete input.status;
       let channelChanges = 0;
       let detailsFailed = false; // already logged and counted
       if (detailsUnchanged) {
@@ -1531,7 +1570,7 @@ async function migrateProducts(ctx) {
             detailsFailed = true;
             counters.failed++;
             onLog(`✕ Update failed: ${p.title} — ${errText(uerrs)}`);
-          } else {
+          } else if (!goLive) {
             await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
           }
         } catch (err) {
@@ -1545,10 +1584,21 @@ async function migrateProducts(ctx) {
 
       // Variants are synced independently of the product update: a metafield or
       // core-field problem above must not silently skip them.
-      const { sent: variantsSent, problem: variantProblem } = await syncVariants(ctx, existing.id, p);
+      const variants = await syncVariants(ctx, existing.id, p);
+      const variantsSent = variants.sent;
+      let variantProblem = variants.problem;
       // media the source has and this product lacks, then variant images
       const mediaAdded = await addMissingMedia(ctx, existing.id, p);
       const imagesLinked = await linkVariantMedia(ctx, existing.id, p);
+      if (goLive && !detailsFailed) {
+        if (!variantProblem) {
+          const notLive = await setProductStatus(ctx, existing.id, product.status);
+          if (notLive) variantProblem = `it couldn't be set to ${product.status} (${notLive})`;
+          else await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
+        } else {
+          onLog(`  ⚠ ${p.title} stays off sale until its variants are right`);
+        }
+      }
       if (detailsFailed) {
         /* counted above */
       } else if (variantProblem) {
@@ -1585,11 +1635,15 @@ async function migrateProducts(ctx) {
       continue;
     }
 
+    // Created as a draft and made live at the end: productCreate leaves a
+    // $0.00 placeholder variant, which must never be on sale, not even when
+    // this server stops before the real variants are in.
+    let createdId = null;
     try {
       const firstMedia = media.slice(0, MEDIA_BATCH);
       // same degradation as the update path: keep the product, drop the
       // metafields Shopify wouldn't accept
-      const { data, errs } = await sendDroppingBadMetafields(ctx, p.title, product, async (input) => {
+      const { data, errs } = await sendDroppingBadMetafields(ctx, p.title, { ...product, status: "DRAFT" }, async (input) => {
         const d = await gql(target, M_PRODUCT_CREATE, { product: input, media: firstMedia });
         return { data: d, errs: d?.productCreate?.userErrors };
       });
@@ -1602,6 +1656,11 @@ async function migrateProducts(ctx) {
       }
 
       const newProduct = data?.productCreate?.product;
+      if (!newProduct?.id) throw new Error("Shopify didn't return the new product");
+      // recorded before anything else is sent, so Undo and a later run know it
+      createdId = newProduct.id;
+      ctx.record(createdId);
+      await ctx.saveCreated();
       const sourceVariants = (p.variants?.edges || []).map((e) => e.node);
 
       // which target media copies which source media (MediaLink), so a later
@@ -1674,19 +1733,11 @@ async function migrateProducts(ctx) {
       }
       if (variantProblem) {
         // the product exists with a placeholder (or partial) set of variants:
-        // kept as a draft, off every channel, and counted as failed. A sync
-        // run fixes its variants and gives it the source's status again.
-        let drafted = false;
-        try {
-          const dr = await gql(target, M_PRODUCT_UPDATE, { product: { id: newProduct.id, status: "DRAFT" } });
-          drafted = !dr?.productUpdate?.userErrors?.length;
-        } catch {
-          drafted = false;
-        }
+        // it stays the draft it was created as, and is counted as failed. A
+        // sync run fixes its variants and gives it the source's status.
         counters.failed++;
-        ctx.record(newProduct.id); // for Undo (not counted against quota)
         onLog(
-          `✕ Failed: ${p.title} — its variants couldn't be copied (${variantProblem}). ${drafted ? "Left as a draft on no sales channel" : "Couldn't set it to draft — check it before selling"}; run a sync to finish it.`,
+          `✕ Failed: ${p.title} — its variants couldn't be copied (${variantProblem}). Left as a draft; run a sync to finish it.`,
         );
         await sleep(200);
         continue;
@@ -1695,13 +1746,23 @@ async function migrateProducts(ctx) {
       // each variant gets its image, as on the source
       if (newProduct?.id) await linkVariantMedia(ctx, newProduct.id, p, mediaPairs);
 
+      if (product.status !== "DRAFT") {
+        const notLive = await setProductStatus(ctx, newProduct.id, product.status);
+        if (notLive) {
+          counters.failed++;
+          onLog(`✕ Failed: ${p.title} — copied, but it couldn't be set to ${product.status} (${notLive}). Left as a draft; run a sync to finish it.`);
+          await sleep(200);
+          continue;
+        }
+      }
+
       // mirror the source: the same sales channels, nothing more
       if (newProduct?.id) {
         await mirrorChannels(ctx, p.id, newProduct.id, p.title, !!p.publishedAt);
       }
 
       counters.created++;
-      consume(newProduct?.id);
+      consume(); // already recorded for Undo above
       onLog(
         `✓ Created: ${p.title} (${sourceVariants.length} variant${sourceVariants.length === 1 ? "" : "s"})`,
       );
@@ -1712,6 +1773,19 @@ async function migrateProducts(ctx) {
     } catch (err) {
       counters.failed++;
       onLog(`✕ Error: ${p.title} — ${String(err.message).slice(0, 120)}`);
+      // No answer, but it may have been made: nothing here had this handle a
+      // moment ago, so a draft that has it now is this run's. Record it.
+      if (!createdId && p.handle) {
+        const made = await gql(target, Q_TARGET_PRODUCT_BY_HANDLE, { handle: p.handle })
+          .then((d) => d?.productByHandle)
+          .catch(() => null);
+        if (made?.status === "DRAFT" && made.title === p.title) {
+          createdId = made.id;
+          ctx.record(createdId);
+          await ctx.saveCreated();
+        }
+      }
+      if (createdId) onLog(`  ⚠ ${p.title} was left as an unfinished draft — run this again to finish it, or Undo to remove it`);
     }
 
     await sleep(200); // pace writes
@@ -8249,6 +8323,8 @@ export async function runMigration({
   // products(query:) string narrowing which source products are copied
   // Fired with the gid of every item created, for Undo.
   onCreated = () => {},
+  // writes the recorded ids down now rather than with the next batch
+  saveCreated = async () => {},
   productQuery = null,
   // true once the merchant pressed Stop. Every module already checks quota
   // before each item, so stopping goes through those same checks.
@@ -8349,6 +8425,7 @@ export async function runMigration({
         onLog(`↪︎ Skipped (quota reached, not created): ${name}`);
       }
     },
+    saveCreated,
     // record a created item for Undo without counting it against quota
     // (a market's catalog, a company's price list...)
     record: (gid) => {
