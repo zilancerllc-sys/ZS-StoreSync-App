@@ -98,9 +98,19 @@ test("shipping: a refused link is said", async () => {
   assert.ok(r.logs.some((l) => /Profile is locked/.test(l)), r.logs.join("\n"));
 });
 test("shipping: another product of this store with the same SKU isn't moved", async () => {
-  const s = shipping({ here: { product: { id: "TV2", title: "Large", sku: "OTHER" }, MoreTVSku: { productVariants: conn([{ id: "OWN", sku: "ANV" }]) } } });
+  const s = shipping({ here: { product: { id: "TV2", title: "Large", sku: "OTHER" }, TVariantBySku: { productVariants: conn([{ id: "OWN", sku: "ANV" }]) } } });
   await s.go();
   assert.equal(s.target.sent("MoreProfileUpdate").length, 0);
+});
+test("shipping: a SKU is found behind more than ten similar ones", async () => {
+  const all = [...Array.from({ length: 300 }, (_, i) => ({ id: `Z${i}`, sku: `ANV-${i}` })), { id: "TV", sku: "ANV" }];
+  const s = shipping({ here: { product: null, TVariantBySku: ({ cursor }, query) => {
+    const n = Number(/productVariants\(first: (\d+)/.exec(query)[1]);
+    const a = Number(cursor || 0);
+    return { productVariants: { nodes: all.slice(a, a + n), pageInfo: { hasNextPage: a + n < all.length, endCursor: String(a + n) } } };
+  } } });
+  await s.go();
+  assert.deepEqual(s.target.sent("MoreProfileUpdate").map((v) => v.profile.variantsToAssociate), [["TV"]]);
 });
 
 test("B2B: a contact is linked to the customer with exactly that email", async () => {

@@ -24,7 +24,7 @@ import {
 } from "./lib/collection-sources";
 import { completeProduct, mediaInputs, chunk, MAX_VARIANTS } from "./lib/product-paging.js";
 import { variantSellingFields } from "./lib/variant-selling.js";
-import { exactSkuHit, onlySkuHit } from "./lib/sku-match.js";
+import { sameSku } from "./lib/sku-match.js";
 import { pageRest, loadOnce } from "./lib/paging.js";
 import { classifyGqlError, TRANSIENT_RETRIES, transientDelayMs, isMutation, isSafeToResendMutation } from "./lib/gql-errors.js";
 import { orderCreateInput, orderFallbackInput, draftOrderInput, refundedQuantities, needsRefundRead } from "./lib/order-input.js";
@@ -507,7 +507,7 @@ async function targetPublishedIds(ctx, targetId) {
 // before it: { published: [ids], unpublished: [ids] }, or null for nothing.
 // What was read is kept for mirrorChannels, so it isn't read twice and only
 // what is in the backup is changed.
-async function plannedChannelChanges(ctx, sourceId, targetId) {
+async function plannedChannelChanges(ctx, sourceId, targetId, publishedFallback) {
   const read = (ctx._channelsRead = { targetId, names: null, on: null });
   try {
     const nodes = (await gql(ctx.source, Q_SOURCE_CHANNELS, { id: sourceId }))?.node?.resourcePublications?.nodes;
@@ -516,7 +516,13 @@ async function plannedChannelChanges(ctx, sourceId, targetId) {
     /* source can't read publications */
   }
   const pubs = read.names ? await targetPublications(ctx) : null;
-  if (!pubs?.length) return null;
+  if (!pubs?.length) {
+    // mirrorChannels then only puts it on the Online Store
+    const shop = publishedFallback ? await getOnlineStorePublicationId(ctx) : null;
+    if (!shop) return null;
+    read.on = await targetPublishedIds(ctx, targetId);
+    return read.on && !read.on.has(shop) ? { published: [shop], unpublished: [] } : null;
+  }
   read.on = await targetPublishedIds(ctx, targetId);
   if (!read.on) return null;
   const plan = channelPlan(read.names, pubs);
@@ -539,7 +545,13 @@ async function mirrorChannels(ctx, sourceId, targetId, label, publishedFallback)
   }
   const pubs = names ? await targetPublications(ctx) : null;
   if (!names || !pubs?.length) {
-    if (publishedFallback) await publishToOnlineStore(ctx, targetId, label);
+    if (!publishedFallback) return 0;
+    if (read && !read.on) {
+      ctx.onLog(`  ⚠ Sales channels left as they are: ${label} — they couldn't be read, so they can't be backed up`);
+      return 0;
+    }
+    if (read?.on.has(await getOnlineStorePublicationId(ctx))) return 0; // there already
+    await publishToOnlineStore(ctx, targetId, label);
     return 0;
   }
   const plan = channelPlan(names, pubs);
@@ -1744,7 +1756,7 @@ async function migrateProducts(ctx) {
             ...backupSellingFields(e.node),
           })),
         );
-        if (!kept || !(await ctx.backup.placement(existing.id, p.title, { channels: await plannedChannelChanges(ctx, p.id, existing.id) }))) {
+        if (!kept || !(await ctx.backup.placement(existing.id, p.title, { channels: await plannedChannelChanges(ctx, p.id, existing.id, !!p.publishedAt) }))) {
           await sleep(200);
           continue; // no backup, no overwrite (logged and counted)
         }
@@ -2318,7 +2330,7 @@ async function migrateCollections(ctx) {
       // the same file (and alt text) as here already: not sent again
       if (collection.image && !collectionImageNeeded(input.image, existingCol.image)) delete collection.image;
       // smart collections' rules are always sent again (not compared here)
-      if (ctx.backup && !(await ctx.backup.placement(existingCol.id, c.title, { channels: await plannedChannelChanges(ctx, c.id, existingCol.id) }))) {
+      if (ctx.backup && !(await ctx.backup.placement(existingCol.id, c.title, { channels: await plannedChannelChanges(ctx, c.id, existingCol.id, true) }))) {
         await sleep(180);
         continue;
       }
@@ -2442,9 +2454,25 @@ const Q_TARGET_METAOBJECT_BY_HANDLE = `#graphql
   }`;
 
 const Q_TARGET_VARIANT_BY_SKU = `#graphql
-  query TVariantBySku($q: String!) {
-    productVariants(first: 10, query: $q) { edges { node { id sku } } }
+  query TVariantBySku($q: String!, $cursor: String) {
+    productVariants(first: 250, after: $cursor, query: $q) { pageInfo { hasNextPage endCursor } nodes { id sku } }
   }`;
+
+// The ids of this store's variants with exactly this SKU. The search also
+// finds similar ones ("AB-1" → "AB-10"), so it is read to its end, or until two
+// are found: then it isn't known which one is meant. A search without an end
+// is an error, never "not here".
+export async function targetVariantsWithSku(ctx, sku) {
+  const ids = new Set();
+  let cursor = null;
+  for (let page = 0; page < 20; page++) {
+    const conn = (await gql(ctx.target, Q_TARGET_VARIANT_BY_SKU, { q: `sku:${qv(sku)}`, cursor }))?.productVariants;
+    for (const v of conn?.nodes || []) if (sameSku(v.sku, sku)) ids.add(v.id);
+    cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+    if (!cursor || ids.size > 1) return [...ids];
+  }
+  throw new Error(`too many variants resemble SKU ${sku} to check it`);
+}
 
 // matches "file_reference" and "list.file_reference" alike
 const REFERENCE_TYPE_RE = /(^|\.)[a-z0-9_]+_reference$/;
@@ -2539,10 +2567,8 @@ async function findOnTarget(ctx, n) {
     }
     case "ProductVariant": {
       if (!n.sku) return null;
-      const d = await gql(target, Q_TARGET_VARIANT_BY_SKU, {
-        q: `sku:${qv(n.sku)}`,
-      });
-      return onlySkuHit(d?.productVariants?.edges, n.sku)?.id || null;
+      const ids = await targetVariantsWithSku(ctx, n.sku);
+      return ids.length === 1 ? ids[0] : null;
     }
     default:
       return null; // customer/company/order references etc. aren't mappable
@@ -4547,11 +4573,6 @@ const M_ORDER_CREATE = `#graphql
     }
   }`;
 
-const Q_TARGET_VARIANTS_BY_SKU = `#graphql
-  query OrderVariantBySku($q: String!) {
-    productVariants(first: 10, query: $q) { edges { node { id sku } } }
-  }`;
-
 const Q_TARGET_PRODUCT_VARIANT_TITLES = `#graphql
   query OrderProductVariants($identifier: ProductIdentifierInput!) {
     productByIdentifier(identifier: $identifier) {
@@ -4575,8 +4596,7 @@ async function targetVariantForLine(ctx, li) {
   let id = null;
   try {
     if (sku) {
-      const d = await gql(ctx.target, Q_TARGET_VARIANTS_BY_SKU, { q: `sku:${qv(sku)}` });
-      id = (d?.productVariants?.edges || []).find((e) => e.node.sku?.trim() === sku)?.node.id || null;
+      id = (await targetVariantsWithSku(ctx, sku))[0] || null;
     }
     if (!id && handle) {
       const d = await gql(ctx.target, Q_TARGET_PRODUCT_VARIANT_TITLES, { identifier: { handle } });
@@ -6141,13 +6161,9 @@ async function discountItemsInput(ctx, items) {
     }
     for (const v of items.productVariants?.nodes || []) {
       if (!v.sku) return { error: "a variant without a SKU can't be matched" };
-      const d = await gql(ctx.target, Q_TARGET_VARIANT_BY_SKU, {
-        q: `sku:${qv(v.sku)}`,
-      });
-      if (exactSkuHit(d?.productVariants?.edges, v.sku) && !onlySkuHit(d?.productVariants?.edges, v.sku)) {
-        return { error: `SKU ${v.sku} is on several variants of this store` };
-      }
-      const id = onlySkuHit(d?.productVariants?.edges, v.sku)?.id || ctx.placeholder?.("sku", v.sku.trim());
+      const ids = await targetVariantsWithSku(ctx, v.sku);
+      if (ids.length > 1) return { error: `SKU ${v.sku} is on several variants of this store` };
+      const id = ids[0] || ctx.placeholder?.("sku", v.sku.trim());
       if (!id) return { error: `variant SKU "${v.sku}" isn't on this store yet` };
       productVariantsToAdd.push(id);
     }

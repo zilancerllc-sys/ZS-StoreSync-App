@@ -78,3 +78,21 @@ test("products a sync adds to a collection are kept, and restore takes only thos
   await restoreOne(admin, { ...row, data: encodeSnapshot(row.snap) });
   assert.deepEqual(admin.sent("RestoreColRemove"), [{ id: "TC", productIds: ["T-b"] }]);
 });
+
+// The source won't say which channels the product is on: it then goes on the
+// Online Store, and only with a backup of that.
+for (const [name, on, kept, sent] of [
+  ["it isn't there yet: kept, then published", conn([]), { published: ["P-on"], unpublished: [] }, 1],
+  ["it is there: nothing to do", conn([{ publication: { id: "P-on" } }]), null, 0],
+  ["this store doesn't say either: left alone", null, null, 0],
+]) {
+  test(`the source's channels can't be read, ${name}`, async () => {
+    const pubs = conn([{ id: "P-on", name: "Online Store", catalog: null }]);
+    const t = here({ Publications: { publications: pubs }, TargetChannels: { node: on && { resourcePublications: on } } });
+    const s = sourceStore([{ ...red, publishedAt: "2026-01-01" }], { SourceChannels: () => { throw new Error("access denied"); } });
+    const rows = [];
+    await runEngine({ source: s, target: t, onBackup: async (kind, gid, label, snap) => { rows.push({ snap }); } });
+    assert.deepEqual(rows.find((r) => r.snap.channels)?.snap.channels ?? null, kept);
+    assert.equal(t.sent("Publish").length, sent, t.log.map(([op]) => op).join());
+  });
+}

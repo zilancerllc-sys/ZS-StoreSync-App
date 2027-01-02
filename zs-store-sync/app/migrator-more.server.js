@@ -16,10 +16,10 @@ import {
   sleep,
   fetchAll,
   errText,
-  qv,
   NEEDS_PERMISSION,
   metafieldsInput,
   targetCustomerIdByEmail,
+  targetVariantsWithSku,
 } from "./migrator.server.js";
 import { locationSkipReason, findTargetLocation, locationAddInput, pickupInput } from "./lib/locations-core.js";
 import { onlySkuHit } from "./lib/sku-match.js";
@@ -89,11 +89,6 @@ const Q_TARGET_MORE_VARIANTS = `#graphql
     product(id: $id) { variants(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { id title sku } } }
   }`;
 
-const Q_TARGET_VARIANT_SKU = `#graphql
-  query MoreTVSku($q: String!) {
-    productVariants(first: 10, query: $q) { nodes { id sku } }
-  }`;
-
 async function targetProduct(ctx, handle) {
   ctx._tp = ctx._tp || new Map();
   if (!ctx._tp.has(handle)) {
@@ -124,8 +119,8 @@ async function targetVariantId(ctx, v) {
     if (p) return null;
   }
   if (v?.sku) {
-    const d = await gql(ctx.target, Q_TARGET_VARIANT_SKU, { q: `sku:${qv(v.sku)}` });
-    return onlySkuHit(nodes(d?.productVariants), v.sku)?.id || null;
+    const ids = await targetVariantsWithSku(ctx, v.sku);
+    return ids.length === 1 ? ids[0] : null;
   }
   return null;
 }
