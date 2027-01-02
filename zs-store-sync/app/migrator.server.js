@@ -4288,7 +4288,36 @@ async function recentCreatedTags(ctx, type) {
   });
 }
 
+// Is this source order itself a StoreSync copy of one this store has? Copying
+// A → B and later B → A would otherwise bring A's own sales back as new ones,
+// one more each time. Its tags name the orders it was copied from; order ids
+// are unique across stores. → true | false; throws when it can't be known.
+const Q_ORIGINALS_HERE = `#graphql
+  query OriginalsHere($ids: [ID!]!) {
+    nodes(ids: $ids) { id }
+  }`;
+async function originalIsHere(ctx, o, tagPrefix) {
+  const re = new RegExp(`^${tagPrefix}-(\\d+)$`);
+  const type = tagPrefix === "zss-draft" ? "DraftOrder" : "Order";
+  const ids = (o.tags || []).map((t) => re.exec(t)?.[1]).filter(Boolean).map((n) => `gid://shopify/${type}/${n}`);
+  if (!ids.length) return false;
+  const d = await gql(ctx.target, Q_ORIGINALS_HERE, { ids });
+  if ((d?.nodes || []).some((n) => n?.id)) return true;
+  // Without read_all_orders Shopify hides this store's orders older than 60
+  // days, so "not found" proves nothing for an old one.
+  if (type === "Order" && o.processedAt && Date.now() - new Date(o.processedAt).getTime() > 55 * 864e5) {
+    ctx._targetAllOrders ??= ((await gql(ctx.target, Q_APP_SCOPES))?.currentAppInstallation?.accessScopes || []).some(
+      (x) => x.handle === "read_all_orders",
+    );
+    if (!ctx._targetAllOrders) {
+      throw new Error("it is a copy of an older order, and this store hasn't approved reading its full order history yet. Open ZS Store Sync & Backup here, approve, then run Orders again");
+    }
+  }
+  return false;
+}
+
 async function alreadyCopied(ctx, o, { tagPrefix, query, root }) {
+  if (await originalIsHere(ctx, o, tagPrefix)) return true;
   const tag = sourceTag(tagPrefix, o.id);
   // made by this run, or by a recent one the search doesn't show yet
   ctx._copiedTags ??= new Set();
@@ -4555,7 +4584,7 @@ async function migrateOrders(ctx) {
       // Never create when we couldn't check: a re-run would add a duplicate
       // order, and orders have no unique key that would stop it.
       counters.failed++;
-      onLog(`✕ Couldn't check whether ${o.name} was already copied — ${String(err.message).slice(0, 100)}`);
+      onLog(`✕ Couldn't check whether ${o.name} was already copied — ${String(err.message).slice(0, 240)}`);
       continue;
     }
 
@@ -4778,7 +4807,7 @@ async function migrateDraftOrders(ctx) {
       // Never create when we couldn't check: a re-run would add a duplicate
       // order, and orders have no unique key that would stop it.
       counters.failed++;
-      onLog(`✕ Couldn't check whether ${o.name} was already copied — ${String(err.message).slice(0, 100)}`);
+      onLog(`✕ Couldn't check whether ${o.name} was already copied — ${String(err.message).slice(0, 240)}`);
       continue;
     }
 
@@ -6829,6 +6858,7 @@ async function migrateGiftCards(ctx) {
   const { source, target, onLog, counters, consume } = ctx;
   let cards;
   let copied;
+  const cardsHere = new Set();
   try {
     cards = await fetchAll(source, Q_GIFT_CARDS, "giftCards", {}, (n) => onLog(`Fetched ${n} gift cards…`));
     copied = new Set();
@@ -6840,6 +6870,7 @@ async function migrateGiftCards(ctx) {
       // (undo.server.js, lib/gift-card-note.js undoneGiftCardNote), so its
       // source card is copied again.
       for (const m of giftCardMarks(g.note)) copied.add(m);
+      cardsHere.add(String(g.id).split("/").pop());
     }
   } catch (err) {
     if (NEEDS_PERMISSION.test(err.message)) {
@@ -6873,6 +6904,13 @@ async function migrateGiftCards(ctx) {
     if (g.expiresOn && g.expiresOn < today) {
       counters.skipped++;
       onLog(`↪︎ Skipped ${label} — expired on ${g.expiresOn}`);
+      continue;
+    }
+    // a card that is itself a copy of one of this store's cards: copying it
+    // back would hand out the same money a second time
+    if (giftCardMarks(g.note).some((m) => cardsHere.has(m))) {
+      counters.skipped++;
+      onLog(`↪︎ Skipped ${label} — it is a copy of a gift card this store already has`);
       continue;
     }
     if (copied.has(sid)) {
