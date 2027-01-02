@@ -232,6 +232,8 @@ model SyncSchedule {
   lastRunAt   DateTime?
   lastJobId   String?
   lastError   String?
+  // last "some items could not be copied" mail, so it isn't sent every run
+  lastProblemMailAt DateTime?
 
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
@@ -412,9 +414,28 @@ model PendingInventorySync {
   sourceShop      String
   inventoryItemId String
   createdAt       DateTime @default(now())
+  // failed tries so far, and when the next one is due (null = now)
+  attempts        Int       @default(0)
+  notBefore       DateTime?
 
   @@unique([ownerShop, sourceShop, inventoryItemId])
   @@index([createdAt])
+}
+
+// Queue rows a server is working on. They were removed from the queue above
+// (so a newer change queues the item again) and are deleted here once written;
+// rows a stopped server left behind go back on the queue after 15 minutes.
+model InFlightInventorySync {
+  id              String   @id
+  ownerShop       String
+  sourceShop      String
+  inventoryItemId String
+  createdAt       DateTime
+  attempts        Int      @default(0)
+  claimedAt       DateTime @default(now())
+
+  @@unique([ownerShop, sourceShop, inventoryItemId])
+  @@index([claimedAt])
 }
 
 // A store's request for a one-time migration done by the team, the owner's
@@ -466,6 +487,7 @@ model StoreBackup {
   overCap       Int       @default(0)       // products the plan's cap left out
   alertEmail    String?                     // store owner's email (shop.email)
   lastAlertAt   DateTime?
+  lastFailAlertAt DateTime?                 // "no good backup for two days" mail
   // set when the plan drops to Free: every backup of the store is deleted then
   purgeAfter    DateTime?
   purgeWarnedAt DateTime?

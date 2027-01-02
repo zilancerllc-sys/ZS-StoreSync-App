@@ -150,9 +150,15 @@ export function cleanLocationMap(map, sourceLocations, targetLocations) {
   return out;
 }
 
+// How often a stock change is tried before it is given up (and shown in the
+// activity list). A store that doesn't answer gets more than a day; a write
+// Shopify refuses each time won't start to work by itself.
+export const MAX_TRIES = { temporary: 30, refused: 5 };
+
 // Claimed live-stock queue rows to put back (same item, same queue time) when
-// the tick can't go on — e.g. no admin token for one of the stores.
-export function requeueRows(rows) {
+// they can't be written now. With `now`, as one more failed try: it waits 2,
+// 4, 8 … minutes, at most an hour.
+export function requeueRows(rows, now = null) {
   return (rows || [])
     .filter((r) => r?.ownerShop && r.sourceShop && r.inventoryItemId != null)
     .map((r) => ({
@@ -160,5 +166,13 @@ export function requeueRows(rows) {
       sourceShop: r.sourceShop,
       inventoryItemId: String(r.inventoryItemId),
       ...(r.createdAt ? { createdAt: r.createdAt } : {}),
+      ...(now
+        ? {
+            attempts: (r.attempts || 0) + 1,
+            notBefore: new Date(now.getTime() + Math.min(2 ** ((r.attempts || 0) + 1), 60) * 60000),
+          }
+        : r.attempts
+          ? { attempts: r.attempts }
+          : {}),
     }));
 }

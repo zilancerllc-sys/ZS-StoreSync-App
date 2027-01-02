@@ -641,7 +641,9 @@ export async function notifyLiveStockPaused({ to, shop, sourceShop, reason }) {
       </div>
       <p style="font-size:14px;line-height:1.6;margin:16px 0 0;">
         Check the stock on ${esc(sourceShop)}. If it is right, open
-        ${esc(APP_NAME)} → Price &amp; stock rules and press Resume.
+        ${esc(APP_NAME)} → Price &amp; stock rules, raise the limit it went
+        over and press Resume: these changes, and the ones made since, are then
+        copied. With the same limit it would pause again.
       </p>
       <p style="margin:22px 0 0;font-size:12px;color:#8a7d70;">
         You're getting this because live stock sync is on for this store.

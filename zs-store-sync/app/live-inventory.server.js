@@ -22,13 +22,19 @@ import {
   normalizeGuards,
   cleanLocationMap,
   requeueRows,
+  MAX_TRIES,
 } from "./lib/inventory-guards.js";
+import { classifyGqlError } from "./lib/gql-errors.js";
 import { instantSyncCycle } from "./lib/instant-sync-graph.js";
 
 const SETTLE_MS = 20 * 1000;
 const ITEMS_PER_TICK = 100; // per pair, per minute — the rate limit
 const READ_BATCH = 10;
 const ACTIVITY_MAX = 50;
+// A claimed row older than this belongs to a server that stopped mid-batch.
+const CLAIM_STALE_MS = 15 * 60 * 1000;
+// Write calls one tick may use to find the items Shopify refuses.
+const MAX_SET_CALLS = 40;
 
 // ── Which stores are live sources? Cached, because every store with the app
 // sends inventory webhooks and almost none of them are sources.
@@ -61,11 +67,22 @@ export function forgetLiveSourceCache() {
 export async function queueInventoryChange(sourceShop, inventoryItemId) {
   if (!/^\d+$/.test(String(inventoryItemId))) return;
   if (!(await isLiveSource(sourceShop))) return;
+  // a paused pairing keeps collecting: the changes are written after Resume
   const owners = await db.liveInventorySync.findMany({
-    where: { sourceShop, enabled: true, pausedAt: null },
+    where: { sourceShop, enabled: true },
     select: { ownerShop: true },
   });
   if (!owners.length) return;
+  // a fresh change is tried at once, whatever happened to the one before it
+  await db.pendingInventorySync.updateMany({
+    where: {
+      ownerShop: { in: owners.map((o) => o.ownerShop) },
+      sourceShop,
+      inventoryItemId: String(inventoryItemId),
+      attempts: { gt: 0 },
+    },
+    data: { attempts: 0, notBefore: null },
+  });
   await db.pendingInventorySync.createMany({
     data: owners.map((o) => ({
       ownerShop: o.ownerShop,
@@ -322,8 +339,6 @@ async function pause(settings, reason) {
     where: { id: settings.id },
     data: { pausedAt: new Date(), pauseReason: reason.slice(0, 400), lastRunAt: new Date(), lastSummary: LIVE_PAUSED_SUMMARY },
   });
-  await db.pendingInventorySync.deleteMany({ where: { ownerShop: settings.ownerShop, sourceShop: settings.sourceShop } });
-  forgetLiveSourceCache();
   try {
     const [schedule, contact] = await Promise.all([
       db.syncSchedule.findFirst({ where: { ownerShop: settings.ownerShop, sourceShop: settings.sourceShop, notify: true } }),
@@ -334,6 +349,108 @@ async function pause(settings, reason) {
   } catch (err) {
     console.error("[live-stock] pause mail failed:", err);
   }
+}
+
+// ── The queue ────────────────────────────────────────────────────────────────
+// A row moves from PendingInventorySync to InFlightInventorySync while it is
+// worked on, and leaves that only when it was written, decided against, or put
+// back. So a change survives a failed write and a server that stops.
+//
+// The delete is the claim: two Fly machines tick at once, and only the one
+// whose DELETE removed a row may write it — otherwise both write, and the
+// slower one can put back a stale stock level. A change that comes in
+// meanwhile queues the item again, as a new row.
+async function claimRows(rows) {
+  return db.$transaction(async (tx) => {
+    const taken = await tx.$queryRaw`
+      DELETE FROM "PendingInventorySync" WHERE id = ANY(${rows.map((r) => r.id)}::text[]) RETURNING id`;
+    const ids = new Set(taken.map((r) => r.id));
+    const mine = rows.filter((r) => ids.has(r.id));
+    if (mine.length) {
+      await tx.inFlightInventorySync.createMany({
+        data: mine.map((r) => ({
+          id: r.id,
+          ownerShop: r.ownerShop,
+          sourceShop: r.sourceShop,
+          inventoryItemId: r.inventoryItemId,
+          createdAt: r.createdAt,
+          attempts: r.attempts || 0,
+        })),
+      });
+    }
+    return mine;
+  });
+}
+
+// Puts claimed rows back on the queue (one queued again meanwhile wins).
+// now: count it as a failed try and wait before the next.
+async function putBack(rows, now = null) {
+  if (!rows.length) return;
+  await db.$transaction(async (tx) => {
+    await tx.inFlightInventorySync.deleteMany({ where: { id: { in: rows.map((r) => r.id) } } });
+    await tx.pendingInventorySync.createMany({ data: requeueRows(rows, now), skipDuplicates: true });
+  });
+}
+
+const isDue = (now) => ({ OR: [{ notBefore: null }, { notBefore: { lte: now } }] });
+
+// Writes stock levels. Shopify refuses a whole call for one bad quantity, so a
+// refused batch is halved until the bad ones stand alone.
+// → { written: [w], refused: [{ w, error }], later: [{ w, error }] }
+async function writeLevels(target, writes, problems) {
+  const out = { written: [], refused: [], later: [] };
+  let calls = 0;
+  let stop = null;
+  const send = async (batch) => {
+    if (stop || calls >= MAX_SET_CALLS) {
+      for (const w of batch) out.later.push({ w, error: stop || "not reached in this round" });
+      return;
+    }
+    calls++;
+    let refused;
+    try {
+      const d = await gql(target, M_SET, {
+        input: {
+          name: "available",
+          reason: "correction",
+          quantities: batch.map((w) => ({
+            inventoryItemId: w.inventoryItemId,
+            locationId: w.locationId,
+            quantity: w.quantity,
+            changeFromQuantity: null,
+          })),
+        },
+        key: randomUUID(),
+      });
+      refused = errText(d?.inventorySetQuantities?.userErrors);
+      if (!refused) {
+        out.written.push(...batch);
+        return;
+      }
+    } catch (err) {
+      const why = String(err.message).slice(0, 200);
+      // no answer, or no permission: about the store, not about one item
+      if (classifyGqlError(err) !== "fatal" || /access denied|access scope|permission/i.test(why)) {
+        stop = why;
+        for (const w of batch) out.later.push({ w, error: why });
+        return;
+      }
+      refused = why;
+    }
+    await sleep(300);
+    if (batch.length === 1) {
+      out.refused.push({ w: batch[0], error: problems.get(batch[0]) || refused });
+      return;
+    }
+    const half = Math.ceil(batch.length / 2);
+    await send(batch.slice(0, half));
+    await send(batch.slice(half));
+  };
+  for (let i = 0; i < writes.length; i += 100) {
+    await send(writes.slice(i, i + 100));
+    await sleep(300);
+  }
+  return out;
 }
 
 // One pair, one tick. Exported for the test harness.
@@ -356,47 +473,50 @@ export async function drainLivePair(settings, settledBefore) {
     return "dropped";
   }
 
-  let rows = await db.pendingInventorySync.findMany({
-    where: { ownerShop, sourceShop, createdAt: { lt: settledBefore } },
+  // an item another server is writing right now waits for it to finish
+  const busy = await db.inFlightInventorySync.findMany({
+    where: { ownerShop, sourceShop },
+    select: { inventoryItemId: true },
+  });
+  const queued = await db.pendingInventorySync.findMany({
+    where: {
+      ownerShop,
+      sourceShop,
+      createdAt: { lt: settledBefore },
+      inventoryItemId: { notIn: busy.map((b) => b.inventoryItemId) },
+      ...isDue(new Date()),
+    },
     orderBy: { createdAt: "asc" },
     take: ITEMS_PER_TICK,
   });
+  if (!queued.length) return "none";
+  const rows = await claimRows(queued);
   if (!rows.length) return "none";
-  // Taken off the queue first: a later change re-queues the item, so one bad
-  // item can never block the queue. The delete is also the claim: two Fly
-  // machines tick at once, and only the one whose DELETE removed a row may
-  // write it — otherwise both write, and the slower one can put back a stale
-  // stock level.
-  const claimed = await db.$queryRaw`
-    DELETE FROM "PendingInventorySync" WHERE id = ANY(${rows.map((r) => r.id)}::text[]) RETURNING id`;
-  const claimedIds = new Set(claimed.map((r) => r.id));
-  rows = rows.filter((r) => claimedIds.has(r.id));
-  if (!rows.length) return "none";
-
-  let source;
-  let target;
+  const claim = { open: true };
   try {
-    ({ admin: source } = await unauthenticated.admin(sourceShop));
-    ({ admin: target } = await unauthenticated.admin(ownerShop));
+    return await drainClaimed(settings, rows, claim);
   } catch (err) {
-    // no token right now: the claimed items go back on the queue (an item
-    // queued again meanwhile is already there), so the change isn't lost
-    await db.pendingInventorySync.createMany({
-      data: requeueRows(rows),
-      skipDuplicates: true,
-    }).catch((e) => console.error("[live-stock] requeue failed:", e?.message));
+    // e.g. no token right now: nothing of this batch is lost
+    if (claim.open) await putBack(rows, new Date()).catch((e) => console.error("[live-stock] requeue failed:", e?.message));
     throw err;
   }
+}
+
+// claim.open: the rows are still to be put back or removed
+async function drainClaimed(settings, rows, claim) {
+  const { ownerShop, sourceShop } = settings;
+  const { admin: source } = await unauthenticated.admin(sourceShop);
+  const { admin: target } = await unauthenticated.admin(ownerShop);
   const locationMap = parseLocationMap(settings.locationMapJson);
 
-  const items = [];
+  const items = []; // items[i] belongs to rows[i]
   for (let i = 0; i < rows.length; i += READ_BATCH) {
     const ids = rows.slice(i, i + READ_BATCH).map((r) => `gid://shopify/InventoryItem/${r.inventoryItemId}`);
     let nodes = [];
     try {
       nodes = (await gql(source, Q_SOURCE_ITEMS, { ids }))?.nodes || [];
     } catch {
-      for (const id of ids) items.push({ label: id.split("/").pop(), sourceLevels: null });
+      for (const id of ids) items.push({ label: id.split("/").pop(), sourceLevels: null, again: true });
       continue;
     }
     for (let k = 0; k < ids.length; k++) {
@@ -421,7 +541,7 @@ export async function drainLivePair(settings, settledBefore) {
         );
       } catch {
         // a partial level list would under-count a merged location
-        items.push({ label, sourceLevels: null });
+        items.push({ label, sourceLevels: null, again: true });
         continue;
       }
       const sourceLevels = sourceNodes.map((l) => ({
@@ -446,7 +566,7 @@ export async function drainLivePair(settings, settledBefore) {
           },
         });
       } catch (err) {
-        items.push({ label, skip: `couldn't read this store (${String(err.message).slice(0, 60)})` });
+        items.push({ label, skip: `couldn't read this store (${String(err.message).slice(0, 60)})`, again: true });
       }
     }
     await sleep(200);
@@ -454,56 +574,69 @@ export async function drainLivePair(settings, settledBefore) {
 
   const plan = planInventoryWrites(items, locationMap, settings);
   if (plan.pause) {
+    // kept for after Resume, like the changes that come in meanwhile
+    await putBack(rows);
+    claim.open = false;
     await pause(settings, plan.pause);
     return "paused";
   }
 
-  let written = 0;
-  let failed = 0;
   const activity = [];
+  const note = (label, error) => activity.push({ at: new Date().toISOString(), label, error });
+  // why tracking or stocking an item didn't work: the better reason when its
+  // quantity is then refused
+  const problems = new Map();
+  const attempt = async (writes, run) => {
+    let why;
+    try {
+      const d = await run();
+      why = errText(Object.values(d || {})[0]?.userErrors);
+    } catch (err) {
+      why = String(err.message).slice(0, 200);
+    }
+    if (why) for (const w of writes) problems.set(w, why);
+  };
   // turn tracking on / stock the variant at a location it isn't stocked at yet
   for (const it of items) {
-    if (it.target && it.target.tracked === false && plan.writes.some((w) => w.inventoryItemId === it.target.inventoryItemId)) {
-      await gql(target, M_TRACK, { id: it.target.inventoryItemId, input: { tracked: true } }).catch(() => {});
-    }
+    if (!it.target || it.target.tracked !== false) continue;
+    const mine = plan.writes.filter((w) => w.inventoryItemId === it.target.inventoryItemId);
+    if (mine.length) await attempt(mine, () => gql(target, M_TRACK, { id: it.target.inventoryItemId, input: { tracked: true } }));
   }
   for (const w of plan.writes) {
     if (w.from === null) {
-      await gql(target, M_ACTIVATE, { inventoryItemId: w.inventoryItemId, locationId: w.locationId, key: randomUUID() }).catch(() => {});
+      await attempt([w], () => gql(target, M_ACTIVATE, { inventoryItemId: w.inventoryItemId, locationId: w.locationId, key: randomUUID() }));
     }
   }
-  for (let i = 0; i < plan.writes.length; i += 100) {
-    const batch = plan.writes.slice(i, i + 100);
-    try {
-      const d = await gql(target, M_SET, {
-        input: {
-          name: "available",
-          reason: "correction",
-          quantities: batch.map((w) => ({
-            inventoryItemId: w.inventoryItemId,
-            locationId: w.locationId,
-            quantity: w.quantity,
-            changeFromQuantity: null,
-          })),
-        },
-        key: randomUUID(),
-      });
-      const errs = d?.inventorySetQuantities?.userErrors || [];
-      if (errs.length) {
-        failed += batch.length;
-        activity.push({ at: new Date().toISOString(), label: `${batch.length} change(s) not written`, error: errText(errs) });
-      } else {
-        written += batch.length;
-        for (const w of batch) {
-          activity.push({ at: new Date().toISOString(), label: w.label, from: w.from, to: w.quantity, location: w.locationId });
-        }
-      }
-    } catch (err) {
-      failed += batch.length;
-      activity.push({ at: new Date().toISOString(), label: `${batch.length} change(s) not written`, error: String(err.message).slice(0, 200) });
-    }
-    await sleep(300);
+  const result = await writeLevels(target, plan.writes, problems);
+  const written = result.written.length;
+  const failed = result.refused.length + result.later.length;
+  for (const w of result.written) {
+    activity.push({ at: new Date().toISOString(), label: w.label, from: w.from, to: w.quantity, location: w.locationId });
   }
+
+  // What happens to each queued change now: done, or tried again later. Its
+  // first failure and giving up are shown, not every try in between.
+  const failures = new Map([
+    ...result.later.map((f) => [f.w.inventoryItemId, { ...f, max: MAX_TRIES.temporary }]),
+    ...result.refused.map((f) => [f.w.inventoryItemId, { ...f, max: MAX_TRIES.refused }]),
+  ]);
+  const again = [];
+  const notes = new Map(); // one line per reason when many items share it
+  rows.forEach((row, i) => {
+    const item = items[i];
+    const f = failures.get(item.target?.inventoryItemId) || (item.again && { max: MAX_TRIES.temporary, error: null });
+    if (!f) return;
+    const tries = (row.attempts || 0) + 1;
+    const over = tries >= f.max;
+    if (!over) again.push(row);
+    if (over) note(item.label, `Gave up after ${tries} tries: ${f.error || item.skip || "the source store didn't answer"}`);
+    else if (tries === 1 && f.error) notes.set(f.error, [...(notes.get(f.error) || []), item.label]);
+  });
+  for (const [error, labels] of notes) note(labels.length > 3 ? `${labels.length} change(s) not written` : labels.join(", "), error);
+  await putBack(again, new Date());
+  await db.inFlightInventorySync.deleteMany({ where: { id: { in: rows.map((r) => r.id) } } });
+  claim.open = false;
+
   for (const s of plan.skipped.slice(0, 10)) {
     activity.push({ at: new Date().toISOString(), label: s.label, skipped: s.reason });
   }
@@ -529,6 +662,7 @@ export async function drainLivePair(settings, settledBefore) {
 
 // A slow tick must not overlap the next one on this machine.
 let draining = false;
+// Exported for the ticker.
 export async function runDueLiveInventory() {
   if (draining) return [];
   draining = true;
@@ -540,16 +674,25 @@ export async function runDueLiveInventory() {
 }
 
 async function runDue() {
-  const settledBefore = new Date(Date.now() - SETTLE_MS);
+  const now = new Date();
+  const settledBefore = new Date(now.getTime() - SETTLE_MS);
+  // what a server that stopped had claimed; counted as a try, so a batch that
+  // stops every server can't go round forever
+  const stranded = await db.inFlightInventorySync.findMany({
+    where: { claimedAt: { lt: new Date(now.getTime() - CLAIM_STALE_MS) } },
+    take: 1000,
+  });
+  await putBack(stranded, now);
   const pairs = await db.pendingInventorySync.findMany({
-    where: { createdAt: { lt: settledBefore } },
+    where: { createdAt: { lt: settledBefore }, ...isDue(now) },
     distinct: ["ownerShop", "sourceShop"],
     select: { ownerShop: true, sourceShop: true },
   });
   const results = [];
   for (const { ownerShop, sourceShop } of pairs) {
     const settings = await getLiveSettings(ownerShop, sourceShop);
-    if (!settings?.enabled || settings.pausedAt) {
+    if (settings?.enabled && settings.pausedAt) continue; // waits for Resume
+    if (!settings?.enabled) {
       await db.pendingInventorySync.deleteMany({ where: { ownerShop, sourceShop } });
       continue;
     }
