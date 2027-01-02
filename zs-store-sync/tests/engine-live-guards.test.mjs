@@ -37,6 +37,7 @@ function setup(S, T, { maxZero = 20, similar = () => [] } = {}) {
     LiveTargetVariants: find(T, "t"),
     LiveTargetStock: count("stock", ({ ids }) => w.gate?.() || stockOf(ids)),
     LiveSet: count("set", ({ input }) => {
+      if (w.failSet) throw new Error("fetch failed");
       for (const x of input.quantities) T.find((v) => `i${v.n}` === x.inventoryItemId).qty = x.quantity;
       return { inventorySetQuantities: { userErrors: [] } };
     }),
@@ -113,11 +114,12 @@ test("100 changes in one tick: at most five reads for ten of them", async () => 
 test("a real sell-out: after the one-time approval it is copied, later ones are checked again", async () => {
   const S = Array.from({ length: 25 }, (_, i) => mk(i + 1, { qty: 0 }));
   const w = setup(S, S.map((v) => ({ ...v, qty: 5 })));
-  assert.match((await live.approveLiveChanges(OWN, SRC)).error, /isn't paused/);
+  assert.match((await live.approveLiveChanges(OWN, SRC, 0)).error, /isn't paused/);
   await w.queue();
   await w.round();
   assert.ok(w.row().pausedAt);
-  assert.deepEqual(await live.approveLiveChanges(OWN, SRC), { ok: true, queued: 25 });
+  for (const bad of [undefined, null, "", "abc", -1]) assert.match((await live.approveLiveChanges(OWN, SRC, bad)).error, /still being counted/);
+  assert.deepEqual(await live.approveLiveChanges(OWN, SRC, "25"), { ok: true, queued: 25 });
   assert.equal(w.row().pausedAt, null);
   await w.round();
   assert.deepEqual([w.T.filter((v) => v.qty).length, w.queued().length, w.row().pausedAt], [0, 0, null]);
@@ -137,11 +139,66 @@ test("an approved change that changes again before it is copied is checked again
   const w = setup(S, S.map((v) => ({ ...v, qty: 5 })));
   await w.queue();
   await w.round();
-  await live.approveLiveChanges(OWN, SRC);
+  await live.approveLiveChanges(OWN, SRC, 25);
   await new Promise((r) => setImmediate(r));
   w.row().approvedAt = new Date(Date.now() - 1);
   await w.queue();
   assert.ok(w.queued().every((r) => r.createdAt > w.row().approvedAt));
+});
+
+// what the merchant is shown, and the limit it sets
+const shown = async () => {
+  await live.pausedLiveChanges(OWN, SRC);
+  await live.countingDone();
+  return live.pausedLiveChanges(OWN, SRC);
+};
+test("while paused: how many changes wait and how many go to 0, counted for the whole queue, writing nothing", async () => {
+  const S = Array.from({ length: 250 }, (_, i) => mk(i + 1, { qty: i < 130 ? 0 : 4 }));
+  const w = setup(S, S.map((v) => ({ ...v, qty: 5 })));
+  await w.queue();
+  await w.round();
+  assert.deepEqual(await live.pausedLiveChanges(OWN, SRC), { waiting: 250, zeros: null, counting: true });
+  assert.deepEqual(await shown(), { waiting: 250, zeros: 130, counting: false });
+  const reads = w.calls.items;
+  await shown(); // nothing new in the queue: not counted again
+  assert.equal(w.calls.items, reads);
+  assert.ok(w.T.every((v) => v.qty === 5));
+  await live.approveLiveChanges(OWN, SRC, 130);
+  for (let i = 0; i < 4; i++) await w.round();
+  assert.deepEqual([w.T.filter((v) => v.qty === 0).length, w.T.filter((v) => v.qty === 4).length, w.row().pausedAt, w.row().approvedZeros], [130, 120, null, 0]);
+});
+test("the source store is zeroed by mistake after the approval: paused again, with the reason, over the batches", async () => {
+  const S = Array.from({ length: 150 }, (_, i) => mk(i + 1, { qty: i ? 4 : 2005 }));
+  const w = setup(S, S.map((v) => ({ ...v, qty: 5 })));
+  await w.queue();
+  await w.round();
+  assert.match(w.row().pauseReason, /2000 units/);
+  assert.equal((await shown()).zeros, 0);
+  await live.approveLiveChanges(OWN, SRC, 0);
+  S.forEach((v) => { v.qty = 0; }); // no webhook yet
+  await w.round();
+  assert.match(w.row().pauseReason, /^100 variants would drop to 0 now, more than the 0 left/);
+  assert.ok(w.T.every((v) => v.qty === 5));
+  assert.deepEqual([w.row().approvedAt, w.row().approvedZeros, w.queued().length], [null, null, 150]);
+});
+test("the confirmed number counts over all batches, and a refused write gives its share back", async () => {
+  const S = Array.from({ length: 150 }, (_, i) => mk(i + 1, { qty: 0 }));
+  const w = setup(S, S.map((v) => ({ ...v, qty: 5 })));
+  await w.queue();
+  await w.round();
+  await live.approveLiveChanges(OWN, SRC, 120);
+  await w.round();
+  assert.equal(w.row().approvedZeros, 20);
+  await w.round();
+  assert.match(w.row().pauseReason, /^50 variants.*the 20 left/);
+  assert.equal(w.T.filter((v) => !v.qty).length, 100);
+  await live.approveLiveChanges(OWN, SRC, 50);
+  w.failSet = true;
+  await w.round();
+  assert.deepEqual([w.row().approvedZeros, w.queued().length], [50, 50]);
+  w.failSet = false;
+  await w.round();
+  assert.deepEqual([w.row().approvedZeros, w.queued().length, w.row().pausedAt], [0, 0, null]);
 });
 
 // ── M5 ──────────────────────────────────────────────────────────────────────

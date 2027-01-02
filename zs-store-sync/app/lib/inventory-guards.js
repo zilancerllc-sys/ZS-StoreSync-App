@@ -66,9 +66,14 @@ export function pickTargetVariant({
 //   skip?: reason                                      (already decided)
 //   approved?: true      the merchant said this change is right (one time)
 // }]
+// guards.approvedZeros: how many approved ones may drop to 0 (what the
+// merchant was shown and confirmed), not what was merely in the queue
 // locationMap: { [sourceLocationId]: targetLocationId | "" }
 // → { writes: [{ inventoryItemId, locationId, quantity, from, label }],
-//     skipped: [{ label, reason }], unchanged, pause: reason | null }
+//     skipped: [{ label, reason }], unchanged, pause: reason | null,
+//     approvalUsedUp?: true }
+export const dropsToZero = (w) => (w.from ?? 0) > 0 && w.quantity === 0;
+
 export function planInventoryWrites(items, locationMap, guards = DEFAULT_GUARDS) {
   const g = normalizeGuards(guards);
   const writes = [];
@@ -76,6 +81,8 @@ export function planInventoryWrites(items, locationMap, guards = DEFAULT_GUARDS)
   let unchanged = 0;
   let zeroing = 0;
   let pause = null;
+  let approvalUsedUp = false;
+  let approvedZeroing = 0;
 
   for (const item of items) {
     const label = item.label || "variant";
@@ -125,17 +132,26 @@ export function planInventoryWrites(items, locationMap, guards = DEFAULT_GUARDS)
       if (change > g.maxUnitChange && !pause && !item.approved) {
         pause = `${label} would change by ${change} units (your limit is ${g.maxUnitChange})`;
       }
-      if ((from ?? 0) > 0 && quantity === 0 && !item.approved) zeroing++;
-      writes.push({ inventoryItemId: item.target.inventoryItemId, locationId, quantity, from, label });
+      const write = { inventoryItemId: item.target.inventoryItemId, locationId, quantity, from, label };
+      if (dropsToZero(write)) item.approved ? approvedZeroing++ : zeroing++;
+      writes.push(write);
     }
   }
 
   if (!pause && zeroing > g.maxZeroPerBatch) {
     pause = `${zeroing} variants would drop to 0 at once (your limit is ${g.maxZeroPerBatch})`;
   }
-  if (pause) return { writes: [], skipped, unchanged, pause, blocked: writes.length };
+  const confirmed = Number(guards?.approvedZeros) || 0;
+  if (!pause && approvedZeroing > confirmed) {
+    pause = tooManyZeros(approvedZeroing, confirmed);
+    approvalUsedUp = true;
+  }
+  if (pause) return { writes: [], skipped, unchanged, pause, approvalUsedUp, blocked: writes.length };
   return { writes, skipped, unchanged, pause: null, blocked: 0 };
 }
+
+export const tooManyZeros = (n, confirmed) =>
+  `${n} variants would drop to 0 now, more than the ${confirmed} left of the number you confirmed. Check the source store, then confirm again`;
 
 // Default location mapping: same name, else a single target location takes
 // everything. → { [sourceLocationId]: targetLocationId | "" }
