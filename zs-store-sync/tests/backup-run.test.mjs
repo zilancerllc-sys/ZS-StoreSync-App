@@ -188,7 +188,7 @@ for (const [name, at] of Object.entries(STOPS)) {
     w.hooks[at] = () => (++hit === 2 ? new Promise(() => {}) : undefined);
     await tick();
     await SB.startRestore(SHOP, gids.map((productGid) => ({ productGid })));
-    for (let i = 0; i < 400 && hit < 2; i++) await tick();
+    for (let i = 0; i < 9000 && hit < 2; i++) await tick();
     assert.equal(hit, 2);
     await tick();
     w.hooks = {};
@@ -211,7 +211,7 @@ test("stopped for good after the product was moved in the index, before the coun
   let frozen = false;
   w.db.backupRestore.update = (a) => (a.data.done === 1 ? ((frozen = true), new Promise(() => {})) : real(a));
   await SB.startRestore(SHOP, [{ productGid: p.id }]);
-  for (let i = 0; i < 400 && !frozen; i++) await tick();
+  for (let i = 0; i < 9000 && !frozen; i++) await tick();
   w.db.backupRestore.update = real;
   w.db.tables.backupRestore[0].heartbeatAt = new Date(Date.now() - 11 * 60000);
   await SB.resumeRestores();
@@ -291,4 +291,87 @@ test("a product deleted right after an older version was put back comes back as 
   await w.backup();
   await w.restore(w.deleted().map((productGid) => ({ productGid })));
   assert.deepEqual(state(w), before);
+});
+
+// ── a count of Shopify's that stays wrong ───────────────────────────────────
+const counted = (w, products, collections) => { w.hooks.BackupCounts = () => ({ productsCount: { count: w.products.length + products }, collectionsCount: { count: w.collections.length + collections } }); };
+const lastRun = (w) => w.db.tables.backupRun.at(-1);
+
+test("Shopify counts one collection more than it lists, for ever: every backup works, and says so", async () => {
+  const w = setup();
+  counted(w, 0, 1);
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await w.backup()).status, "ok");
+    assert.match(lastRun(w).summary, /Shopify counts 1 more collection\(s\) than it lists/);
+  }
+  assert.equal(w.db.tables.backupProduct.length, 3);
+  // really short: the two reads differ from the third, which is complete
+  const real = setup();
+  let n = 0;
+  real.bulk = (kind) => (kind === "collections" && ++n === 1 ? { lines: [], objectCount: "0", fileSize: undefined } : {});
+  assert.equal((await real.backup()).status, "ok");
+  assert.doesNotMatch(lastRun(real).summary, /collection/);
+  assert.equal(n, 2);
+});
+for (const more of [1, 400]) {
+  test(`Shopify counts ${more} product(s) more than it lists, for ever: not a failure for ever`, async () => {
+    const w = setup();
+    counted(w, more, 0);
+    const first = await w.backup();
+    assert.notEqual(first.status, "ok"); // a short list looks just like this
+    for (let i = 0; i < 2; i++) assert.equal((await w.backup()).status, "ok");
+    assert.match(lastRun(w).summary, new RegExp(`Shopify counts ${more} more product`));
+    assert.deepEqual(w.deleted(), []);
+  });
+}
+test("a store that is empty while Shopify still counts products", async () => {
+  const w = setup([]);
+  w.collections.length = 0;
+  counted(w, 7, 2);
+  assert.equal((await w.backup()).status, "ok");
+});
+test("a collection whose product list is cut short is noticed and read again", async () => {
+  const w = setup();
+  let n = 0;
+  w.bulk = (kind, lines) => (kind === "collections" && ++n === 1 ? { lines: lines.slice(0, -1), objectCount: String(lines.length - 1), fileSize: undefined } : {});
+  assert.equal((await w.backup()).status, "ok");
+  assert.equal(n, 2);
+  const id = w.products.at(-1).id;
+  w.products.splice(0);
+  await w.backup();
+  await w.restore([{ productGid: id }]);
+  assert.deepEqual(w.products[0].collections, ["gid://shopify/Collection/1"]);
+});
+test("stock that couldn't be read: the backup isn't shown as done", async () => {
+  const w = setup();
+  w.bulk = (kind) => (kind === "stock" ? { status: "FAILED", errorCode: "INTERNAL_SERVER_ERROR", url: null } : {});
+  assert.equal((await w.backup()).status, "partial");
+  assert.match(lastRun(w).summary, /stock levels not saved/);
+  assert.equal(w.db.tables.storeBackup[0].lastStatus, "partial");
+  assert.ok(w.db.tables.storeBackup[0].lastOkAt);
+});
+test("a product the merchant made by hand while the restore was down keeps what it has, as a version", async () => {
+  const w = setup([fullProduct(1)]);
+  await w.backup();
+  const gid = w.products[0].id;
+  w.products.splice(0);
+  await w.backup();
+  // the restore stops before it sends anything; the merchant makes the product
+  let stopped;
+  w.hooks.BackupRestoreSet = () => new Promise(() => { stopped = true; });
+  await SB.startRestore(SHOP, [{ productGid: gid }]);
+  while (!stopped) await tick();
+  delete w.hooks.BackupRestoreSet;
+  w.products.push(fullProduct(77, { handle: "item-1", title: "Item 1", vendor: "mine", createdAt: new Date().toISOString() }));
+  const job = w.db.tables.backupRestore.at(-1);
+  job.heartbeatAt = new Date(Date.now() - 3600e3);
+  const S2 = await load("store-backup.server.js?second");
+  await S2.resumeRestores();
+  await w.settle();
+  assert.equal(w.products.length, 1);
+  assert.equal(w.products[0].vendor, "Acme");
+  const versions = w.db.tables.productVersion.filter((v) => v.productGid === gid || v.productGid === w.products[0].id || v.productGid.includes("77"));
+  const { unpackJson } = await load("lib/store-backup-core.js");
+  const vendors = versions.map((v) => unpackJson(fs.readFileSync(path.join(dir, v.r2Key))).vendor);
+  assert.ok(vendors.includes("mine"), vendors.join());
 });

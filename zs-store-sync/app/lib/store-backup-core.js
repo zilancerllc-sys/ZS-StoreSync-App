@@ -127,7 +127,7 @@ export function productsBulkQuery(pubIds = []) {
 
 export const COLLECTIONS_BULK_QUERY = `{
   collections(query: "collection_type:custom") {
-    edges { node { id handle title products { edges { node { id } } } } }
+    edges { node { id handle title productsCount { count } products { edges { node { id } } } } }
   }
 }`;
 
@@ -212,17 +212,26 @@ export function createProductAssembler(onProduct) {
 export function createCollectionIndex() {
   const byProduct = new Map();
   const cols = new Map();
+  const sizes = new Map(); // id → { has: read, says: what Shopify counts }
   return {
     push(o) {
       if (!o.__parentId) {
-        if (gidType(o.id) === "Collection") cols.set(o.id, { id: o.id, handle: o.handle, title: o.title });
+        if (gidType(o.id) === "Collection") {
+          cols.set(o.id, { id: o.id, handle: o.handle, title: o.title });
+          sizes.set(o.id, { has: 0, says: o.productsCount?.count ?? 0 });
+        }
         return;
       }
       const c = cols.get(o.__parentId);
       if (!c) return;
       if (!byProduct.has(o.id)) byProduct.set(o.id, []);
       byProduct.get(o.id).push(c);
+      sizes.get(c.id).has++;
     },
+    // collections with fewer products than Shopify counts in them
+    short: () => [...sizes.values()].filter((s) => s.has < s.says).length,
+    // equal for two reads that gave the same
+    print: () => [...sizes].map(([id, s]) => `${id}:${s.has}`).sort().join(),
     byProduct,
     collections: cols,
   };

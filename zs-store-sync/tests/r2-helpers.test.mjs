@@ -12,6 +12,6 @@ test("Shipping: zones for an existing profile check quota right before each crea
 test("B2B: a shared catalog already on the target is joined by title, not created again", () => {
   assert.match(src, /catalogs\(first: 100, after: \$cursor, type: COMPANY_LOCATION\)/);
   const b2b = src.slice(src.indexOf("export async function migrateB2B"));
-  const i = b2b.indexOf("await targetCatalogId(cat.title)");
+  const i = b2b.indexOf("await targetCatalog(cat.title)");
   assert.ok(i > 0 && i < b2b.indexOf("await copyCatalog(ctx, cat, { companyLocationIds"));
 });

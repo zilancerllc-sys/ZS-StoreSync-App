@@ -26,6 +26,7 @@ const OPS = {
   lte: (v, x) => v != null && num(v) <= num(x),
   gt: (v, x) => v != null && num(v) > num(x),
   gte: (v, x) => v != null && num(v) >= num(x),
+  startsWith: (v, x) => String(v ?? "").startsWith(x),
 };
 const apply = (row, data) => {
   for (const [k, v] of Object.entries(data)) {

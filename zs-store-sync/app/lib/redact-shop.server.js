@@ -64,11 +64,12 @@ export async function purgeShop(shop, onRows = () => {}) {
   // keep only the counts.
   await db.migrationJob.updateMany({
     where: { sourceShop: shop },
-    data: { logJson: null },
+    data: { logJson: null, resumeJson: null },
   });
   // The early log lines kept in chunks (lib/log-chunks.js) describe the same
   // data, and these jobs aren't deleted, so the cascade never reaches them.
   await db.jobLogChunk.deleteMany({ where: { job: { sourceShop: shop } } });
+  await db.jobProgress.deleteMany({ where: { job: { sourceShop: shop } } });
 
   onRows();
   // Product backups (R2 copies and their index) last: a big store has many

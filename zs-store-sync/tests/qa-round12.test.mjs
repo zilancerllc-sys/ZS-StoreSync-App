@@ -35,8 +35,9 @@ test("images inside a description are copied once and the text uses them; other 
   target.graphql = (q, o) => { if (/mutation CreateProduct/.test(q)) created.push(o.variables.product.descriptionHtml); return real.call(target, q, o); };
   const r = await runEngine({ ...opts, target });
   assert.deepEqual(f.made.map((u) => u.split("/").pop()), ["a.png", "b.jpg"]);
-  const own = "https://cdn.shopify.com/s/files/1/0011/files/own-";
-  assert.equal(created[1], `<p>x</p><img src="${own}1.png?width=300"><img src='${own}1.png?v=5'><img src="${own}2.png?v=5"><img src="https://other.example/c.png"><img src="https://cdn.shopify.com/s/files/1/0999/files/d.png">`);
+  // the address keeps its form and what was asked for in it
+  const own = "//cdn.shopify.com/s/files/1/0011/files/own-";
+  assert.equal(created[1], `<p>x</p><img src="https:${own}1.png?v=1&amp;width=300"><img src='${own}1.png?v=1'><img src="${own}2.png?v=2"><img src="https://other.example/c.png"><img src="https://cdn.shopify.com/s/files/1/0999/files/d.png">`);
   assert.ok(r.logs.some((l) => /^✓ 2 image\(s\) shown inside/.test(l)));
   assert.ok(!r.logs.some((l) => /couldn't be copied and are still/.test(l)));
   // a later run knows them

@@ -50,7 +50,7 @@ export function backupShop(products, over = {}) {
     collections: conn(w.collections.filter((c) => p.collections.includes(c.id))), resourcePublications: conn(p.publications.map((id) => ({ publication: { id } }))),
   });
   const lines = {
-    collections: () => w.collections.flatMap((c) => [c, ...w.products.filter((p) => p.collections.includes(c.id)).map((p) => ({ id: p.id, __parentId: c.id }))]),
+    collections: () => w.collections.flatMap((c) => [c, ...w.products.filter((p) => p.collections.includes(c.id)).map((p) => ({ id: p.id, __parentId: c.id }))].map((x) => (x.handle ? { ...x, productsCount: { count: w.products.filter((p) => p.collections.includes(x.id)).length } } : x))),
     barcodes: () => w.products.flatMap((p) => p.variants.flatMap((v) => [{ id: v.id }, ...v.barcodes.map((b) => ({ ...b, __parentId: v.id }))])),
     stock: () => w.products.flatMap((p) => p.variants.flatMap((v) => {
       const id = v.id.replace("ProductVariant", "InventoryItem");
@@ -105,6 +105,7 @@ export function backupShop(products, over = {}) {
   const H = {
     BackupShop: () => ({ shop: { email: "jo@example.com", name: "S" }, publications: conn([{ id: gid("Publication", 1) }, { id: gid("Publication", 2) }]) }),
     BackupCounts: () => ({ productsCount: { count: w.products.length }, collectionsCount: { count: w.collections.length } }),
+    BackupAny: () => ({ products: conn(w.products.slice(0, 1)), collections: conn(w.collections.slice(0, 1)) }),
     BackupStillThere: ({ ids }) => ({ nodes: ids.map((id) => (byId(id) ? { id } : null)) }),
     BackupLocations: () => ({ locations: conn([{ id: gid("Location", 1), isActive: true }, { id: gid("Location", 2), isActive: true }]) }),
     BackupCollections: () => ({ collections: conn(w.collections) }),

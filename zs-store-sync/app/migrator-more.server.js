@@ -223,6 +223,7 @@ export async function migrateLocations(ctx) {
       onLog("Quota reached — stopping locations.");
       break;
     }
+    if (!(await ctx.next(loc.id, loc.name))) continue;
     const skip = locationSkipReason(loc);
     if (skip) {
       counters.skipped++;
@@ -556,6 +557,7 @@ async function migrateShippingLegacy(ctx) {
       onLog("Quota reached — stopping shipping.");
       break;
     }
+    if (ctx.isDone(p.id)) continue; // made before a restart
     let sp;
     try {
       sp = await readProfileDetail(source, p.id);
@@ -599,6 +601,7 @@ async function migrateShippingLegacy(ctx) {
         ctx.notCreated(`shipping ${label}`);
         continue;
       }
+      await ctx.next(p.id, `Shipping ${label}`);
       const { ids: variantIds, missing } = await profileVariantIds(ctx, p.id);
       if (missing) onLog(`  ⚠ ${label}: ${missing} product variant(s) aren't on this store — copy Products first, then run Shipping again`);
       const profile = {
@@ -631,6 +634,10 @@ async function migrateShippingLegacy(ctx) {
 
     // an existing profile (General, or a custom one with the same name):
     // add only the zones it doesn't have yet
+    if (ctx.wasCutOff(p.id)) {
+      counters.failed++;
+      onLog(`✕ Shipping ${label} was being copied when the server restarted. It is on this store, but some of its products may be missing: compare it with the source store.`);
+    }
     let tGroups = groupsOf(tDetail);
     let added = 0;
     for (const g of groups) {
@@ -640,7 +647,9 @@ async function migrateShippingLegacy(ctx) {
       const have = new Set((tg?.zones || []).map((z) => lc(z.name)));
       const todo = [];
       for (const z of g.zones) {
+        if (ctx.isDone(`${p.id}/${z.name}`)) continue;
         if (have.has(lc(z.name))) {
+          await ctx.next(`${p.id}/${z.name}`, `${label} › zone ${z.name}`);
           counters.skipped++;
           onLog(`↪︎ Exists: ${label} › ${z.name}`);
         } else todo.push(z);
@@ -655,6 +664,7 @@ async function migrateShippingLegacy(ctx) {
           ctx.notCreated(`${label} › zone ${z.name}`);
           continue;
         }
+        await ctx.next(`${p.id}/${z.name}`, `${label} › zone ${z.name}`);
         const one = tg
           ? { locationGroupsToUpdate: [{ id: tg.groupId, zonesToCreate: [z] }] }
           : { locationGroupsToCreate: [{ locations: g.ids, zonesToCreate: [z] }] };
@@ -983,6 +993,7 @@ async function migrateShippingMarkets(ctx, { src, tgt }) {
         onLog("Quota reached — stopping shipping.");
         break;
       }
+      if (!(await ctx.next(m.id, `Shipping of market ${m.name}`))) continue;
       let shipping;
       try {
         shipping = await marketShipping(source, m.id);
@@ -1044,6 +1055,7 @@ async function migrateShippingMarkets(ctx, { src, tgt }) {
           onLog("Quota reached — stopping shipping.");
           return;
         }
+        if (!(await ctx.next(z.zone.id || z.zone.name, `Shipping zone ${z.zone.name}`))) continue;
         const partial = zoneMarketSkipReason(z.zone, { splitCountries });
         if (partial) {
           counters.skipped++;
@@ -1089,6 +1101,7 @@ async function migrateShippingMarkets(ctx, { src, tgt }) {
       onLog("Quota reached — stopping shipping.");
       break;
     }
+    if (!(await ctx.next(m.id, `Shipping zone ${m.name}`))) continue;
     let shipping;
     try {
       shipping = await marketShipping(source, m.id);
@@ -1218,7 +1231,7 @@ const M_CATALOG_STATUS = `#graphql
 
 const Q_LOCATION_CATALOG_TITLES = `#graphql
   query MoreLocationCatalogTitles($cursor: String) {
-    catalogs(first: 100, after: $cursor, type: COMPANY_LOCATION) { pageInfo { hasNextPage endCursor } nodes { id title } }
+    catalogs(first: 100, after: $cursor, type: COMPANY_LOCATION) { pageInfo { hasNextPage endCursor } nodes { id title status } }
   }`;
 
 const M_CATALOG_CONTEXT = `#graphql
@@ -1358,12 +1371,40 @@ async function copyCatalog(ctx, cat, context, label) {
       problem = `it couldn't be switched on (${short(err)})`;
     }
   }
-  if (live && problem) {
-    ctx.counters.failed++;
-    ctx.onLog(`  ✕ ${label}: catalog "${cat.title}" is left as a draft, so customers don't see it — ${problem}. Check its products and prices in Shopify admin, then set it to Active (see Manual steps).`);
-  }
+  if (live && problem) leftAsDraft(ctx, cat, label, problem);
   if (stopped) throw stopped;
   return catalogId;
+}
+
+function leftAsDraft(ctx, cat, label, problem) {
+  ctx.counters.failed++;
+  ctx.onLog(`  ✕ ${label}: catalog "${cat.title}" is left as a draft, so customers don't see it — ${problem}. Check its products and prices in Shopify admin, then set it to Active (see Manual steps).`);
+}
+
+const M_CATALOG_DELETE = `#graphql
+  mutation MoreCatalogDelete($id: ID!) {
+    catalogDelete(id: $id, deleteDependentResources: true) { deletedId userErrors { field message } }
+  }`;
+
+// A catalog with the source catalog's title that is already here. One this run
+// was still filling when the server restarted is removed, to be made again in
+// full; one left as a draft by an earlier run is reported, every time, until
+// the merchant switches it on.
+// → is it here (nothing more to do)?
+async function catalogIsHere(ctx, cat, here, label) {
+  if (!here) return false;
+  const live = (cat.status || "ACTIVE") === "ACTIVE";
+  if (!live || here.status !== "DRAFT" || ctx.dryRun) return true;
+  if (ctx.inDoubt() && ctx._createdSet.has(here.id)) {
+    const { errs } = await mutate(ctx, M_CATALOG_DELETE, { id: here.id }, "catalogDelete").catch((err) => ({ errs: [{ message: short(err) }] }));
+    if (!errs.length) return false;
+    leftAsDraft(ctx, cat, label, `the server restarted while it was being copied (${errText(errs)})`);
+  } else if (ctx._createdSet.has(here.id) || (await ctx.isCreatedItem?.(here.id).catch(() => false))) {
+    leftAsDraft(ctx, cat, label, "its copy wasn't finished by an earlier run");
+  } else {
+    ctx.onLog(`  ⚠ ${label}: catalog "${cat.title}" is a draft on this store and active on the source, so customers here don't see it. It was left as it is.`);
+  }
+  return true;
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1442,7 +1483,7 @@ const M_MARKET_CREATE = `#graphql
 
 const Q_MARKET_CATALOG_TITLES = `#graphql
   query MoreMarketCatalogTitles($id: ID!, $cursor: String) {
-    market(id: $id) { catalogs(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { title } } }
+    market(id: $id) { catalogs(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { id title status } } }
   }`;
 
 // A market that is already here (or the home market) still gets the source
@@ -1454,10 +1495,10 @@ async function fillMarketCatalogs(ctx, sourceMarket, targetMarket) {
     const cats = nodes(sm?.catalogs);
     if (!cats.length) return;
     const tCats = await pageNodes(ctx.target, Q_MARKET_CATALOG_TITLES, { id: targetMarket.id }, (d) => d?.market?.catalogs);
-    const have = new Set(tCats.map((c) => String(c.title).toLowerCase()));
+    const have = new Map(tCats.map((c) => [lc(c.title), c]));
     const label = targetMarket.name || sourceMarket.name;
     for (const cat of cats) {
-      if (have.has(String(cat.title).toLowerCase())) continue;
+      if (await catalogIsHere(ctx, cat, have.get(lc(cat.title)), label)) continue;
       if (!ctx.canCreate()) {
         ctx.notCreated(`catalog ${cat.title} for ${label}`);
         continue;
@@ -1491,6 +1532,7 @@ export async function migrateMarkets(ctx) {
       onLog("Quota reached — stopping markets.");
       break;
     }
+    if (!(await ctx.next(m.id, `Market ${m.name}`))) continue;
     if (m.primary) {
       counters.skipped++;
       onLog(`↪︎ Skipped ${m.name} — the source's home market; this store keeps its own`);
@@ -1504,8 +1546,19 @@ export async function migrateMarkets(ctx) {
     }
     const existingMarket = findExistingMarket(m, tMarkets);
     if (existingMarket) {
-      counters.skipped++;
-      onLog(`↪︎ Exists: ${m.name}`);
+      const ours = ctx.inDoubt() && ctx.mode !== "sync" && ctx._createdSet.has(existingMarket.id);
+      if (ours) {
+        // made by this run just before a restart: what comes after it
+        try {
+          await copyMetafieldsTo(ctx, await sourceMarketDetail(ctx, m.id), existingMarket.id, `market ${m.name}`);
+        } catch (err) {
+          onLog(`  ⚠ ${m.name}: its metafields weren't copied — ${short(err)}`);
+        }
+        ctx.countAsCreated(`Market ${m.name}`);
+      } else {
+        counters.skipped++;
+        onLog(`↪︎ Exists: ${m.name}`);
+      }
       await fillMarketCatalogs(ctx, m, existingMarket);
       continue;
     }
@@ -1823,19 +1876,64 @@ export async function migrateB2B(ctx) {
   // company-location catalogs already on the target (an earlier run), by
   // title: a shared catalog is joined, not created a second time
   let tCatalogsByTitle = null;
-  const targetCatalogId = async (title) => {
+  const targetCatalog = async (title) => {
     if (!tCatalogsByTitle) {
       tCatalogsByTitle = new Map();
       try {
         for (const tc of await pageNodes(target, Q_LOCATION_CATALOG_TITLES, {}, (d) => d?.catalogs)) {
           const k = lc(tc.title);
-          if (k && !tCatalogsByTitle.has(k)) tCatalogsByTitle.set(k, tc.id);
+          if (k && !tCatalogsByTitle.has(k)) tCatalogsByTitle.set(k, tc);
         }
       } catch {
         /* none found: catalogs are created */
       }
     }
     return tCatalogsByTitle.get(lc(title)) || null;
+  };
+  // catalogs (shared catalogs are created once and extended)
+  const copyCompanyCatalogs = async (c, locs, tLocs) => {
+    for (const l of locs) {
+      const tl = tLocs.get(lc(l.name));
+      if (!tl) continue;
+      const label = `${c.name} › ${l.name}`;
+      for (const cat of nodes(l.catalogs)) {
+        if (!catalogMap.has(cat.id)) {
+          const here = await targetCatalog(cat.title);
+          if (await catalogIsHere(ctx, cat, here, label)) catalogMap.set(cat.id, here.id);
+          else tCatalogsByTitle.delete(lc(cat.title)); // gone, or made below
+        }
+        if (catalogMap.has(cat.id)) {
+          const r = await mutate(ctx, M_CATALOG_CONTEXT, { catalogId: catalogMap.get(cat.id), contextsToAdd: { companyLocationIds: [tl] } }, "catalogContextUpdate");
+          if (r.errs.length) onLog(`  ⚠ ${label}: catalog "${cat.title}" — ${errText(r.errs)}`);
+          continue;
+        }
+        const id = await copyCatalog(ctx, cat, { companyLocationIds: [tl] }, label);
+        if (id) catalogMap.set(cat.id, id);
+      }
+    }
+  };
+  // A company that is here already: its catalogs are left alone, except that
+  // one still a draft is finished (made by this run before a restart) or named.
+  const finishCompanyCatalogs = async (c, companyId) => {
+    if (ctx.dryRun) return;
+    try {
+      const { locations: locs } = await sourceCompanyParts(ctx, c.id);
+      const ours = ctx.inDoubt() && ctx._createdSet.has(companyId);
+      if (!ours) {
+        const told = new Set();
+        for (const cat of locs.flatMap((l) => nodes(l.catalogs))) {
+          if (catalogMap.has(cat.id) || told.has(cat.id)) continue;
+          told.add(cat.id);
+          const here = await targetCatalog(cat.title);
+          if (here?.status === "DRAFT") await catalogIsHere(ctx, cat, here, c.name);
+        }
+        return;
+      }
+      const tLocs = await pageNodes(target, Q_TARGET_COMPANY_LOCATIONS, { id: companyId }, (d) => d?.company?.locations);
+      await copyCompanyCatalogs(c, locs, new Map(tLocs.map((l) => [lc(l.name), l.id])));
+    } catch (err) {
+      onLog(`  ⚠ ${c.name}: its catalogs weren't compared — ${short(err)}`);
+    }
   };
   onLog(`Total ${list.length} compan${list.length === 1 ? "y" : "ies"} found.`);
 
@@ -1844,11 +1942,15 @@ export async function migrateB2B(ctx) {
       onLog("Quota reached — stopping B2B.");
       break;
     }
+    if (!(await ctx.next(c.id, `Company ${c.name}`))) continue;
     const existingCompany = findExistingCompany(c, tCompanies);
     if (existingCompany) {
       counters.skipped++;
       onLog(`↪︎ Exists: ${c.name}`);
-      if (existingCompany.id) await reportExistingCompanyGaps(ctx, c, existingCompany.id);
+      if (existingCompany.id) {
+        await reportExistingCompanyGaps(ctx, c, existingCompany.id);
+        await finishCompanyCatalogs(c, existingCompany.id);
+      }
       continue;
     }
     if (!ctx.canCreate()) {
@@ -1935,27 +2037,7 @@ export async function migrateB2B(ctx) {
       if (linked) onLog(`  ✓ ${linked} contact(s) linked to their customers`);
       if (missing) onLog(`  ⚠ ${missing} contact(s) not linked — their customer isn't on this store yet. Copy Customers, then run B2B again for new companies.`);
 
-      // catalogs (shared catalogs are created once and extended)
-      for (const l of locs) {
-        const tl = tLocs.get(lc(l.name));
-        if (!tl) continue;
-        for (const cat of nodes(l.catalogs)) {
-          if (!catalogMap.has(cat.id)) {
-            const existingId = await targetCatalogId(cat.title);
-            if (existingId) catalogMap.set(cat.id, existingId);
-          }
-          if (catalogMap.has(cat.id)) {
-            const r = await mutate(ctx, M_CATALOG_CONTEXT, { catalogId: catalogMap.get(cat.id), contextsToAdd: { companyLocationIds: [tl] } }, "catalogContextUpdate");
-            if (r.errs.length) onLog(`  ⚠ ${c.name} › ${l.name}: catalog "${cat.title}" — ${errText(r.errs)}`);
-            continue;
-          }
-          const id = await copyCatalog(ctx, cat, { companyLocationIds: [tl] }, `${c.name} › ${l.name}`);
-          if (id) {
-            catalogMap.set(cat.id, id);
-            if (tCatalogsByTitle && !tCatalogsByTitle.has(lc(cat.title))) tCatalogsByTitle.set(lc(cat.title), id);
-          }
-        }
-      }
+      await copyCompanyCatalogs(c, locs, tLocs);
     } catch (err) {
       counters.failed++;
       onLog(`✕ ${c.name} — ${short(err)}`);
@@ -2100,6 +2182,7 @@ export async function migrateSellingPlans(ctx) {
       onLog("Quota reached — stopping selling plans.");
       break;
     }
+    if (!(await ctx.next(g.id, `Selling plan group ${g.name}`))) continue;
     if (have.has(groupKey(g))) {
       counters.skipped++;
       onLog(`↪︎ Exists: ${g.name}`);

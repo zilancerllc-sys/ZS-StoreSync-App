@@ -262,6 +262,12 @@ const Q_COUNTS = `#graphql
     productsCount(limit: null) { count }
     collectionsCount(limit: null, query: "collection_type:custom") { count }
   }`;
+// Is there really one? Asked when a list is empty although the count isn't.
+const Q_ANY = `#graphql
+  query BackupAny {
+    products(first: 1) { nodes { id } }
+    collections(first: 1, query: "collection_type:custom") { nodes { id } }
+  }`;
 const Q_STILL_THERE = `#graphql
   query BackupStillThere($ids: [ID!]!) {
     nodes(ids: $ids) { id }
@@ -627,14 +633,36 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       return { products: d?.productsCount?.count ?? 0, collections: d?.collectionsCount?.count ?? 0 };
     };
     const before = await counts();
+    const reallyEmpty = async (root) => {
+      const d = await gql(admin, Q_ANY);
+      return Array.isArray(d?.[root]?.nodes) && !d[root].nodes.length;
+    };
 
-    // 1) manual collections → membership per product
-    const cols = createCollectionIndex();
-    await runBulk(admin, COLLECTIONS_BULK_QUERY, (o) => cols.push(o));
-    if (cols.collections.size < before.collections && cols.collections.size < (await counts()).collections) {
-      throw new Error("Shopify's list of collections came back incomplete. Nothing was changed; the backup is tried again on its own.");
+    // 1) manual collections → membership per product. Shopify's counts can lag
+    // behind its lists for a long time, so a list shorter than the count is
+    // read again, and what two reads in a row agree on is taken, and said.
+    let cols;
+    let colsNote = "";
+    for (let print = null, read = 1; ; read++) {
+      cols = createCollectionIndex();
+      await runBulk(admin, COLLECTIONS_BULK_QUERY, (o) => cols.push(o));
+      await beat();
+      const missing = Math.min(before.collections, (await counts()).collections) - cols.collections.size;
+      const short = cols.short();
+      if (missing <= 0 && !short) break;
+      const same = print === cols.print();
+      if (same && (cols.collections.size || (await reallyEmpty("collections")))) {
+        colsNote = [
+          missing > 0 && `Shopify counts ${missing} more collection(s) than it lists`,
+          short && `${short} collection(s) list fewer products than Shopify counts in them`,
+        ].filter(Boolean).join(", ");
+        break;
+      }
+      if (same || read >= 4) {
+        throw new Error("Shopify's list of collections came back incomplete. Nothing was changed; the backup is tried again on its own.");
+      }
+      print = cols.print();
     }
-    await beat();
 
     // 1b) every barcode of every variant (`barcode` alone is deprecated and
     // holds only one). A failed read fails the run: going on without it would
@@ -642,6 +670,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     // missing.
     const barcodes = createBarcodeIndex();
     const barcodeRead = await runBulk(admin, BARCODES_BULK_QUERY, (o) => barcodes.push(o));
+    if (!barcodeRead.objects && before.products && (await reallyEmpty("products"))) before.products = 0; // only the count is behind
     if (!barcodeRead.objects && before.products) {
       throw new Error("Shopify's list of barcodes came back empty. Nothing was changed; the backup is tried again on its own.");
     }
@@ -770,6 +799,18 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     const sure = unread;
     // products never backed up before can be missing too
     if (seen.size < before.products) unread = Math.max(unread, Math.min(before.products, (await counts()).products) - seen.size);
+    // The count can be the one that is wrong, for a long time. Nothing known is
+    // missing and the run before this one read exactly as many: then it is.
+    let countNote = "";
+    if (unread > 0 && !sure && !orphans) {
+      const lastRun = await db.backupRun.findFirst({
+        where: { shop, id: { not: run.id }, status: { not: "running" } }, orderBy: { startedAt: "desc" }, select: { productsSeen: true },
+      });
+      if (seen.size ? lastRun?.productsSeen === seen.size : await reallyEmpty("products")) {
+        countNote = `Shopify counts ${unread} more product(s) than it lists`;
+        unread = 0;
+      }
+    }
     if (!orphans) {
       for (let i = 0; i < gone.length; i += 500) {
         await db.backupProduct.updateMany({
@@ -785,6 +826,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     await beat();
     // 4) stock levels, one sheet per run (used when re-creating a product)
     let sKey = null;
+    let noStock = false;
     try {
       const stock = createStockIndex();
       const read = await runBulk(admin, STOCK_BULK_QUERY, (o) => stock.push(o));
@@ -797,7 +839,8 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       // belongs to this run (found by restores, pruned later)
       await db.backupRun.update({ where: { id: run.id }, data: { stockKey: sKey } });
     } catch (err) {
-      problems.push(`stock levels not saved (${short(err)})`);
+      noStock = true;
+      problems.push(`Stock levels were not saved this time (${short(err)}). A product restored from this backup gets the stock of an earlier one.`);
     }
 
     if (unread > 0) {
@@ -809,7 +852,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     const status =
       (stats.failed && stats.failed === kept) || sure > 0 || unread > Math.max(5, seen.size * 0.05) || (unread > 0 && !seen.size)
         ? "failed"
-        : stats.failed || unread > 0
+        : stats.failed || unread > 0 || noStock
           ? "partial"
           : "ok";
     const summary =
@@ -817,7 +860,9 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       (stats.deletedFound ? `, ${stats.deletedFound} deleted since last backup` : "") +
       (stats.overCap ? `, ${stats.overCap} over the plan's ${rules.maxProducts}-product limit` : "") +
       (stats.failed ? `, ${stats.failed} failed` : "") +
-      (unread > 0 ? `, ${unread} missing from Shopify's list` : "");
+      (unread > 0 ? `, ${unread} missing from Shopify's list` : "") +
+      (noStock ? ", stock levels not saved" : "") +
+      [countNote, colsNote].map((x) => x && `, ${x}`).join("");
     await db.backupRun.update({
       where: { id: run.id },
       data: {
@@ -1365,6 +1410,7 @@ async function restoreOne(admin, shop, item, ctx, making = null) {
   const idsOf = (x, inPlace = false) =>
     x ? { variantIds: x.variantIds, mediaIds: x.mediaIds, snap: x.snap, ...(inPlace ? { variants: x.variants } : {}) } : null;
   let overwritten = live;
+  let byHand = false;
   if (live) {
     existing = idsOf(live, true);
     targetId = item.productGid;
@@ -1374,13 +1420,18 @@ async function restoreOne(admin, shop, item, ctx, making = null) {
     const other = found?.id;
     // Nobody had this URL when the stopped restore began to create the product,
     // and the one that has it now is newer and has the same name: it is that
-    // product. It is finished, not skipped, and its stock is left alone.
+    // product. It is finished, not skipped, and its stock is left alone. One
+    // that isn't what the restore would have made may be the merchant's own,
+    // made by hand meanwhile: what it has is kept as a version first.
     const ours =
       other && making?.free && making.handle === snap.handle && found.title === snap.title &&
       new Date(found.createdAt || 0).getTime() >= new Date(making.at).getTime() - 2 * 60 * 1000;
     if (ours) {
-      existing = idsOf(await liveSnapshot(admin, other), true);
+      const made = await liveSnapshot(admin, other);
+      existing = idsOf(made, true);
       targetId = other;
+      byHand = !!made && diffSnapshots(made.snap, snap).some((r) => !/^(Images|Collections|Sales channels)$/.test(r.field));
+      if (byHand) overwritten = made;
     } else if (other) {
       if (ctx.onHandleTaken !== "overwrite") {
         return { status: "skipped", error: `another product already uses the handle "${snap.handle}"` };
@@ -1429,7 +1480,7 @@ async function restoreOne(admin, shop, item, ctx, making = null) {
   const needsStock = (snap.variants || []).some((v) => v.inventoryItem?.tracked && !matched.has(v.id));
   const stock = ctx.restoreStock && needsStock ? await ctx.stockFor(bp, item.productGid, snap) : null;
 
-  if (!live) await ctx.noteMaking?.({ handle: snap.handle, free: !targetId || !!(making?.free && targetId && !overwritten), at: making?.at || new Date().toISOString() });
+  if (!live) await ctx.noteMaking?.({ handle: snap.handle, free: !targetId || !!(making?.free && targetId && (!overwritten || byHand)), at: making?.at || new Date().toISOString() });
 
   let lastErr = "";
   let skip = {};

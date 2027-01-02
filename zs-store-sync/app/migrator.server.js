@@ -23,6 +23,7 @@ import {
   statusConditionsFromSources,
 } from "./lib/collection-sources";
 import { textImages as textImageCopier, textImageKey } from "./lib/text-images.js";
+import { runProgress, itemKey } from "./lib/run-progress.js";
 import { completeProduct, mediaInputs, chunk, MAX_VARIANTS } from "./lib/product-paging.js";
 import { variantSellingFields } from "./lib/variant-selling.js";
 import { sameSku } from "./lib/sku-match.js";
@@ -1708,15 +1709,22 @@ async function migrateProducts(ctx) {
   const failedBefore = counters.failed;
   let limited = false;
   let variantLimit = null; // { left }: new products not tried once Shopify said no more today
-  const products = eachItem(source, Q_PRODUCTS, "products", { query: ctx.productQuery }, (n) =>
-    onLog(`Read ${n} products from the source store…`),
-  );
+  let read = 0;
 
   // products whose handle another copy here still has get a second try once the
   // run has been through the others (a sync renames that copy)
   const later = new Map();
+  const isHere = async (p) =>
+    !!(await ctx.productLinks?.get(p.id)) || !!(await gql(target, Q_TARGET_PRODUCT_BY_HANDLE, { handle: p.handle }))?.productByHandle;
   const queue = (async function* () {
-    yield* products;
+    for await (const page of pages(source, Q_PRODUCTS, "products", { query: ctx.productQuery })) {
+      read += page.length;
+      onLog(`Read ${read} products from the source store…`);
+      for (const some of chunk(page, AHEAD)) {
+        if (!variantLimit) await ctx.prepareTexts(some, (p) => p.descriptionHtml, isHere);
+        yield* some;
+      }
+    }
     for (const [p] of later) yield p;
   })();
 
@@ -1726,6 +1734,7 @@ async function migrateProducts(ctx) {
       onLog("Quota reached — stopping product import.");
       break;
     }
+    if (!(await ctx.next(p.id, p.title))) continue;
 
     try {
       if (!later.has(p)) {
@@ -1748,6 +1757,7 @@ async function migrateProducts(ctx) {
       const match = await findTargetProduct(ctx, p);
       if (match.unsure && match.later && ctx.mode === "sync" && !later.has(p) && later.size < 100) {
         later.set(p, true);
+        ctx.postpone();
         continue;
       }
       if (match.unsure) {
@@ -1760,6 +1770,14 @@ async function migrateProducts(ctx) {
       }
       existing = match.existing || null;
       unfinished = !!existing && !!match.unfinished;
+      // Being created when the server restarted, the answer never came: nothing
+      // here had this handle then, so a draft that has it now is this run's.
+      if (existing && !unfinished && ctx.mode === "migrate" && ctx.inDoubt() && !ctx._createdSet.has(existing.id) && existing.status === "DRAFT" && existing.title === p.title) {
+        ctx.record(existing.id);
+        await ctx.saveCreated();
+        await ctx.productLinks?.save(p.id, existing.id, { unfinished: true, created: true });
+        unfinished = true;
+      }
       if (existing && !unfinished && ctx.mode === "sync" && ctx.priceRule?.keepTargetPrices) {
         unfinished = await looksUnfinished(ctx, existing);
       }
@@ -1811,6 +1829,10 @@ async function migrateProducts(ctx) {
         // so either the copy was done or the merchant has decided about it
         if (ctx.dryRun || !unfinished || existing.status !== "DRAFT") {
           if (unfinished && !ctx.dryRun) await ctx.productLinks.save(p.id, existing.id, { unfinished: false });
+          if (ctx.inDoubt() && ctx._createdSet.has(existing.id)) {
+            ctx.countAsCreated(p.title); // the restart came right after its last write
+            continue;
+          }
           counters.skipped++;
           onLog(`↪︎ Skipped (exists): ${p.title}${ctx.dryRun ? pricePreview(ctx, p, true) : ""}`);
           continue;
@@ -1822,7 +1844,11 @@ async function migrateProducts(ctx) {
           onLog(`✕ Not finished: ${p.title} — ${wrong}. It stays off sale; run this again to finish it.`);
         } else {
           await ctx.productLinks.save(p.id, existing.id, { unfinished: false });
-          counters.updated++;
+          // made by this very run, before a restart: not billed yet
+          if (ctx.inDoubt() && ctx._createdSet.has(existing.id)) {
+            counters.created++;
+            consume();
+          } else counters.updated++;
           onLog(`↻ Finished: ${p.title}${kept ? " — it was changed on one of the stores meanwhile, so it stays a draft; publish it when it is ready" : ""}`);
         }
         await sleep(200);
@@ -2364,11 +2390,16 @@ async function migrateCollections(ctx) {
   );
   onLog(`Total ${cols.length} collections found. Importing…`);
 
-  for (const c of cols) {
+  for (const [i, c] of cols.entries()) {
     if (ctx.stopOnQuota()) {
       onLog("Quota reached — stopping collections.");
       break;
     }
+    if (i % AHEAD === 0) {
+      await ctx.prepareTexts(cols.slice(i, i + AHEAD), (x) => x.descriptionHtml, async (x) =>
+        !!(await gql(target, Q_TARGET_COLLECTION_BY_HANDLE, { handle: x.handle }))?.collectionByHandle);
+    }
+    if (!(await ctx.next(c.id, c.title))) continue;
     // one failed lookup fails this collection, not the rest of the step
     let existingCol;
     let collectionMf;
@@ -2424,6 +2455,14 @@ async function migrateCollections(ctx) {
 
     // EXISTING collection: sync updates it, migrate skips it.
     if (existingCol) {
+      if (ctx.mode !== "sync" && ctx.inDoubt()) {
+        // made by this run just before a restart: its channels and products
+        if (!ctx._createdSet.has(existingCol.id)) ctx.record(existingCol.id);
+        await mirrorChannels(ctx, c.id, existingCol.id, c.title, true);
+        if (!c.ruleSet) await linkCollectionProducts(ctx, existingCol.id, c);
+        ctx.countAsCreated(c.title);
+        continue;
+      }
       if (ctx.mode !== "sync") {
         counters.skipped++;
         onLog(`↪︎ Skipped (exists): ${c.title}`);
@@ -2933,6 +2972,13 @@ async function retryPendingReferences(ctx) {
   const pending = ctx._pendingRefs || [];
   if (!pending.length || ctx.dryRun) return;
   ctx._pendingRefs = [];
+  // one noted again by the part of the run after a restart counts once
+  const seen = new Set();
+  const once = pending.filter((r) => {
+    const k = [r.kind, r.ownerSourceId, r.metaobjectType, r.handle, r.namespace, r.key].join("|");
+    return !seen.has(k) && seen.add(k);
+  });
+  pending.splice(0, pending.length, ...once);
   // Product images and pages made during the run are on the store now;
   // rebuild the lookups that were cached before they existed.
   ctx._fileIndex = null;
@@ -2972,6 +3018,7 @@ async function retryPendingReferences(ctx) {
   // store metafields in their own batches, so a new one can be recorded for Undo
   const batches = [...chunk(sets.filter((m) => !m.shopRef), 25), ...chunk(sets.filter((m) => m.shopRef), 25)];
   for (const batch of batches) {
+    if (!(await ctx.next(batch.map((m) => `${m.ownerId}.${m.namespace}.${m.key}`).join()))) continue;
     try {
       // metafieldsSet is all-or-nothing: one bad entry no longer costs the
       // other 24 (only the entries Shopify names are left out)
@@ -3011,6 +3058,7 @@ async function retryPendingReferences(ctx) {
   for (const refs of byEntry.values()) {
     if (ctx.shouldStop?.()) break;
     const { metaobjectType, handle, label } = refs[0];
+    if (!(await ctx.next(label))) continue;
     let id = null;
     try {
       const d = await gql(ctx.target, Q_TARGET_METAOBJECT_BY_HANDLE, { handle: { type: metaobjectType, handle } });
@@ -3115,11 +3163,13 @@ async function migratePages(ctx) {
     throw new Error(`couldn't list this store's pages, so none were copied (to avoid duplicates) — ${String(err.message).slice(0, 100)}`);
   }
 
-  for (const pg of pages) {
+  for (const [i, pg] of pages.entries()) {
     if (ctx.stopOnQuota()) {
       onLog("Quota reached — stopping pages.");
       break;
     }
+    if (i % AHEAD === 0) await ctx.prepareTexts(pages.slice(i, i + AHEAD), (x) => x.body, (x) => targetPageMap.has(x.handle));
+    if (!(await ctx.next(pg.id, pg.title))) continue;
     if (ctx.mode === "sync" || !targetPageMap.get(pg.handle)) pg.body = await ctx.moveTextImages(pg.body, targetPageMap.get(pg.handle));
     const pageMf = await metafieldsInput(ctx, pg);
     const pageBody = {
@@ -3339,6 +3389,7 @@ async function migrateFiles(ctx) {
       onLog("Quota reached — stopping files.");
       break;
     }
+    if (f.id && !(await ctx.next(f.id, f.alt || "A file"))) continue;
     const { key, source: url, contentType } = describeFile(f);
     if (!url) {
       counters.skipped++;
@@ -3762,6 +3813,7 @@ async function migrateMetaobjects(ctx) {
         onLog("Quota reached — stopping metaobjects.");
         return;
       }
+      if (!(await ctx.next(`${def.type}/${o.handle}`, `${def.type}/${o.handle}`))) continue;
       const fields = [];
       // reference fields whose item isn't on this store yet
       const pendingKeys = [];
@@ -4122,6 +4174,7 @@ async function migrateMetafields(ctx) {
         if (quotaOut() === "stop") return;
         break owners;
       }
+      if (!(await ctx.next(d.id, `${ownerType} ${d.namespace}.${d.key}`))) continue;
       const validations = await remapValidations(ctx, d.validations);
       if (validations === null) {
         counters.failed++;
@@ -4364,6 +4417,7 @@ async function migrateCustomers(ctx) {
       onLog("Quota reached — stopping customers.");
       break;
     }
+    if (!(await ctx.next(c.id, customerRef(c)))) continue;
     // duplicate detection: the zss-customer tag every copy carries, then email
     const tag = sourceTag("zss-customer", c.id);
     let existing = null;
@@ -4397,6 +4451,11 @@ async function migrateCustomers(ctx) {
       mf = [];
     }
     if (existing) {
+      if (ctx.mode !== "sync" && ctx.inDoubt() && ctx._createdSet.has(existing.id)) {
+        await addCustomerAddresses(ctx, c, existing.id, existing.addresses || null);
+        ctx.countAsCreated(customerRef(c));
+        continue;
+      }
       if (ctx.mode !== "sync") {
         counters.skipped++;
         onLog(`↪︎ Skipped (exists): ${customerRef(c)}`);
@@ -4849,6 +4908,9 @@ async function* eachItem(admin, query, rootKey, variables, onPage) {
   }
 }
 
+// How many items are looked at together for the images in their texts.
+const AHEAD = 25;
+
 async function* pages(admin, query, rootKey, variables = {}) {
   let cursor = null;
   do {
@@ -4893,6 +4955,7 @@ async function migrateOrders(ctx) {
       onLog("Quota reached — stopping orders.");
       break outer;
     }
+    if (!(await ctx.next(o.id, o.name))) continue;
     if (o.lineItems?.pageInfo?.hasNextPage) {
       try {
         let cursor = o.lineItems.pageInfo.endCursor;
@@ -5124,6 +5187,7 @@ async function migrateDraftOrders(ctx) {
       onLog("Quota reached — stopping draft orders.");
       break;
     }
+    if (!(await ctx.next(o.id, o.name))) continue;
     // A completed draft already became an order, which the orders step copies;
     // recreating it here would add a second, open copy of the same sale.
     if (o.status === "COMPLETED") {
@@ -5325,6 +5389,7 @@ async function migrateRedirects(ctx) {
       onLog("Quota reached — stopping redirects.");
       break;
     }
+    if (!(await ctx.next(r.id || r.path, r.path))) continue;
     // find existing redirect by path
     let existingRedirect = null;
     try {
@@ -5641,11 +5706,13 @@ async function migrateBlogPosts(ctx) {
       onLog(`✕ Posts of ${blog.title} not copied — this store's posts in it couldn't be listed (${String(err.message).slice(0, 100)})`);
       continue;
     }
-    for (const a of articles) {
+    for (const [i, a] of articles.entries()) {
       if (ctx.stopOnQuota()) {
         onLog("Quota reached — stopping blog posts.");
         return;
       }
+      if (i % AHEAD === 0) await ctx.prepareTexts(articles.slice(i, i + AHEAD), (x) => x.body, (x) => !!targetArticles[x.handle]);
+      if (!(await ctx.next(a.id, a.title))) continue;
       if (ctx.mode === "sync" || !targetArticles[a.handle]) a.body = await ctx.moveTextImages(a.body, targetArticles[a.handle]);
       const articleMf = await metafieldsInput(ctx, a);
       const article = {
@@ -5988,6 +6055,7 @@ async function migrateMenus(ctx) {
   }
 
   for (const m of menus) {
+    if (!(await ctx.next(m.id, m.title))) continue;
     if (SYSTEM_MENU_HANDLES.has(m.handle)) {
       counters.skipped++;
       onLog(`↪︎ Skipped: ${m.title} — Shopify manages this menu on each store`);
@@ -6969,9 +7037,12 @@ async function migrateDiscounts(ctx) {
   // they can't be listed — automatic discounts are then not copied, or each
   // re-run would make another copy.
   let autoTitles = new Set();
+  let autoTitlesNow = autoTitles; // after a restart: with the ones made before it
   try {
     const existing = await fetchAll(target, Q_TARGET_AUTOMATIC_TITLES, "discountNodes");
     for (const n of existing) if (n.discount?.title) autoTitles.add(n.discount.title);
+    if (ctx.notes.autoTitles) autoTitles = new Set(ctx.notes.autoTitles);
+    else ctx.note("autoTitles", [...autoTitles]);
   } catch (err) {
     autoTitles = null;
     onLog(`⚠ Couldn't list this store's automatic discounts, so none are copied this time (to avoid duplicates) — ${String(err.message).slice(0, 100)}`);
@@ -6982,6 +7053,7 @@ async function migrateDiscounts(ctx) {
       onLog("Quota reached — stopping discounts.");
       break;
     }
+    if (!(await ctx.next(n.id, n.discount?.title))) continue;
     const d = n.discount;
     const kind = d?.__typename;
     const spec = DISCOUNT_CREATE[kind];
@@ -6990,7 +7062,7 @@ async function migrateDiscounts(ctx) {
       onLog(`↪︎ Skipped (unsupported type ${kind || "unknown"})`);
       continue;
     }
-    const autoDecision = kind.startsWith("DiscountAutomatic") ? automaticDiscountDecision(autoTitles, d.title) : "create";
+    const autoDecision = kind.startsWith("DiscountAutomatic") ? automaticDiscountDecision(autoTitles && ctx.inDoubt() ? autoTitlesNow : autoTitles, d.title) : "create";
     if (autoDecision === "skip") {
       counters.skipped++;
       onLog(`↪︎ Skipped (exists): ${d.title}`);
@@ -7043,7 +7115,9 @@ async function migrateDiscounts(ctx) {
           let added = 0;
           if (multiCode) {
             const ours = await createdByUs(ctx, found.id);
-            if (topUpAllowed({ mode: ctx.mode, createdByUs: ours, existingTitle: found.title, sourceTitle: d.title })) {
+            // (one this run was still adding codes to when the server restarted
+            // is finished in a copy as well)
+            if (topUpAllowed({ mode: ctx.inDoubt() && ours ? "sync" : ctx.mode, createdByUs: ours, existingTitle: found.title, sourceTitle: d.title })) {
               // a copy whose codes were only partly copied gets the rest
               added = await copyRedeemCodes(ctx, n.id, found.id, d, code, { existing: true, targetCount: found.codesCount });
             } else if (ctx.mode === "sync") {
@@ -7232,6 +7306,7 @@ async function migrateGiftCards(ctx) {
       onLog("Quota reached — stopping gift cards.");
       break;
     }
+    if (!(await ctx.next(g.id, `gift card …${g.lastCharacters}`))) continue;
     const sid = String(g.id).split("/").pop();
     const label = `gift card …${g.lastCharacters}`;
     const amount = Number(g.balance?.amount || 0);
@@ -7348,6 +7423,7 @@ async function migratePolicies(ctx) {
       onLog("Quota reached — stopping policies.");
       break;
     }
+    if (!(await ctx.next(p.type, p.title || p.type))) continue;
     const label = p.title || p.type;
     if (!String(p.body || "").trim()) {
       counters.skipped++;
@@ -7598,8 +7674,19 @@ async function upsertThemeFiles(ctx, themeId, files) {
   return written;
 }
 
+// The copy this run was making when the server restarted, if it was made: of
+// that name, and not one of those that were here before.
+async function themeFromBefore(ctx, themes, name) {
+  const same = themes.filter((t) => t.name === name && t.role !== "MAIN");
+  const before = ctx.notes.themes;
+  if (ctx.inDoubt() && before) return same.find((t) => !before.includes(t.id)) || null;
+  ctx.note("themes", same.map((t) => t.id));
+  return null;
+}
+
 async function migrateTheme(ctx) {
   const { source, target, onLog, counters, consume } = ctx;
+  if (!(await ctx.next("theme", "The theme"))) return;
   const srcThemes = (await gql(source, Q_THEMES))?.themes?.nodes || [];
   const live = srcThemes.find((t) => t.role === "MAIN");
   if (!live) {
@@ -7667,10 +7754,13 @@ async function migrateTheme(ctx) {
         );
         return;
       }
-      const d = await gql(target, M_THEME_DUPLICATE, { id: same.id, name: copyName(live.name) });
-      const errs = d?.themeDuplicate?.userErrors || [];
-      if (errs.length) throw new Error(errText(errs));
-      newTheme = d?.themeDuplicate?.newTheme;
+      newTheme = await themeFromBefore(ctx, tgtThemes, copyName(live.name));
+      if (!newTheme) {
+        const d = await gql(target, M_THEME_DUPLICATE, { id: same.id, name: copyName(live.name) });
+        const errs = d?.themeDuplicate?.userErrors || [];
+        if (errs.length) throw new Error(errText(errs));
+        newTheme = d?.themeDuplicate?.newTheme;
+      }
       if (!newTheme?.id) throw new Error("Shopify didn't return the new theme");
       let written;
       try {
@@ -7700,21 +7790,24 @@ async function migrateTheme(ctx) {
         onLog("↪︎ Theme not copied: confirm you own this custom theme or have a licence for this store (Copy your theme page), then run it again.");
         return;
       }
-      const zip = buildZip(prepared);
-      const st = await gql(target, M_STAGED_UPLOAD, {
-        input: [{ resource: "FILE", filename: "theme.zip", mimeType: "application/zip", httpMethod: "POST", fileSize: String(zip.length) }],
-      });
-      const tgt = st?.stagedUploadsCreate?.stagedTargets?.[0];
-      if (!tgt?.url) throw new Error(errText(st?.stagedUploadsCreate?.userErrors) || "no upload target");
-      const form = new FormData();
-      for (const p of tgt.parameters || []) form.append(p.name, p.value);
-      form.append("file", new Blob([zip], { type: "application/zip" }), "theme.zip");
-      const up = await fetch(tgt.url, { method: "POST", body: form });
-      if (!up.ok) throw new Error(`theme upload failed (${up.status})`);
-      const d = await gql(target, M_THEME_CREATE, { source: tgt.resourceUrl, name: copyName(live.name) });
-      const errs = d?.themeCreate?.userErrors || [];
-      if (errs.length) throw new Error(errText(errs));
-      newTheme = d?.themeCreate?.theme;
+      newTheme = await themeFromBefore(ctx, (await gql(target, Q_THEMES))?.themes?.nodes || [], copyName(live.name));
+      const zip = newTheme ? null : buildZip(prepared);
+      if (zip) {
+        const st = await gql(target, M_STAGED_UPLOAD, {
+          input: [{ resource: "FILE", filename: "theme.zip", mimeType: "application/zip", httpMethod: "POST", fileSize: String(zip.length) }],
+        });
+        const tgt = st?.stagedUploadsCreate?.stagedTargets?.[0];
+        if (!tgt?.url) throw new Error(errText(st?.stagedUploadsCreate?.userErrors) || "no upload target");
+        const form = new FormData();
+        for (const p of tgt.parameters || []) form.append(p.name, p.value);
+        form.append("file", new Blob([zip], { type: "application/zip" }), "theme.zip");
+        const up = await fetch(tgt.url, { method: "POST", body: form });
+        if (!up.ok) throw new Error(`theme upload failed (${up.status})`);
+        const d = await gql(target, M_THEME_CREATE, { source: tgt.resourceUrl, name: copyName(live.name) });
+        const errs = d?.themeCreate?.userErrors || [];
+        if (errs.length) throw new Error(errText(errs));
+        newTheme = d?.themeCreate?.theme;
+      }
       if (!newTheme?.id) throw new Error("Shopify didn't return the new theme");
       consume(newTheme.id);
       const state = await waitForTheme(ctx, newTheme.id);
@@ -7928,6 +8021,15 @@ function makeBackupRecorder(ctx, onBackup) {
 // ═════════════════════════════════════════════════════════════════════════════
 //  ORCHESTRATOR
 // ═════════════════════════════════════════════════════════════════════════════
+// Types whose items are made with one write: an item that is there after a
+// restart is complete. The others can be half made.
+const ONE_WRITE = {
+  ...Object.fromEntries(
+    ["policies", "locations", "metafields", "files", "metaobjects", "pages", "blogPosts", "redirects", "menus", "giftCards", "orders", "shipping"].map((t) => [t, "created"]),
+  ),
+  translations: "updated",
+};
+
 const RUNNERS = {
   products: migrateProducts,
   collections: migrateCollections,
@@ -8232,6 +8334,28 @@ function stockItemKeeper() {
   };
 }
 
+const Q_STOCK_HERE = `#graphql
+  query StockHere($id: ID!, $cursor: String) {
+    inventoryItem(id: $id) {
+      inventoryLevels(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { location { id } quantities(names: ["available"]) { quantity } }
+      }
+    }
+  }`;
+
+// → location id → available, on this store
+async function stockHere(ctx, id) {
+  const out = new Map();
+  let cursor = null;
+  do {
+    const c = (await gql(ctx.target, Q_STOCK_HERE, { id, cursor }))?.inventoryItem?.inventoryLevels;
+    for (const n of c?.nodes || []) out.set(n.location?.id, n.quantities?.[0]?.quantity);
+    cursor = c?.pageInfo?.hasNextPage ? c.pageInfo.endCursor : null;
+  } while (cursor);
+  return out;
+}
+
 async function migrateInventory(ctx) {
   const { source, target, onLog, counters, consume } = ctx;
 
@@ -8316,6 +8440,7 @@ async function migrateInventory(ctx) {
     const { variant } = item;
     const name = `${variant?.product?.title} / ${variant?.title}`;
     doneHandle = variant?.product?.handle || null;
+    if (!(await ctx.next(item.id, name))) continue;
     if (variant && !stockItemAllowed(allowed, variant.product?.handle)) continue; // outside the filter
     if (!variant || !item.tracked) {
       counters.skipped++;
@@ -8383,6 +8508,21 @@ async function migrateInventory(ctx) {
       }
       if (!quantities.length) {
         counters.skipped++;
+        continue;
+      }
+
+      // Being written when the server restarted: looked up instead of written
+      // again, which would undo what was sold here since.
+      if (ctx.inDoubt()) {
+        const here = await stockHere(ctx, match.inventoryItem.id);
+        if (quantities.every((q) => here.get(q.locationId) === q.quantity)) {
+          counters.updated++;
+          if (updateIsBilled(ctx.mode)) consume();
+          onLog(`↻ Stock: ${name}`);
+        } else {
+          counters.failed++;
+          onLog(`✕ Stock not certain: ${name} — the server restarted while it was being set, and the quantity here now differs from the source store's (it may have sold here since). It wasn't set again; please check it by hand.`);
+        }
         continue;
       }
 
@@ -8693,6 +8833,7 @@ async function migrateTranslations(ctx) {
           return;
         }
         const label = `${type.toLowerCase().replace(/_/g, " ")} ${res.resourceId.split("/").pop()} (${locale})`;
+        if (!(await ctx.next(`${locale}/${res.resourceId}`, label))) continue;
         try {
           let targetId;
           let content;
@@ -8717,7 +8858,7 @@ async function migrateTranslations(ctx) {
             if (kind !== "digest" && unmatched <= 5) onLog(`↪︎ Skipped (not on this store): ${label}`);
             continue;
           }
-          const translations = translationsToRegister(res.translations, content, existing, locale, ctx.mode === "sync");
+          let translations = translationsToRegister(res.translations, content, existing, locale, ctx.mode === "sync");
           if (!translations.length) {
             counters.skipped++;
             continue;
@@ -8727,6 +8868,11 @@ async function migrateTranslations(ctx) {
             continue;
           }
           for (const tr of translations) if (/body|description/i.test(tr.key)) tr.value = await ctx.moveTextImages(tr.value, true);
+          translations = translations.filter((tr) => tr.value !== undefined);
+          if (!translations.length) {
+            counters.skipped++;
+            continue;
+          }
           // Shopify takes at most 100 keys per translationsRegister call (and 250 items per
           // input array), so big resources such as theme JSON templates go in chunks.
           const errs = [];
@@ -8875,6 +9021,10 @@ export async function runMigration({
   // (type, withinMs) => Promise<[gid]>: items of that kind ("Order",
   // "DraftOrder") StoreSync created on this store lately (JobCreatedItem)
   recentCreatedItems = null,
+  // how far this run is, for going on after a restart (lib/run-progress.js):
+  // { rows: what an interrupted part saved, created: [gid] it made,
+  //   save: (row) => Promise }
+  progress: saved = null,
 }) {
   const dryRun = mode === "dryrun";
   // Stop also works while a long list of the source store is being read.
@@ -8898,7 +9048,31 @@ export async function runMigration({
       refresh: realTarget.refresh ? () => realTarget.refresh() : undefined,
     };
   }
-  const counters = { created: 0, updated: 0, skipped: 0, failed: 0 };
+  const progress = runProgress({ rows: saved?.rows, save: dryRun ? null : saved?.save, sleep });
+  const counters = { created: 0, updated: 0, skipped: 0, failed: 0, ...progress.at.counts };
+  // the item being worked on: { key, label, noted, doubt, skipped }
+  let item = null;
+  if (progress.on) {
+    // Before the first write for an item: note that it was begun, so that after
+    // a restart it is known which single item may be half done. And what an
+    // earlier write created is recorded for Undo before the next one is sent.
+    const realTarget = target;
+    target = {
+      graphql: async (query, options) => {
+        if (/^\s*(#graphql\s*)?mutation\b/.test(query)) {
+          if (item && !item.noted) {
+            progress.set({ g: item.key });
+            item.noted = await progress.flush();
+            // stock written but not noted could be written again after a restart
+            if (!item.noted && currentType === "inventory") throw new Error("the progress of this run couldn't be saved, so nothing was changed");
+          }
+          await saveCreated();
+        }
+        return realTarget.graphql(query, options);
+      },
+      refresh: realTarget.refresh ? () => realTarget.refresh() : undefined,
+    };
+  }
   // per-type consumed counters — only items actually CREATED consume quota;
   // duplicates that are skipped and failed attempts cost nothing.
   const consumed = {};
@@ -8912,17 +9086,22 @@ export async function runMigration({
     return (consumed[type] || 0) < limit;
   };
   // record one successfully created item of the current type
+  // (billed once the item is noted as done, so never a second time by a run
+  // that goes on after a restart)
+  const unbilled = [];
   const consume = (type) => {
     consumed[type] = (consumed[type] || 0) + 1;
-    onConsume(type);
+    if (item && progress.on) unbilled.push(type);
+    else onConsume(type);
   };
 
   // images inside texts (lib/text-images.js), and how many texts still show
   // one from the source store's files
   const inTexts = textImageCopier({ gql, source, target, links: mediaLinks, sleep, shouldStop });
   let textImages = 0;
+  let textsKept = 0;
   // the plan's monthly limit left items uncopied: said in the run's summary
-  let limitReached = false;
+  let limitReached = progress.limit;
   // the orchestrator tracks the current type so each runner checks its own quota
   let currentType = null;
   const ctx = {
@@ -8933,17 +9112,74 @@ export async function runMigration({
       const quota = /^Quota reached/.test(msg);
       if (quota && shouldStop()) return;
       if (quota) limitReached = true;
+      if (quota) progress.set({ l: 1 });
       onLog(msg);
     },
     counters,
     // The HTML with its images copied to this store. existing: the item is on
     // this store already (nothing is uploaded for one that won't be created).
+    // → undefined when the text of an existing item has to stay as it is: its
+    // images couldn't be settled, and with the source's addresses it would be
+    // worse than what is there
     moveTextImages: async (html, existing) => {
-      if (dryRun || !html || shouldStop() || (!existing && !hasQuota(currentType))) return html;
+      if (dryRun || !html || (!existing && (shouldStop() || !hasQuota(currentType)))) return html;
       const r = await inTexts.move(html);
+      if (existing && r.unsure) {
+        textsKept++;
+        return undefined;
+      }
       if (r.left) textImages++;
       return r.html;
     },
+    // The images of the next items' texts, copied and waited for together.
+    // isHere(item): is it on this store already? (asked only for items with such
+    // images, when it matters: one that is skipped needs none)
+    prepareTexts: async (items, textOf, isHere) => {
+      if (dryRun || shouldStop()) return;
+      try {
+        const texts = [];
+        let room = ctx.quotaLeft(currentType);
+        const ask = mode !== "sync" || room < items.length;
+        for (const x of items) {
+          if (ctx.isDone(x.id) || !(await inTexts.shows(textOf(x)))) continue;
+          if (ask) {
+            const here = await isHere(x);
+            if (here ? mode !== "sync" : room-- <= 0) continue;
+          }
+          texts.push(textOf(x));
+        }
+        if (texts.length) await inTexts.prepare(texts);
+      } catch {
+        /* each text is looked at again on its own */
+      }
+    },
+    // ── for going on after a restart ──
+    // At the start of each item: false when an interrupted part of this run is
+    // done with it. Otherwise it counts as done when the next one starts.
+    next: async (key, label = "") => {
+      await settle();
+      const k = `${currentType}|${itemKey(key)}`;
+      if (progress.done.has(k)) return false;
+      item = { key: k, label, noted: false, doubt: progress.begun === k, skipped: counters.skipped };
+      return true;
+    },
+    isDone: (key) => progress.done.has(`${currentType}|${itemKey(key)}`),
+    // the restart came while this item was being written
+    inDoubt: () => !!item?.doubt,
+    // the same, for an item that isn't the one being worked on
+    wasCutOff: (key) => progress.begun === `${currentType}|${itemKey(key)}`,
+    // it comes again later in this run
+    postpone: () => {
+      item = null;
+    },
+    // in doubt, found on this store and complete: this run's own work
+    countAsCreated: (name) => {
+      counters.created++;
+      consume(currentType);
+      onLog(`✓ ${name} — was being copied when the server restarted; it is complete`);
+    },
+    notes: progress.notes,
+    note: progress.note,
     mode,
     productQuery,
     hasQuota: () => hasQuota(currentType),
@@ -8975,6 +9211,7 @@ export async function runMigration({
       } else {
         counters.skipped++;
         if (!shouldStop()) limitReached = true;
+        if (limitReached) progress.set({ l: 1 });
         onLog(`↪︎ Skipped (quota reached, not created): ${name}`);
       }
     },
@@ -8996,7 +9233,7 @@ export async function runMigration({
       }
     },
     // what this run created, so the reference pass only edits those (migrate)
-    _createdSet: new Set(),
+    _createdSet: new Set((saved?.created || []).flatMap((gid) => [gid, gid.split("?")[0]])),
     // dry run: "Would create" items count as here for later steps' checks
     ...makeDryRunPlan(dryRun),
     shouldStop,
@@ -9051,11 +9288,53 @@ export async function runMigration({
       onLog(`⚠ The source store sells in ${cur.source} and this store in ${cur.target}. Prices, discount amounts, gift card balances and order totals are copied as the same numbers, not converted. Set this store's currency first (Settings › General) if it should match.`);
     }
   }
+  // What is kept in memory for the end of the run, in the saved progress too.
+  ctx._pendingRefs = progress.refs;
+  ctx._deferredMetaobjects = new Map(progress.deferred.map((x) => [x.label, x]));
+  let refsSaved = progress.refs.length;
+  const deferredSaved = new Set(ctx._deferredMetaobjects.keys());
+  const keepForLater = () => {
+    progress.add("r", ctx._pendingRefs.slice(refsSaved));
+    refsSaved = ctx._pendingRefs.length;
+    progress.add("d", [...ctx._deferredMetaobjects.values()].filter((x) => !deferredSaved.has(x.label)));
+    for (const k of ctx._deferredMetaobjects.keys()) deferredSaved.add(k);
+  };
+  // The item before is done: noted, then billed.
+  async function settle() {
+    const was = item;
+    if (was?.doubt && mode === "migrate" && counters.skipped > was.skipped) {
+      // it is on this store because this run put it there
+      const what = ONE_WRITE[currentType];
+      counters.skipped--;
+      if (what) {
+        counters[what]++;
+        consume(currentType);
+        onLog(`  ↻ ${was.label || "That one"} was being copied when the server restarted, so it counts as ${what === "created" ? "created by this run (Undo may leave it on this store)" : "updated by this run"}`);
+      } else {
+        counters.failed++;
+        onLog(`✕ ${was.label || "The last item"} was being copied when the server restarted. It is on this store, but parts of it may be missing: compare it with the source store, or delete it here and run this again.`);
+      }
+    }
+    item = null;
+    if (was) {
+      progress.add("k", [was.key]);
+      progress.set({ c: { ...counters } });
+      keepForLater();
+      if (was.noted || unbilled.length || progress.due()) await progress.flush();
+    }
+    for (const t of unbilled.splice(0)) onConsume(t);
+  }
   for (const t of ordered) {
     if (shouldStop()) break;
+    if (progress.ended[t]) {
+      statsByType[t] = progress.ended[t];
+      continue;
+    }
     currentType = t;
-    onLog(`── ${t.toUpperCase()} ──`);
-    const before = { ...counters };
+    const goesOn = progress.at.type === t;
+    onLog(`── ${t.toUpperCase()} ──${goesOn && progress.done.size ? " going on behind the last finished item" : ""}`);
+    const before = (goesOn && progress.at.base) || { ...counters };
+    if (!goesOn) progress.set({ t, b: before, c: { ...counters } });
     let moduleFailed = false;
     try {
       await RUNNERS[t](ctx);
@@ -9072,22 +9351,34 @@ export async function runMigration({
         onLog(`• ${t}: the preview stops here — this step would write to the store next.`);
       }
     }
+    await settle();
     statsByType[t] = typeStats(before, counters, moduleFailed);
+    if (shouldStop()) break;
+    keepForLater();
+    if (ctx._shopKeysNew && t === "metafields") progress.note("shopKeys", [[...ctx._shopKeysNew], [...ctx._shopKeysWritten]]);
+    progress.set({ e: { [t]: statsByType[t] }, c: { ...counters } });
+    await progress.flush();
   }
 
   // References that pointed at items a later step copied (S3): link them now
   // that every step has run.
+  currentType = "references";
   if (!shouldStop()) {
     try {
+      if (!ctx._shopKeysNew && progress.notes.shopKeys) [ctx._shopKeysNew, ctx._shopKeysWritten] = progress.notes.shopKeys.map((x) => new Set(x));
       await retryPendingReferences(ctx);
     } catch (err) {
       counters.failed++;
       onLog(`✕ Linking references failed: ${String(err.message).slice(0, 160)}`);
     }
   }
+  await settle();
 
   if (inTexts.copied()) {
     onLog(`✓ ${inTexts.copied()} image(s) shown inside descriptions, pages or posts were copied into this store's Files, and the texts use them. Undo leaves them in Files.`);
+  }
+  if (textsKept) {
+    onLog(`⚠ ${textsKept} text(s) already on this store were left as they are: their images couldn't be copied or looked up just now, and the new text would have shown the source store's files. Everything else of those items was updated. The next sync tries again.`);
   }
   if (textImages) {
     onLog(`⚠ ${textImages} description(s), page(s) or post(s) show images that couldn't be copied and are still loaded from the source store's files. They work while that store is open; before you close it, choose those images from Files on this store (see Manual steps).`);
