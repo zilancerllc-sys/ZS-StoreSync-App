@@ -32,20 +32,29 @@ export function normalizeGuards(input = {}) {
 
 // Pick the target variant for a source item: SKU first, then barcode.
 // candidatesBySku / candidatesByBarcode: arrays of target variants found.
-// → { match } | { skip: reason }
-export function pickTargetVariant({ sku, barcode, candidatesBySku = [], candidatesByBarcode = [] }) {
+// sourceSkuCount / sourceBarcodeCount: variants of the source store carrying
+// it. When it isn't on exactly one variant on both sides, only isCounterpart
+// (same product handle, same options) can tell which one is meant: otherwise
+// two source variants would write their stock to one variant here in turn.
+// → { match } | { skip: reason, ambiguous?: true, code? }
+export function pickTargetVariant({
+  sku, barcode, candidatesBySku = [], candidatesByBarcode = [],
+  sourceSkuCount = 1, sourceBarcodeCount = 1, isCounterpart = () => false,
+}) {
   const s = String(sku || "").trim();
   const b = String(barcode || "").trim();
-  if (s) {
-    const exact = candidatesBySku.filter((v) => String(v.sku || "").trim() === s);
-    if (exact.length === 1) return { match: exact[0] };
-    if (exact.length > 1) return { skip: `SKU ${s} is on ${exact.length} variants on this store` };
-  }
-  if (b) {
-    const exact = candidatesByBarcode.filter((v) => String(v.barcode || "").trim() === b);
-    if (exact.length === 1) return { match: exact[0] };
-    if (exact.length > 1) return { skip: `barcode ${b} is on ${exact.length} variants on this store` };
-  }
+  const pick = (code, exact, onSource) => {
+    if (!exact.length) return null;
+    if (exact.length === 1 && onSource <= 1) return { match: exact[0] };
+    const own = exact.filter(isCounterpart);
+    if (own.length === 1) return { match: own[0] };
+    const where = exact.length > 1 ? `${exact.length} variants on this store` : `${onSource} variants on the source store`;
+    return { skip: `${code} is on ${where}`, ambiguous: true, code };
+  };
+  const hit =
+    (s && pick(`SKU ${s}`, candidatesBySku.filter((v) => String(v.sku || "").trim() === s), sourceSkuCount)) ||
+    (b && pick(`barcode ${b}`, candidatesByBarcode.filter((v) => String(v.barcode || "").trim() === b), sourceBarcodeCount));
+  if (hit) return hit;
   if (!s && !b) return { skip: "no SKU or barcode to match by" };
   return { skip: "no variant with this SKU or barcode on this store" };
 }

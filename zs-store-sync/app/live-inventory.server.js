@@ -11,7 +11,7 @@
 import { randomUUID } from "node:crypto";
 import db from "./db.server";
 import { unauthenticated } from "./shopify.server";
-import { gql, sleep } from "./migrator.server";
+import { gql, sleep, variantSignature } from "./migrator.server";
 import { getUsage } from "./credits.server";
 import { getVerifiedConnection } from "./connection.server";
 import { planHas } from "./lib/plan-features.js";
@@ -231,7 +231,9 @@ const Q_SOURCE_ITEMS = `#graphql
     nodes(ids: $ids) {
       ... on InventoryItem {
         id sku tracked
-        variants(first: 1) { nodes { barcode title displayName } }
+        variants(first: 1) { nodes {
+          barcode title displayName selectedOptions { name value } product { handle }
+        } }
         inventoryLevels(first: 20) {
           pageInfo { hasNextPage endCursor }
           edges { node {
@@ -243,11 +245,23 @@ const Q_SOURCE_ITEMS = `#graphql
     }
   }`;
 
+// who else carries a SKU or barcode on the source store
+const Q_SOURCE_VARIANTS = `#graphql
+  query LiveSourceVariants($q: String!, $cursor: String) {
+    productVariants(first: 250, after: $cursor, query: $q) {
+      pageInfo { hasNextPage endCursor }
+      nodes { id sku barcode }
+    }
+  }`;
+
 const Q_TARGET_VARIANTS = `#graphql
-  query LiveTargetVariants($q: String!) {
-    productVariants(first: 5, query: $q) {
+  query LiveTargetVariants($q: String!, $cursor: String) {
+    productVariants(first: 5, after: $cursor, query: $q) {
+      pageInfo { hasNextPage endCursor }
       nodes {
-        id sku barcode
+        id sku barcode title
+        selectedOptions { name value }
+        product { handle }
         inventoryItem {
           id tracked
           inventoryLevels(first: 20) {
@@ -315,14 +329,56 @@ const M_SET = `#graphql
 const qv = (v) => `"${String(v).replace(/[\\"]/g, "\\$&")}"`;
 const errText = (errs) => (errs || []).map((e) => e.message).join("; ").slice(0, 300);
 
-async function findTarget(target, sku, barcode) {
-  const bySku = sku ? (await gql(target, Q_TARGET_VARIANTS, { q: `sku:${qv(sku)}` }))?.productVariants?.nodes || [] : [];
-  let byBarcode = [];
-  const skuHit = bySku.filter((v) => String(v.sku || "").trim() === String(sku || "").trim());
-  if (!skuHit.length && barcode) {
-    byBarcode = (await gql(target, Q_TARGET_VARIANTS, { q: `barcode:${qv(barcode)}` }))?.productVariants?.nodes || [];
+const code = (v) => String(v ?? "").trim();
+
+// Every variant a search finds. It also finds similar SKUs, so it is read to
+// its end; a list that doesn't end is an error, never "only these".
+async function findVariants(admin, query, q) {
+  const all = [];
+  let cursor = null;
+  for (let page = 0; page < 20; page++) {
+    const conn = (await gql(admin, query, { q, cursor }))?.productVariants;
+    if (!conn) throw new Error("variants could not be read");
+    all.push(...(conn.nodes || []));
+    cursor = conn.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+    if (!cursor) return all;
   }
-  return pickTargetVariant({ sku, barcode, candidatesBySku: bySku, candidatesByBarcode: byBarcode });
+  throw new Error("too many similar variants to check");
+}
+
+// How many variants of the source store carry each SKU (or barcode), kept in
+// `known` for the rest of the tick. field: "sku" | "barcode"
+async function countOnSource(source, field, values, known) {
+  const keyOf = (v) => `${field}:${v}`;
+  const todo = [...new Set(values.map(code).filter(Boolean))].filter((v) => !known.has(keyOf(v)));
+  if (!todo.length) return;
+  const found = await findVariants(source, Q_SOURCE_VARIANTS, todo.map((v) => `${field}:${qv(v)}`).join(" OR "));
+  for (const v of todo) known.set(keyOf(v), new Set(found.filter((n) => code(n[field]) === v).map((n) => n.id)).size);
+}
+
+// item: { sku, variant } of the source store → pickTargetVariant's answer
+async function findTarget(source, target, { sku, variant }, known) {
+  const barcode = variant?.barcode;
+  const isCounterpart = (v) =>
+    !!variant?.product?.handle && v.product?.handle === variant.product.handle && variantSignature(v) === variantSignature(variant);
+  const bySku = code(sku) ? await findVariants(target, Q_TARGET_VARIANTS, `sku:${qv(sku)}`) : [];
+  let byBarcode = [];
+  if (code(barcode) && !bySku.some((v) => code(v.sku) === code(sku))) {
+    byBarcode = await findVariants(target, Q_TARGET_VARIANTS, `barcode:${qv(barcode)}`);
+    await countOnSource(source, "barcode", [barcode], known);
+    // one that another source variant reaches by its SKU belongs to that one
+    await countOnSource(source, "sku", byBarcode.map((v) => v.sku), known);
+    byBarcode = byBarcode.filter((v) => code(v.sku) === code(sku) || !known.get(`sku:${code(v.sku)}`));
+  }
+  return pickTargetVariant({
+    sku,
+    barcode,
+    candidatesBySku: bySku,
+    candidatesByBarcode: byBarcode,
+    sourceSkuCount: known.get(`sku:${code(sku)}`) ?? 1,
+    sourceBarcodeCount: known.get(`barcode:${code(barcode)}`) ?? 1,
+    isCounterpart,
+  });
 }
 
 function levelsOf(nodes) {
@@ -510,6 +566,7 @@ async function drainClaimed(settings, rows, claim) {
   const locationMap = parseLocationMap(settings.locationMapJson);
 
   const items = []; // items[i] belongs to rows[i]
+  const known = new Map(); // SKU / barcode counts of the source store
   for (let i = 0; i < rows.length; i += READ_BATCH) {
     const ids = rows.slice(i, i + READ_BATCH).map((r) => `gid://shopify/InventoryItem/${r.inventoryItemId}`);
     let nodes = [];
@@ -517,6 +574,13 @@ async function drainClaimed(settings, rows, claim) {
       nodes = (await gql(source, Q_SOURCE_ITEMS, { ids }))?.nodes || [];
     } catch {
       for (const id of ids) items.push({ label: id.split("/").pop(), sourceLevels: null, again: true });
+      continue;
+    }
+    try {
+      await countOnSource(source, "sku", nodes.filter((n) => n?.tracked).map((n) => n.sku), known);
+    } catch (err) {
+      const skip = `couldn't check whether its SKU is used twice (${String(err.message).slice(0, 60)})`;
+      nodes.forEach((n, k) => items.push({ label: n?.sku || ids[k].split("/").pop(), skip, again: true }));
       continue;
     }
     for (let k = 0; k < ids.length; k++) {
@@ -549,9 +613,9 @@ async function drainClaimed(settings, rows, claim) {
         available: l.quantities?.find((x) => x.name === "available")?.quantity ?? null,
       }));
       try {
-        const picked = await findTarget(target, n.sku, variant?.barcode);
+        const picked = await findTarget(source, target, { sku: n.sku, variant }, known);
         if (picked.skip) {
-          items.push({ label, skip: picked.skip });
+          items.push({ label, skip: picked.skip, ...(picked.ambiguous ? { ambiguous: picked.code } : {}) });
           continue;
         }
         const inv = picked.match.inventoryItem;
@@ -637,7 +701,9 @@ async function drainClaimed(settings, rows, claim) {
   await db.inFlightInventorySync.deleteMany({ where: { id: { in: rows.map((r) => r.id) } } });
   claim.open = false;
 
-  for (const s of plan.skipped.slice(0, 10)) {
+  // a SKU that is used twice: one line per SKU, not one per change
+  const unclear = new Map(items.filter((i) => i.ambiguous).map((i) => [i.skip, i.ambiguous]));
+  for (const s of plan.skipped.filter((x) => !unclear.has(x.reason)).slice(0, 10)) {
     activity.push({ at: new Date().toISOString(), label: s.label, skipped: s.reason });
   }
 
@@ -648,12 +714,22 @@ async function drainClaimed(settings, rows, claim) {
   await db.$transaction(async (tx) => {
     const [fresh] = await tx.$queryRaw`
       SELECT "activityJson" FROM "LiveInventorySync" WHERE id = ${settings.id} FOR UPDATE`;
+    const before = parseActivity(fresh?.activityJson);
+    for (const [reason, label] of unclear) {
+      if (!before.some((a) => a.skipped && a.label === label)) {
+        activity.push({
+          at: new Date().toISOString(),
+          label,
+          skipped: `${reason}. Its stock isn't copied: give each variant its own SKU, or the product the same handle and options on both stores`,
+        });
+      }
+    }
     await tx.liveInventorySync.update({
       where: { id: settings.id },
       data: {
         lastRunAt: new Date(),
         lastSummary: summary,
-        activityJson: JSON.stringify([...activity.reverse(), ...parseActivity(fresh?.activityJson)].slice(0, ACTIVITY_MAX)),
+        activityJson: JSON.stringify([...activity.reverse(), ...before].slice(0, ACTIVITY_MAX)),
       },
     });
   });

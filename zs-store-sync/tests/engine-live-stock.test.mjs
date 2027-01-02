@@ -15,6 +15,7 @@ function setup({ items, from, to, maxZero = 20 }) {
   const w = { src: {}, here: {}, down: false, gone: new Set(), bad: new Set(), calls: 0 };
   for (let i = 1; i <= items; i++) Object.assign(w, { src: { ...w.src, [i]: to }, here: { ...w.here, [i]: from } });
   const source = client({
+    LiveSourceVariants: ({ q }) => ({ productVariants: conn([...q.matchAll(/SKU(\d+)/g)].map((m) => ({ id: `S${m[1]}`, sku: m[0] }))) }),
     LiveSourceItems: ({ ids }) => {
       if (w.down) throw new Error("fetch failed");
       return {

@@ -314,7 +314,7 @@ async function metafieldsSetDroppingBad(ctx, mutation, list, shape = (m) => m) {
 }
 
 // ── Generic paginated fetch over a connection ────────────────────────────────
-export { gql, sleep, fetchAll, errText, qv, metafieldsInput, mapGid, findOnTarget, isReservedNamespace, targetCustomerIdByEmail };
+export { gql, sleep, fetchAll, errText, qv, metafieldsInput, mapGid, findOnTarget, isReservedNamespace, targetCustomerIdByEmail, variantSignature };
 
 // Thrown between two pages when the merchant pressed Stop; not a failure.
 class RunStopped extends Error {
@@ -7809,6 +7809,18 @@ const Q_SOURCE_ITEM_LEVELS = `#graphql
     }
   }`;
 
+// Which variant of this store each source variant of one product gives its
+// stock to: by title, else by a SKU only one variant on each side has.
+// → { to: Map(source → target), unsure: [source] }
+function stockTargets(sources, targets) {
+  const { updates, unsure } = matchVariants(
+    sources,
+    targets.filter((v) => v.inventoryItem?.id).map((v) => ({ ...v, id: v.inventoryItem.id })),
+    (v) => v.title || null,
+  );
+  return { to: new Map(updates.map((u) => [u.source, u.target])), unsure };
+}
+
 async function copyStockForNewProduct(ctx, sourceProductId, targetHandle, title) {
   try {
     if (!ctx._stockLocations) {
@@ -7852,11 +7864,13 @@ async function copyStockForNewProduct(ctx, sourceProductId, targetHandle, title)
     } while (cursor);
 
     const quantities = [];
+    const { to, unsure } = stockTargets(sourceVariants, targetVariants);
+    if (unsure.length) {
+      ctx.onLog(`  ⚠ ${title}: stock of ${unsure.length} variant(s) not copied — SKU ${unsure[0].sku} is on several of its variants`);
+    }
     for (const sv of sourceVariants) {
       if (!sv.inventoryItem?.tracked) continue;
-      const match =
-        targetVariants.find((v) => v.title === sv.title) ||
-        (sv.sku && targetVariants.find((v) => v.sku === sv.sku));
+      const match = to.get(sv);
       if (!match?.inventoryItem?.id) continue;
       for (const level of sv.inventoryItem.inventoryLevels?.nodes || []) {
         const location = locationFor(level.location?.name);
@@ -7942,6 +7956,18 @@ async function migrateInventory(ctx) {
     return targetVariants.get(handle);
   };
 
+  // all source variants of a product: needed to tell whether a SKU is shared
+  const sourceVariantsOf = new Map();
+  for (const item of items) {
+    const v = item.variants?.nodes?.[0];
+    const h = v?.product?.handle;
+    if (!h) continue;
+    if (!sourceVariantsOf.has(h)) sourceVariantsOf.set(h, []);
+    sourceVariantsOf.get(h).push(v);
+  }
+  const matches = new Map(); // handle → stockTargets
+  const toldSku = new Set();
+
   for (const item of items) {
     // migrate: each stock write is billed, so quota is checked; sync: stock
     // updates are free like other sync updates (lib/sync-billing.js)
@@ -7959,10 +7985,19 @@ async function migrateInventory(ctx) {
     }
 
     try {
-      const candidates = await variantsOf(variant.product.handle);
-      const match =
-        candidates.find((v) => v.title === variant.title) ||
-        (variant.sku && onlySkuHit(candidates, variant.sku));
+      const { handle } = variant.product;
+      if (!matches.has(handle)) matches.set(handle, stockTargets(sourceVariantsOf.get(handle), await variantsOf(handle)));
+      const { to, unsure } = matches.get(handle);
+      if (unsure.includes(variant)) {
+        counters.failed++;
+        const key = `${handle}|${variant.sku}`;
+        if (!toldSku.has(key)) {
+          toldSku.add(key);
+          onLog(`✕ Stock not copied: ${variant.product.title} — SKU ${variant.sku} is on several of its variants, so it isn't clear which one is meant. Nothing was changed; give each variant its own SKU.`);
+        }
+        continue;
+      }
+      const match = to.get(variant);
       if (!match) {
         counters.skipped++;
         onLog(`↪︎ Skipped (not on this store): ${name}`);
