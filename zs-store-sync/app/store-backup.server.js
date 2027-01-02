@@ -266,8 +266,27 @@ const Q_COUNTS = `#graphql
 const Q_ANY = `#graphql
   query BackupAny {
     products(first: 1) { nodes { id } }
-    collections(first: 1, query: "collection_type:custom") { nodes { id } }
   }`;
+const Q_COLLECTIONS = `#graphql
+  query BackupCollectionList($cursor: String) {
+    collections(first: 250, after: $cursor, query: "collection_type:custom") {
+      pageInfo { hasNextPage endCursor }
+      nodes { id handle title productsCount { count } }
+    }
+  }`;
+const Q_COLLECTION_PRODUCTS = `#graphql
+  query BackupCollectionProducts($id: ID!, $cursor: String) {
+    collection(id: $id) { products(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { id } } }
+  }`;
+async function* pageNodes(admin, query, variables, connOf) {
+  let cursor = null;
+  do {
+    const c = connOf(await gql(admin, query, { ...variables, cursor }));
+    if (!c?.nodes) throw new Error("Shopify sent an incomplete answer");
+    yield* c.nodes;
+    cursor = c.pageInfo?.hasNextPage ? c.pageInfo.endCursor : null;
+  } while (cursor);
+}
 const Q_STILL_THERE = `#graphql
   query BackupStillThere($ids: [ID!]!) {
     nodes(ids: $ids) { id }
@@ -633,35 +652,29 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       return { products: d?.productsCount?.count ?? 0, collections: d?.collectionsCount?.count ?? 0 };
     };
     const before = await counts();
-    const reallyEmpty = async (root) => {
-      const d = await gql(admin, Q_ANY);
-      return Array.isArray(d?.[root]?.nodes) && !d[root].nodes.length;
-    };
+    const noProducts = async () => (await gql(admin, Q_ANY))?.products?.nodes?.length === 0;
 
-    // 1) manual collections → membership per product. Shopify's counts can lag
-    // behind its lists for a long time, so a list shorter than the count is
-    // read again, and what two reads in a row agree on is taken, and said.
-    let cols;
+    // 1) manual collections → membership per product. What is missing by
+    // Shopify's own counts is read once more, page by page: the list can be
+    // short, and the count can be wrong for a long time (then it is only said).
+    const cols = createCollectionIndex();
+    await runBulk(admin, COLLECTIONS_BULK_QUERY, (o) => cols.push(o));
+    await beat();
+    const fewer = async () => cols.collections.size < before.collections && Math.min(before.collections, (await counts()).collections) - cols.collections.size;
     let colsNote = "";
-    for (let print = null, read = 1; ; read++) {
-      cols = createCollectionIndex();
-      await runBulk(admin, COLLECTIONS_BULK_QUERY, (o) => cols.push(o));
-      await beat();
-      const missing = Math.min(before.collections, (await counts()).collections) - cols.collections.size;
-      const short = cols.short();
-      if (missing <= 0 && !short) break;
-      const same = print === cols.print();
-      if (same && (cols.collections.size || (await reallyEmpty("collections")))) {
-        colsNote = [
-          missing > 0 && `Shopify counts ${missing} more collection(s) than it lists`,
-          short && `${short} collection(s) list fewer products than Shopify counts in them`,
-        ].filter(Boolean).join(", ");
-        break;
+    if ((await fewer()) > 0 || cols.short().length) {
+      const known = new Set(cols.collections.keys());
+      for await (const c of pageNodes(admin, Q_COLLECTIONS, {}, (d) => d?.collections)) cols.push(c);
+      for (const id of new Set([...cols.short(), ...[...cols.collections.keys()].filter((x) => !known.has(x))])) {
+        for await (const p of pageNodes(admin, Q_COLLECTION_PRODUCTS, { id }, (d) => d && (d.collection ? d.collection.products : { nodes: [] }))) cols.push({ id: p.id, __parentId: id });
+        await beat();
       }
-      if (same || read >= 4) {
-        throw new Error("Shopify's list of collections came back incomplete. Nothing was changed; the backup is tried again on its own.");
-      }
-      print = cols.print();
+      const missing = await fewer();
+      const short = cols.short().length;
+      colsNote = [
+        missing > 0 && `Shopify counts ${missing} more collection(s) than it lists`,
+        short && `${short} collection(s) list fewer products than Shopify counts in them`,
+      ].filter(Boolean).join(", ");
     }
 
     // 1b) every barcode of every variant (`barcode` alone is deprecated and
@@ -670,7 +683,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     // missing.
     const barcodes = createBarcodeIndex();
     const barcodeRead = await runBulk(admin, BARCODES_BULK_QUERY, (o) => barcodes.push(o));
-    if (!barcodeRead.objects && before.products && (await reallyEmpty("products"))) before.products = 0; // only the count is behind
+    if (!barcodeRead.objects && before.products && (await noProducts())) before.products = 0; // only the count is behind
     if (!barcodeRead.objects && before.products) {
       throw new Error("Shopify's list of barcodes came back empty. Nothing was changed; the backup is tried again on its own.");
     }
@@ -754,7 +767,15 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       stats.bytesStored += body.length;
     };
 
-    const asm = createProductAssembler(async (raw) => {
+    // Everything Shopify has of this product? Asked for the last one of the
+    // list: if the list ended too soon, a version without its last variants or
+    // images would be saved, and restoring that would remove them.
+    const whole = async (raw) => {
+      const live = await liveSnapshot(admin, raw.id);
+      const size = (s) => s.variants.length + s.media.length + s.metafields.length + s.variants.reduce((n, v) => n + v.metafields.length, 0);
+      if (live && size(normalizeProduct(raw, { collections: [], pubIds })) < size(live.snap)) throw new Error("it came back incomplete; its last saved version is kept");
+    };
+    const asm = createProductAssembler(async (raw, last) => {
       stats.productsSeen++;
       seen.add(raw.id);
       if (kept >= rules.maxProducts) {
@@ -763,7 +784,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       }
       kept++;
       await work.add(() =>
-        handle(raw).catch((err) => {
+        (last ? whole(raw).then(() => handle(raw)) : handle(raw)).catch((err) => {
           stats.failed++;
           problems.push(`${raw.handle || raw.id}: ${short(err)}`);
         }),
@@ -806,7 +827,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       const lastRun = await db.backupRun.findFirst({
         where: { shop, id: { not: run.id }, status: { not: "running" } }, orderBy: { startedAt: "desc" }, select: { productsSeen: true },
       });
-      if (seen.size ? lastRun?.productsSeen === seen.size : await reallyEmpty("products")) {
+      if (seen.size ? lastRun?.productsSeen === seen.size : await noProducts()) {
         countNote = `Shopify counts ${unread} more product(s) than it lists`;
         unread = 0;
       }

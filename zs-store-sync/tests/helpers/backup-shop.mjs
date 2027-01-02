@@ -105,7 +105,9 @@ export function backupShop(products, over = {}) {
   const H = {
     BackupShop: () => ({ shop: { email: "jo@example.com", name: "S" }, publications: conn([{ id: gid("Publication", 1) }, { id: gid("Publication", 2) }]) }),
     BackupCounts: () => ({ productsCount: { count: w.products.length }, collectionsCount: { count: w.collections.length } }),
-    BackupAny: () => ({ products: conn(w.products.slice(0, 1)), collections: conn(w.collections.slice(0, 1)) }),
+    BackupAny: () => ({ products: conn(w.products.slice(0, 1)) }),
+    BackupCollectionList: () => ({ collections: conn(w.collections.map((c) => ({ ...c, productsCount: { count: w.products.filter((p) => p.collections.includes(c.id)).length } }))) }),
+    BackupCollectionProducts: ({ id }) => ({ collection: w.collections.some((c) => c.id === id) ? { products: conn(w.products.filter((p) => p.collections.includes(id)).map((p) => ({ id: p.id }))) } : null }),
     BackupStillThere: ({ ids }) => ({ nodes: ids.map((id) => (byId(id) ? { id } : null)) }),
     BackupLocations: () => ({ locations: conn([{ id: gid("Location", 1), isActive: true }, { id: gid("Location", 2), isActive: true }]) }),
     BackupCollections: () => ({ collections: conn(w.collections) }),

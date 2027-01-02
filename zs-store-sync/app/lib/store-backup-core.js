@@ -165,12 +165,12 @@ export function createProductAssembler(onProduct) {
   let variants = null;
   let orphans = 0;
   let count = 0;
-  const flush = async () => {
+  const flush = async (last = false) => {
     if (!cur) return;
     const p = cur;
     cur = null;
     count++;
-    await onProduct(p);
+    await onProduct(p, last);
   };
   return {
     async push(o) {
@@ -202,7 +202,7 @@ export function createProductAssembler(onProduct) {
       orphans++;
     },
     async end() {
-      await flush();
+      await flush(true); // the only one a list that ends too soon can have cut
       return { count, orphans };
     },
   };
@@ -212,26 +212,25 @@ export function createProductAssembler(onProduct) {
 export function createCollectionIndex() {
   const byProduct = new Map();
   const cols = new Map();
-  const sizes = new Map(); // id → { has: read, says: what Shopify counts }
+  const sizes = new Map(); // id → { has: products read, says: what Shopify counts }
   return {
     push(o) {
       if (!o.__parentId) {
         if (gidType(o.id) === "Collection") {
+          if (cols.has(o.id)) return;
           cols.set(o.id, { id: o.id, handle: o.handle, title: o.title });
-          sizes.set(o.id, { has: 0, says: o.productsCount?.count ?? 0 });
+          sizes.set(o.id, { has: new Set(), says: o.productsCount?.count ?? 0 });
         }
         return;
       }
       const c = cols.get(o.__parentId);
-      if (!c) return;
+      if (!c || sizes.get(c.id).has.has(o.id)) return;
+      sizes.get(c.id).has.add(o.id);
       if (!byProduct.has(o.id)) byProduct.set(o.id, []);
       byProduct.get(o.id).push(c);
-      sizes.get(c.id).has++;
     },
     // collections with fewer products than Shopify counts in them
-    short: () => [...sizes.values()].filter((s) => s.has < s.says).length,
-    // equal for two reads that gave the same
-    print: () => [...sizes].map(([id, s]) => `${id}:${s.has}`).sort().join(),
+    short: () => [...sizes].filter(([, s]) => s.has.size < s.says).map(([id]) => id),
     byProduct,
     collections: cols,
   };

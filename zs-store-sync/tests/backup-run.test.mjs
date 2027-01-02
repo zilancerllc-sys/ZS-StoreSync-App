@@ -110,7 +110,6 @@ const bad = {
   "the operation fails": (k) => k === "products" && { status: "FAILED", errorCode: "INTERNAL_SERVER_ERROR" },
   "the operation expires": (k) => k === "products" && { status: "EXPIRED" },
   "the operation is cancelled": (k) => k === "collections" && { status: "CANCELED" },
-  "the collection list comes back empty": (k) => k === "collections" && { lines: [], objectCount: "0" },
   "the barcode list comes back empty": (k) => k === "barcodes" && { lines: [], objectCount: "0" },
 };
 for (const [name, bulk] of Object.entries(bad)) {
@@ -132,6 +131,17 @@ for (const [name, bulk] of Object.entries(bad)) {
     assert.equal(w.deleted().length, 1);
   });
 }
+test("the list ends in the middle of the last product: no version without its last images is saved", async () => {
+  const w = setup();
+  await w.backup();
+  const good = w.db.tables.productVersion.length;
+  for (const drop of [1, 2, 8]) {
+    w.bulk = (k, all) => k === "products" && { lines: all.slice(0, -drop), objectCount: String(all.length - drop), fileSize: undefined };
+    const r = await w.backup();
+    assert.notEqual(r.status, "ok", r.summary);
+    assert.equal(w.db.tables.productVersion.length, good);
+  }
+});
 test("a store that really has no products left: its products are listed as deleted", async () => {
   const w = setup();
   await w.backup();
@@ -305,13 +315,6 @@ test("Shopify counts one collection more than it lists, for ever: every backup w
     assert.match(lastRun(w).summary, /Shopify counts 1 more collection\(s\) than it lists/);
   }
   assert.equal(w.db.tables.backupProduct.length, 3);
-  // really short: the two reads differ from the third, which is complete
-  const real = setup();
-  let n = 0;
-  real.bulk = (kind) => (kind === "collections" && ++n === 1 ? { lines: [], objectCount: "0", fileSize: undefined } : {});
-  assert.equal((await real.backup()).status, "ok");
-  assert.doesNotMatch(lastRun(real).summary, /collection/);
-  assert.equal(n, 2);
 });
 for (const more of [1, 400]) {
   test(`Shopify counts ${more} product(s) more than it lists, for ever: not a failure for ever`, async () => {
@@ -330,12 +333,14 @@ test("a store that is empty while Shopify still counts products", async () => {
   counted(w, 7, 2);
   assert.equal((await w.backup()).status, "ok");
 });
-test("a collection whose product list is cut short is noticed and read again", async () => {
+for (const [name, cut] of [["empty", () => []], ["without the products of a collection", (l) => l.slice(0, 1)], ["without the last product", (l) => l.slice(0, -1)]]) test(`the collection list comes back ${name}: read page by page, nothing is lost from a version`, async () => {
   const w = setup();
-  let n = 0;
-  w.bulk = (kind, lines) => (kind === "collections" && ++n === 1 ? { lines: lines.slice(0, -1), objectCount: String(lines.length - 1), fileSize: undefined } : {});
+  await w.backup();
+  const good = w.db.tables.productVersion.length;
+  w.bulk = (kind, lines) => (kind === "collections" ? { lines: cut(lines), objectCount: String(cut(lines).length), fileSize: undefined } : {});
   assert.equal((await w.backup()).status, "ok");
-  assert.equal(n, 2);
+  assert.equal(w.db.tables.productVersion.length, good);
+  assert.doesNotMatch(lastRun(w).summary, /collection/);
   const id = w.products.at(-1).id;
   w.products.splice(0);
   await w.backup();
