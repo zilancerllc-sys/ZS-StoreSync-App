@@ -627,18 +627,50 @@ export function productSetInput(snap, opts = {}) {
   return { input, notes, stock: stockCount };
 }
 
-// Retry ladder when Shopify refuses a productSet: what to leave out next.
-export const RESTORE_FALLBACKS = [
-  {},
-  { metafields: true },
-  { metafields: true, collections: true },
-  { metafields: true, collections: true, files: true },
-];
+// What to leave out of a productSet Shopify refused, so the rest is restored.
+// input: what was sent; errors: its userErrors ({ field, message });
+// left: what is left out already: { metafields, collections, files } and
+// fields, a Set of single metafields ("care" of variant 2 = "2:custom.care").
+// → a larger `left`, or null when there is nothing more to leave out.
+export function leaveOut(input, errors, left = {}) {
+  const fields = new Set(left.fields || []);
+  let found = 0;
+  for (const e of errors || []) {
+    const path = [].concat(e?.field || []).map(String);
+    const i = path.lastIndexOf("metafields");
+    if (i < 0 || !/^\d+$/.test(path[i + 1] || "")) continue;
+    const v = path[i - 2] === "variants" ? Number(path[i - 1]) : null;
+    const m = (v == null ? input.metafields : input.variants?.[v]?.metafields)?.[Number(path[i + 1])];
+    if (!m) continue;
+    fields.add(`${v ?? "product"}:${m.namespace}.${m.key}`);
+    found++;
+  }
+  if (found) return { ...left, fields };
+  const text = (errors || []).map((e) => `${[].concat(e?.field || []).join(".")} ${e?.message || ""}`).join(" ");
+  const order = ["metafields", "collections", "files"];
+  const named = order.filter((k) => !left[k] && { metafields: /metafield/i, collections: /collection/i, files: /\bfiles?\b|media|image|originalSource/i }[k].test(text));
+  const next = named[0] || order.find((k) => !left[k]);
+  return next ? { ...left, [next]: true } : null;
+}
+// input without the single metafields in left.fields
+export function withoutFields(input, left = {}) {
+  if (!left.fields?.size) return input;
+  const keep = (who) => (m) => !left.fields.has(`${who}:${m.namespace}.${m.key}`);
+  return {
+    ...input,
+    ...(input.metafields ? { metafields: input.metafields.filter(keep("product")) } : {}),
+    variants: (input.variants || []).map((v, i) => (v.metafields ? { ...v, metafields: v.metafields.filter(keep(i)) } : v)),
+  };
+}
 export function fallbackNote(skip) {
   const parts = [];
   if (skip.metafields) parts.push("metafields");
   if (skip.collections) parts.push("collections");
   if (skip.files) parts.push("images");
+  if (!skip.metafields && skip.fields?.size) {
+    const names = [...new Set([...skip.fields].map((f) => f.slice(f.indexOf(":") + 1)))];
+    parts.push(`the metafield(s) ${names.slice(0, 5).join(", ")}${names.length > 5 ? "…" : ""}`);
+  }
   return parts.length ? `restored without ${parts.join(", ")} (Shopify refused them)` : null;
 }
 
