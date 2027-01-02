@@ -29,9 +29,11 @@ function setup({ items, from, to, maxZero = 20 }) {
   });
   const target = client({
     LiveTargetVariants: ({ q }) => {
-      const k = /SKU(\d+)/.exec(q)[1];
-      return { productVariants: { nodes: [{ id: `v${k}`, sku: `SKU${k}`, inventoryItem: { id: `t${k}`, tracked: true, inventoryLevels: conn([{ location: { id: "LT" }, quantities: [{ name: "available", quantity: w.here[k] }] }]) } }] } };
+      return { productVariants: conn([...q.matchAll(/SKU(\d+)/g)].map(([sku, k]) => ({ id: `v${k}`, sku }))) };
     },
+    LiveTargetStock: ({ ids }) => ({
+      nodes: ids.map((id) => ({ id, inventoryItem: { id: `t${id.slice(1)}`, tracked: true, inventoryLevels: conn([{ location: { id: "LT" }, quantities: [{ name: "available", quantity: w.here[id.slice(1)] }] }]) } })),
+    }),
     LiveSet: async ({ input }) => {
       w.calls++;
       if (w.hang) await new Promise(() => {});

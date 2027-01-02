@@ -15,7 +15,7 @@ import { gql, sleep, variantSignature } from "./migrator.server";
 import { getUsage } from "./credits.server";
 import { getVerifiedConnection } from "./connection.server";
 import { planHas } from "./lib/plan-features.js";
-import { notifyLiveStockPaused } from "./notify.server";
+import { notifyLiveStockPaused, notifyLiveStockProblem } from "./notify.server";
 import {
   pickTargetVariant,
   planInventoryWrites,
@@ -35,6 +35,8 @@ const ACTIVITY_MAX = 50;
 const CLAIM_STALE_MS = 15 * 60 * 1000;
 // Write calls one tick may use to find the items Shopify refuses.
 const MAX_SET_CALLS = 40;
+// A source store that can't be reached for this long is mailed about, once.
+const SOURCE_DOWN_MAIL_MS = 60 * 60 * 1000;
 
 // ── Which stores are live sources? Cached, because every store with the app
 // sends inventory webhooks and almost none of them are sources.
@@ -70,9 +72,17 @@ export async function queueInventoryChange(sourceShop, inventoryItemId) {
   // a paused pairing keeps collecting: the changes are written after Resume
   const owners = await db.liveInventorySync.findMany({
     where: { sourceShop, enabled: true },
-    select: { ownerShop: true },
+    select: { ownerShop: true, approvedAt: true },
   });
   if (!owners.length) return;
+  // a change after the merchant's one-time approval isn't covered by it
+  for (const o of owners) {
+    if (!o.approvedAt) continue;
+    await db.pendingInventorySync.updateMany({
+      where: { ownerShop: o.ownerShop, sourceShop, inventoryItemId: String(inventoryItemId), createdAt: { lte: o.approvedAt } },
+      data: { createdAt: new Date() },
+    });
+  }
   // a fresh change is tried at once, whatever happened to the one before it
   await db.pendingInventorySync.updateMany({
     where: {
@@ -194,6 +204,25 @@ export async function saveLiveSettings({ ownerShop, sourceShop, enabled, locatio
   return { ok: true };
 }
 
+// "These changes are right, copy them": ends a safety pause and lets what is
+// queued at this moment through the safety check, one time. Changes that come
+// in later are checked as always. → { ok: true, queued } | { error }
+export async function approveLiveChanges(ownerShop, sourceShop, now = new Date()) {
+  const usage = await getUsage(ownerShop);
+  if (!planHas(usage.plan, "liveInventory")) return { error: "Live stock sync is on the Growth and Pro plans." };
+  const { count } = await db.liveInventorySync.updateMany({
+    where: { ownerShop, sourceShop, enabled: true, pausedAt: { not: null } },
+    data: { approvedAt: now, pausedAt: null, pauseReason: null, lastSummary: null },
+  });
+  if (!count) return { error: "Live stock sync isn't paused." };
+  return { ok: true, queued: await countQueuedLive(ownerShop, sourceShop) };
+}
+
+// How many stock changes wait for this pairing.
+export async function countQueuedLive(ownerShop, sourceShop) {
+  return db.pendingInventorySync.count({ where: { ownerShop, sourceShop } });
+}
+
 async function saveLiveRow(tx, { ownerShop, sourceShop, enabled, map, g }) {
   const existing = await tx.liveInventorySync.findUnique({
     where: { ownerShop_sourceShop: { ownerShop, sourceShop } },
@@ -232,7 +261,7 @@ const Q_SOURCE_ITEMS = `#graphql
       ... on InventoryItem {
         id sku tracked
         variants(first: 1) { nodes {
-          barcode title displayName selectedOptions { name value } product { handle }
+          barcode title displayName selectedOptions { name value } product { handle status }
         } }
         inventoryLevels(first: 20) {
           pageInfo { hasNextPage endCursor }
@@ -245,23 +274,30 @@ const Q_SOURCE_ITEMS = `#graphql
     }
   }`;
 
-// who else carries a SKU or barcode on the source store
+// Variants by SKU or barcode. The search also finds similar ones, so this reads
+// no stock: that is read for the exact hits only.
+// who else carries it on the source store
 const Q_SOURCE_VARIANTS = `#graphql
   query LiveSourceVariants($q: String!, $cursor: String) {
     productVariants(first: 250, after: $cursor, query: $q) {
       pageInfo { hasNextPage endCursor }
-      nodes { id sku barcode }
+      nodes { id sku barcode product { status } }
     }
   }`;
 
 const Q_TARGET_VARIANTS = `#graphql
   query LiveTargetVariants($q: String!, $cursor: String) {
-    productVariants(first: 5, after: $cursor, query: $q) {
+    productVariants(first: 250, after: $cursor, query: $q) {
       pageInfo { hasNextPage endCursor }
-      nodes {
-        id sku barcode title
-        selectedOptions { name value }
-        product { handle }
+      nodes { id sku barcode title selectedOptions { name value } product { handle } }
+    }
+  }`;
+
+const Q_TARGET_STOCK = `#graphql
+  query LiveTargetStock($ids: [ID!]!) {
+    nodes(ids: $ids) {
+      ... on ProductVariant {
+        id
         inventoryItem {
           id tracked
           inventoryLevels(first: 20) {
@@ -333,6 +369,7 @@ const code = (v) => String(v ?? "").trim();
 
 // Every variant a search finds. It also finds similar SKUs, so it is read to
 // its end; a list that doesn't end is an error, never "only these".
+const TOO_MANY = "too many similar variants to check";
 async function findVariants(admin, query, q) {
   const all = [];
   let cursor = null;
@@ -343,40 +380,81 @@ async function findVariants(admin, query, q) {
     cursor = conn.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
     if (!cursor) return all;
   }
-  throw new Error("too many similar variants to check");
+  throw new Error(TOO_MANY);
 }
 
-// How many variants of the source store carry each SKU (or barcode), kept in
-// `known` for the rest of the tick. field: "sku" | "barcode"
-async function countOnSource(source, field, values, known) {
+// The variants with exactly each of these SKUs (or barcodes), put into `known`
+// (kept for the whole tick) as `field:value` → [variant] or an Error. Searched
+// together; when that list has no end, each on its own, so one SKU with very
+// many similar ones doesn't hold back its neighbours.
+async function findExact(admin, query, field, values, known) {
   const keyOf = (v) => `${field}:${v}`;
   const todo = [...new Set(values.map(code).filter(Boolean))].filter((v) => !known.has(keyOf(v)));
   if (!todo.length) return;
-  const found = await findVariants(source, Q_SOURCE_VARIANTS, todo.map((v) => `${field}:${qv(v)}`).join(" OR "));
-  for (const v of todo) known.set(keyOf(v), new Set(found.filter((n) => code(n[field]) === v).map((n) => n.id)).size);
+  const search = async (list) => {
+    const found = await findVariants(admin, query, list.map((v) => `${field}:${qv(v)}`).join(" OR "));
+    for (const v of list) {
+      known.set(keyOf(v), [...new Map(found.filter((n) => code(n[field]) === v).map((n) => [n.id, n])).values()]);
+    }
+  };
+  try {
+    return await search(todo);
+  } catch (err) {
+    if (err.message !== TOO_MANY || todo.length === 1) {
+      for (const v of todo) known.set(keyOf(v), err);
+      return;
+    }
+  }
+  for (const v of todo) {
+    await search([v]).catch((err) => known.set(keyOf(v), err));
+  }
 }
+const exact = (known, field, value) => {
+  const hit = known.get(`${field}:${code(value)}`);
+  if (hit instanceof Error) throw hit;
+  return hit || [];
+};
 
-// item: { sku, variant } of the source store → pickTargetVariant's answer
-async function findTarget(source, target, { sku, variant }, known) {
+// How many variants of the source store carry it. Drafts and archived products
+// (a duplicate being prepared, last year's) only count when nothing else does.
+const OFF = new Set(["DRAFT", "ARCHIVED"]);
+const inUse = (nodes) => {
+  const live = nodes.filter((n) => !OFF.has(n.product?.status));
+  return live.length ? live : nodes;
+};
+
+// item: { id, sku, variant } of the source store; its SKU is in both maps
+// → pickTargetVariant's answer
+async function findTarget(source, target, { sku, variant }, onSource, here) {
   const barcode = variant?.barcode;
   const isCounterpart = (v) =>
     !!variant?.product?.handle && v.product?.handle === variant.product.handle && variantSignature(v) === variantSignature(variant);
-  const bySku = code(sku) ? await findVariants(target, Q_TARGET_VARIANTS, `sku:${qv(sku)}`) : [];
+  const field = code(sku) ? "sku" : "barcode";
+  if (!code(sku)) await findExact(source, Q_SOURCE_VARIANTS, "barcode", [barcode], onSource);
+  // never the stock of a draft or archived product while one in use has the SKU
+  const own = code(sku) || code(barcode);
+  if (own && OFF.has(variant?.product?.status)) {
+    if (exact(onSource, field, own).some((n) => !OFF.has(n.product?.status))) {
+      return { skip: "it is a draft or archived on the source store, and an active product there has the same SKU or barcode" };
+    }
+  }
+  const bySku = code(sku) ? exact(here, "sku", sku) : [];
   let byBarcode = [];
-  if (code(barcode) && !bySku.some((v) => code(v.sku) === code(sku))) {
-    byBarcode = await findVariants(target, Q_TARGET_VARIANTS, `barcode:${qv(barcode)}`);
-    await countOnSource(source, "barcode", [barcode], known);
+  if (code(barcode) && !bySku.length) {
+    await findExact(target, Q_TARGET_VARIANTS, "barcode", [barcode], here);
+    await findExact(source, Q_SOURCE_VARIANTS, "barcode", [barcode], onSource);
+    byBarcode = exact(here, "barcode", barcode);
     // one that another source variant reaches by its SKU belongs to that one
-    await countOnSource(source, "sku", byBarcode.map((v) => v.sku), known);
-    byBarcode = byBarcode.filter((v) => code(v.sku) === code(sku) || !known.get(`sku:${code(v.sku)}`));
+    await findExact(source, Q_SOURCE_VARIANTS, "sku", byBarcode.map((v) => v.sku), onSource);
+    byBarcode = byBarcode.filter((v) => !code(v.sku) || code(v.sku) === code(sku) || !exact(onSource, "sku", v.sku).length);
   }
   return pickTargetVariant({
     sku,
     barcode,
     candidatesBySku: bySku,
     candidatesByBarcode: byBarcode,
-    sourceSkuCount: known.get(`sku:${code(sku)}`) ?? 1,
-    sourceBarcodeCount: known.get(`barcode:${code(barcode)}`) ?? 1,
+    sourceSkuCount: code(sku) ? Math.max(1, inUse(exact(onSource, "sku", sku)).length) : 1,
+    sourceBarcodeCount: byBarcode.length ? Math.max(1, inUse(exact(onSource, "barcode", barcode)).length) : 1,
     isCounterpart,
   });
 }
@@ -396,11 +474,7 @@ async function pause(settings, reason) {
     data: { pausedAt: new Date(), pauseReason: reason.slice(0, 400), lastRunAt: new Date(), lastSummary: LIVE_PAUSED_SUMMARY },
   });
   try {
-    const [schedule, contact] = await Promise.all([
-      db.syncSchedule.findFirst({ where: { ownerShop: settings.ownerShop, sourceShop: settings.sourceShop, notify: true } }),
-      db.merchantContact.findUnique({ where: { shop: settings.ownerShop } }),
-    ]);
-    const to = schedule?.notifyEmail || (contact?.uninstalledAt ? null : contact?.email);
+    const to = await mailAddress(settings);
     if (to) await notifyLiveStockPaused({ to, shop: settings.ownerShop, sourceShop: settings.sourceShop, reason });
   } catch (err) {
     console.error("[live-stock] pause mail failed:", err);
@@ -453,11 +527,14 @@ const isDue = (now) => ({ OR: [{ notBefore: null }, { notBefore: { lte: now } }]
 // Writes stock levels. Shopify refuses a whole call for one bad quantity, so a
 // refused batch is halved until the bad ones stand alone.
 // → { written: [w], refused: [{ w, error }], later: [{ w, error }] }
-async function writeLevels(target, writes, problems) {
+// stillMine(writes) → the ones whose claim this server still holds.
+async function writeLevels(target, writes, problems, stillMine) {
   const out = { written: [], refused: [], later: [] };
   let calls = 0;
   let stop = null;
-  const send = async (batch) => {
+  const send = async (wanted) => {
+    const batch = await stillMine(wanted);
+    if (!batch.length) return;
     if (stop || calls >= MAX_SET_CALLS) {
       for (const w of batch) out.later.push({ w, error: stop || "not reached in this round" });
       return;
@@ -546,7 +623,10 @@ export async function drainLivePair(settings, settledBefore) {
     take: ITEMS_PER_TICK,
   });
   if (!queued.length) return "none";
-  const rows = await claimRows(queued);
+  // what the merchant approved goes on its own, so a later change that looks
+  // unsafe can't hold it up
+  const approved = (r) => !!settings.approvedAt && r.createdAt <= settings.approvedAt;
+  const rows = await claimRows(queued.filter((r) => approved(r) === approved(queued[0])));
   if (!rows.length) return "none";
   const claim = { open: true };
   try {
@@ -558,82 +638,160 @@ export async function drainLivePair(settings, settledBefore) {
   }
 }
 
+// The source store gave nothing at all: no token for it, or no read answered.
+class SourceDown extends Error {
+  constructor(cause) {
+    super(String(cause?.message || cause?.statusText || cause || "no answer").slice(0, 160));
+  }
+}
+
+// Says so on the Rules page (and, after an hour, once by mail): the queued
+// changes are kept and would otherwise wait without a word.
+async function sourceIsDown(settings, reason, now = new Date()) {
+  const since = settings.sourceDownSince || now;
+  await db.liveInventorySync.update({
+    where: { id: settings.id },
+    data: {
+      sourceDownSince: since,
+      lastRunAt: now,
+      lastSummary: `Can't reach the source store since ${new Date(since).toISOString().slice(0, 16).replace("T", " ")} UTC. Stock changes are kept and copied once it answers.`,
+    },
+  });
+  if (settings.sourceDownMailAt || now - new Date(since) < SOURCE_DOWN_MAIL_MS) return;
+  await mailOnce(settings, "sourceDownMailAt", {
+    subject: "Live stock sync can't reach the source store",
+    title: "Live stock sync can't reach the source store",
+    text: `Since ${new Date(since).toUTCString()} the app gets no answer from ${settings.sourceShop}, so its stock changes aren't copied into ${settings.ownerShop}. They are kept, and copied once it answers again.`,
+    detail: reason,
+    todo: `Open the app once on ${settings.sourceShop}: that renews its access. If the app was removed there, install it again.`,
+  });
+}
+
+// One mail per problem: the time it went out is the claim, so two servers
+// don't both send it. `field` is set back to null when the problem is over.
+async function mailOnce(settings, field, mail) {
+  try {
+    const to = await mailAddress(settings);
+    if (!to) return;
+    const { count } = await db.liveInventorySync.updateMany({ where: { id: settings.id, [field]: null }, data: { [field]: new Date() } });
+    if (count) await notifyLiveStockProblem({ to, shop: settings.ownerShop, ...mail });
+  } catch (err) {
+    console.error("[live-stock] mail failed:", err?.message || err);
+  }
+}
+
+async function mailAddress({ ownerShop, sourceShop }) {
+  const [schedule, contact] = await Promise.all([
+    db.syncSchedule.findFirst({ where: { ownerShop, sourceShop, notify: true } }),
+    db.merchantContact.findUnique({ where: { shop: ownerShop } }),
+  ]);
+  return schedule?.notifyEmail || (contact?.uninstalledAt ? null : contact?.email) || null;
+}
+
 // claim.open: the rows are still to be put back or removed
 async function drainClaimed(settings, rows, claim) {
   const { ownerShop, sourceShop } = settings;
-  const { admin: source } = await unauthenticated.admin(sourceShop);
+  const { admin: source } = await unauthenticated.admin(sourceShop).catch((err) => {
+    throw new SourceDown(err);
+  });
   const { admin: target } = await unauthenticated.admin(ownerShop);
   const locationMap = parseLocationMap(settings.locationMapJson);
 
   const items = []; // items[i] belongs to rows[i]
-  const known = new Map(); // SKU / barcode counts of the source store
+  const onSource = new Map(); // exact SKU / barcode hits of each store
+  const here = new Map();
+  const NO_ANSWER = "the source store didn't answer";
+  const short = (err) => String(err?.message || err).slice(0, 60);
+  let answered = false;
+  let lastError = null;
   for (let i = 0; i < rows.length; i += READ_BATCH) {
-    const ids = rows.slice(i, i + READ_BATCH).map((r) => `gid://shopify/InventoryItem/${r.inventoryItemId}`);
+    const part = rows.slice(i, i + READ_BATCH);
+    const ids = part.map((r) => `gid://shopify/InventoryItem/${r.inventoryItemId}`);
     let nodes = [];
     try {
       nodes = (await gql(source, Q_SOURCE_ITEMS, { ids }))?.nodes || [];
-    } catch {
-      for (const id of ids) items.push({ label: id.split("/").pop(), sourceLevels: null, again: true });
-      continue;
-    }
-    try {
-      await countOnSource(source, "sku", nodes.filter((n) => n?.tracked).map((n) => n.sku), known);
+      answered = true;
     } catch (err) {
-      const skip = `couldn't check whether its SKU is used twice (${String(err.message).slice(0, 60)})`;
-      nodes.forEach((n, k) => items.push({ label: n?.sku || ids[k].split("/").pop(), skip, again: true }));
+      lastError = err;
+      for (const id of ids) items.push({ label: id.split("/").pop(), skip: NO_ANSWER, again: true });
       continue;
     }
+    const skus = nodes.filter((n) => n?.tracked).map((n) => n.sku);
+    await findExact(source, Q_SOURCE_VARIANTS, "sku", skus, onSource);
+    await findExact(target, Q_TARGET_VARIANTS, "sku", skus, here);
+    const matched = []; // { item, variantId }: its stock here is read below
     for (let k = 0; k < ids.length; k++) {
       const n = nodes[k];
       if (!n?.id) {
-        items.push({ label: ids[k].split("/").pop(), sourceLevels: null });
+        items.push({ label: ids[k].split("/").pop(), skip: "not on the source store any more" });
         continue;
       }
       const variant = n.variants?.nodes?.[0];
-      const label = variant?.displayName || n.sku || ids[k].split("/").pop();
+      const item = { label: variant?.displayName || n.sku || ids[k].split("/").pop() };
+      items.push(item);
       if (!n.tracked) {
-        items.push({ label, skip: "stock isn't tracked on the source store" });
+        item.skip = "stock isn't tracked on the source store";
         continue;
       }
-      let sourceNodes;
       try {
-        sourceNodes = await allLevelNodes(
+        const picked = await findTarget(source, target, { sku: n.sku, variant }, onSource, here);
+        if (picked.skip) {
+          item.skip = picked.skip;
+          if (picked.ambiguous) item.ambiguous = picked.code;
+          continue;
+        }
+        item.codes = [`SKU ${code(n.sku)}`, `barcode ${code(variant?.barcode)}`];
+        matched.push({ item, variantId: picked.match.id });
+      } catch (err) {
+        Object.assign(item, { skip: `couldn't look up its SKU or barcode (${short(err)})`, again: true });
+        continue;
+      }
+      try {
+        const levels = await allLevelNodes(
           source,
           n.id,
           (n.inventoryLevels?.edges || []).map((e) => e.node),
           n.inventoryLevels?.pageInfo,
         );
+        item.sourceLevels = levels.map((l) => ({
+          locationId: l.location?.id,
+          available: l.quantities?.find((x) => x.name === "available")?.quantity ?? null,
+        }));
       } catch {
         // a partial level list would under-count a merged location
-        items.push({ label, sourceLevels: null, again: true });
-        continue;
+        Object.assign(item, { skip: NO_ANSWER, again: true });
       }
-      const sourceLevels = sourceNodes.map((l) => ({
-        locationId: l.location?.id,
-        available: l.quantities?.find((x) => x.name === "available")?.quantity ?? null,
-      }));
+      item.approved = !!settings.approvedAt && part[k].createdAt <= settings.approvedAt;
+    }
+    const want = matched.filter((m) => !m.item.skip);
+    if (want.length) {
+      let stock = null;
+      let why = null;
       try {
-        const picked = await findTarget(source, target, { sku: n.sku, variant }, known);
-        if (picked.skip) {
-          items.push({ label, skip: picked.skip, ...(picked.ambiguous ? { ambiguous: picked.code } : {}) });
-          continue;
-        }
-        const inv = picked.match.inventoryItem;
-        const targetNodes = await allLevelNodes(target, inv.id, inv.inventoryLevels?.nodes, inv.inventoryLevels?.pageInfo);
-        items.push({
-          label,
-          sourceLevels,
-          target: {
+        stock = (await gql(target, Q_TARGET_STOCK, { ids: want.map((m) => m.variantId) }))?.nodes || [];
+      } catch (err) {
+        why = err;
+      }
+      for (const { item, variantId } of want) {
+        try {
+          if (why) throw why;
+          const inv = stock.find((v) => v?.id === variantId)?.inventoryItem;
+          if (!inv) throw new Error("its stock wasn't returned");
+          item.target = {
             inventoryItemId: inv.id,
             tracked: inv.tracked,
-            levels: levelsOf(targetNodes),
-          },
-        });
-      } catch (err) {
-        items.push({ label, skip: `couldn't read this store (${String(err.message).slice(0, 60)})`, again: true });
+            levels: levelsOf(await allLevelNodes(target, inv.id, inv.inventoryLevels?.nodes, inv.inventoryLevels?.pageInfo)),
+          };
+        } catch (err) {
+          Object.assign(item, { skip: `couldn't read this store (${short(err)})`, again: true });
+        }
       }
     }
     await sleep(200);
+  }
+  if (!answered) throw new SourceDown(lastError);
+  if (settings.sourceDownSince) {
+    await db.liveInventorySync.update({ where: { id: settings.id }, data: { sourceDownSince: null, sourceDownMailAt: null } });
   }
 
   const plan = planInventoryWrites(items, locationMap, settings);
@@ -644,6 +802,19 @@ async function drainClaimed(settings, rows, claim) {
     await pause(settings, plan.pause);
     return "paused";
   }
+
+  // Right before each write: a server this slow may have lost its claim to
+  // another one (CLAIM_STALE_MS), which has written a newer value since. Asking
+  // also renews the claim, for longer than one request can take.
+  const rowOf = new Map(items.map((it, i) => [it.target?.inventoryItemId, rows[i].id]));
+  const stillMine = async (writes) => {
+    const ids = [...new Set(writes.map((w) => rowOf.get(w.inventoryItemId)))];
+    const { count } = await db.inFlightInventorySync.updateMany({ where: { id: { in: ids } }, data: { claimedAt: new Date() } });
+    if (count === ids.length) return writes;
+    const mine = new Set((await db.inFlightInventorySync.findMany({ where: { id: { in: ids } }, select: { id: true } })).map((r) => r.id));
+    return writes.filter((w) => mine.has(rowOf.get(w.inventoryItemId)));
+  };
+  plan.writes = plan.writes.length ? await stillMine(plan.writes) : [];
 
   const activity = [];
   const note = (label, error) => activity.push({ at: new Date().toISOString(), label, error });
@@ -671,7 +842,7 @@ async function drainClaimed(settings, rows, claim) {
       await attempt([w], () => gql(target, M_ACTIVATE, { inventoryItemId: w.inventoryItemId, locationId: w.locationId, key: randomUUID() }));
     }
   }
-  const result = await writeLevels(target, plan.writes, problems);
+  const result = await writeLevels(target, plan.writes, problems, stillMine);
   const written = result.written.length;
   const failed = result.refused.length + result.later.length;
   for (const w of result.written) {
@@ -688,24 +859,25 @@ async function drainClaimed(settings, rows, claim) {
   const notes = new Map(); // one line per reason when many items share it
   rows.forEach((row, i) => {
     const item = items[i];
-    const f = failures.get(item.target?.inventoryItemId) || (item.again && { max: MAX_TRIES.temporary, error: null });
+    const f = failures.get(item.target?.inventoryItemId) || (item.again && { max: MAX_TRIES.temporary, error: item.skip });
     if (!f) return;
     const tries = (row.attempts || 0) + 1;
     const over = tries >= f.max;
     if (!over) again.push(row);
-    if (over) note(item.label, `Gave up after ${tries} tries: ${f.error || item.skip || "the source store didn't answer"}`);
-    else if (tries === 1 && f.error) notes.set(f.error, [...(notes.get(f.error) || []), item.label]);
+    if (over) note(item.label, `Gave up after ${tries} tries: ${f.error}`);
+    else if (tries === 1) notes.set(f.error, [...(notes.get(f.error) || []), item.label]);
   });
   for (const [error, labels] of notes) note(labels.length > 3 ? `${labels.length} change(s) not written` : labels.join(", "), error);
   await putBack(again, new Date());
   await db.inFlightInventorySync.deleteMany({ where: { id: { in: rows.map((r) => r.id) } } });
   claim.open = false;
 
-  // a SKU that is used twice: one line per SKU, not one per change
-  const unclear = new Map(items.filter((i) => i.ambiguous).map((i) => [i.skip, i.ambiguous]));
-  for (const s of plan.skipped.filter((x) => !unclear.has(x.reason)).slice(0, 10)) {
-    activity.push({ at: new Date().toISOString(), label: s.label, skipped: s.reason });
-  }
+  // told above (tried again) or below (a SKU that is used twice)
+  const elsewhere = new Set(items.filter((i) => i.again || i.ambiguous).map((i) => i.skip));
+  const skipped = plan.skipped.filter((x) => !elsewhere.has(x.reason));
+  const unclear = new Map(items.filter((i) => i.ambiguous).map((i) => [i.ambiguous, i.skip]));
+  const clear = new Set(items.flatMap((i) => i.codes || []));
+  let shared = null;
 
   const summary = `${written} updated · ${plan.unchanged} already right · ${plan.skipped.length} skipped${failed ? ` · ${failed} failed` : ""}`;
   // Read and write the log under a row lock: both machines can drain this
@@ -714,15 +886,18 @@ async function drainClaimed(settings, rows, claim) {
   await db.$transaction(async (tx) => {
     const [fresh] = await tx.$queryRaw`
       SELECT "activityJson" FROM "LiveInventorySync" WHERE id = ${settings.id} FOR UPDATE`;
-    const before = parseActivity(fresh?.activityJson);
-    for (const [reason, label] of unclear) {
-      if (!before.some((a) => a.skipped && a.label === label)) {
-        activity.push({
-          at: new Date().toISOString(),
-          label,
-          skipped: `${reason}. Its stock isn't copied: give each variant its own SKU, or the product the same handle and options on both stores`,
-        });
-      }
+    let before = parseActivity(fresh?.activityJson);
+    for (const s of skipped.slice(0, 10)) {
+      if (before.some((a) => a.label === s.label && a.skipped === s.reason)) continue; // said already
+      activity.push({ at: new Date().toISOString(), label: s.label, skipped: s.reason });
+    }
+    shared = sharedSkuLine(before, unclear, clear);
+    if (shared.changed) {
+      before = before.filter((a) => !a.shared);
+      if (shared.line) activity.push(shared.line);
+    } else if (shared.line) {
+      // moved up, so the list's length limit doesn't drop it
+      before = [shared.line, ...before.filter((a) => !a.shared)];
     }
     await tx.liveInventorySync.update({
       where: { id: settings.id },
@@ -733,7 +908,43 @@ async function drainClaimed(settings, rows, claim) {
       },
     });
   });
+  if (shared.line && !settings.sharedSkuMailAt) {
+    await mailOnce(settings, "sharedSkuMailAt", {
+      subject: "Live stock sync: some SKUs are used more than once",
+      title: "The stock of some variants isn't copied",
+      text: `Live stock sync from ${settings.sourceShop} finds variants by their SKU. These are on more than one variant, so it isn't clear which one is meant, and their stock is left as it is.`,
+      detail: `${shared.line.label}: ${shared.line.skipped}`,
+      todo: "Everything else is copied as usual.",
+    });
+  } else if (!shared.line && settings.sharedSkuMailAt) {
+    await db.liveInventorySync.update({ where: { id: settings.id }, data: { sharedSkuMailAt: null } });
+  }
   return summary;
+}
+
+// All SKUs (and barcodes) that are used twice, in one activity line: what an
+// earlier line said, plus unclear (code → reason), minus what is clear now.
+// → { line: entry | null, changed }
+const SHARED_MAX = 200;
+function sharedSkuLine(before, unclear, clear) {
+  const old = before.find((a) => a.shared);
+  const was = old?.shared || [];
+  const all = [...new Set([...was, ...unclear.keys()])].filter((c) => !clear.has(c)).slice(0, SHARED_MAX);
+  if (!all.length) return { line: null, changed: !!old };
+  if (old && all.length === was.length && all.every((c, i) => c === was[i])) return { line: old, changed: false };
+  const fix = "give each variant its own SKU, or the product the same handle and options on both stores";
+  const reason = all.length === 1 && unclear.get(all[0]);
+  return {
+    changed: true,
+    line: {
+      at: new Date().toISOString(),
+      label: all.length <= 5 ? all.join(", ") : `${all.slice(0, 5).join(", ")} and ${all.length - 5} more`,
+      skipped: reason
+        ? `${reason}. Its stock isn't copied: ${fix}`
+        : `on more than one variant each, so their stock isn't copied: ${fix}`,
+      shared: all,
+    },
+  };
 }
 
 // A slow tick must not overlap the next one on this machine.
@@ -775,6 +986,7 @@ async function runDue() {
     try {
       results.push({ shop: ownerShop, outcome: await drainLivePair(settings, settledBefore) });
     } catch (err) {
+      if (err instanceof SourceDown) await sourceIsDown(settings, err.message, now).catch((e) => console.error("[live-stock]", e?.message || e));
       results.push({ shop: ownerShop, outcome: `failed: ${String(err?.message || err).slice(0, 160)}` });
     }
   }

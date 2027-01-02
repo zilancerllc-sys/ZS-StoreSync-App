@@ -23,8 +23,11 @@ function setup(src, here) {
   const target = client({
     LiveTargetVariants: ({ q }) => ({ productVariants: conn(matching(here, q).map((v) => ({
       id: `V${v.n}`, sku: v.sku, barcode: v.barcode, title: v.size, selectedOptions: size(v.size), product: { handle: v.handle },
-      inventoryItem: { id: `t${v.n}`, tracked: true, inventoryLevels: level("LT", v.qty) },
     }))) }),
+    LiveTargetStock: ({ ids }) => ({ nodes: ids.map((id) => {
+      const v = here.find((x) => `V${x.n}` === id);
+      return { id, inventoryItem: { id: `t${v.n}`, tracked: true, inventoryLevels: level("LT", v.qty) } };
+    }) }),
     LiveSet: ({ input }) => {
       for (const x of input.quantities) here.find((v) => `t${v.n}` === x.inventoryItemId).qty = x.quantity;
       return { inventorySetQuantities: { userErrors: [] } };
@@ -37,6 +40,7 @@ function setup(src, here) {
     inFlightInventorySync: { ...key, defaults: () => ({ claimedAt: new Date() }) },
     storeConnection: { rows: [{ id: "c", ownerShop: OWN, sourceShop: SRC, codeVerified: true }] },
     subscription: { rows: [{ id: "s", shop: OWN, plan: "pro", periodStart: new Date(), usageJson: "{}", status: "active" }] },
+    syncSchedule: {}, merchantContact: {},
   });
   db.$queryRaw = async (sql, ids) => {
     if (!/DELETE FROM/.test(sql[0])) return db.tables.liveInventorySync;

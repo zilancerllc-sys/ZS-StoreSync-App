@@ -641,6 +641,29 @@ export async function sendReviewRequestEmail({ shop, to, token }) {
 // ─── Live stock sync stopped itself ──────────────────────────────────────────
 // Sent when the safety guard refused a batch (it would have zeroed many
 // variants, or made one huge change). Nothing in that batch was written.
+// A live stock problem that isn't a safety pause: the source store can't be
+// reached, or SKUs are used twice. Sent once per problem.
+export async function notifyLiveStockProblem({ to, shop, subject, title, text, detail, todo }) {
+  return sendEmail({
+    type: "merchant_alert",
+    shop,
+    to,
+    replyTo: REPLY_TO,
+    subject: `${subject} — ${shop}`,
+    html: `
+    <div style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;color:#3a3128;max-width:520px;">
+      <h2 style="margin:0 0 14px;font-size:19px;">${esc(title)}</h2>
+      <p style="font-size:14px;line-height:1.6;margin:0 0 14px;">${esc(text)}</p>
+      <div style="border-left:3px solid #a98b76;padding:8px 0 8px 14px;font-size:14px;">${esc(detail)}</div>
+      <p style="font-size:14px;line-height:1.6;margin:16px 0 0;">${esc(todo)}</p>
+      <p style="margin:22px 0 0;font-size:12px;color:#8a7d70;">
+        You're getting this because live stock sync is on for this store.
+        Turn it off in ${esc(APP_NAME)} → Price &amp; stock rules.
+      </p>
+    </div>`,
+  });
+}
+
 export async function notifyLiveStockPaused({ to, shop, sourceShop, reason }) {
   return sendEmail({
     type: "merchant_alert",
@@ -661,9 +684,10 @@ export async function notifyLiveStockPaused({ to, shop, sourceShop, reason }) {
       </div>
       <p style="font-size:14px;line-height:1.6;margin:16px 0 0;">
         Check the stock on ${esc(sourceShop)}. If it is right, open
-        ${esc(APP_NAME)} → Price &amp; stock rules, raise the limit it went
-        over and press Resume: these changes, and the ones made since, are then
-        copied. With the same limit it would pause again.
+        ${esc(APP_NAME)} → Price &amp; stock rules and confirm there that these
+        changes are right, or raise the limit they went over and press Resume.
+        They, and the ones made since, are then copied. Resume alone, with the
+        same limit, would pause again.
       </p>
       <p style="margin:22px 0 0;font-size:12px;color:#8a7d70;">
         You're getting this because live stock sync is on for this store.

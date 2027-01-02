@@ -64,6 +64,7 @@ export function pickTargetVariant({
 //   sourceLevels: [{ locationId, available }] | null   (null = source errored)
 //   target: { inventoryItemId, levels: { [locationId]: quantity } } | null
 //   skip?: reason                                      (already decided)
+//   approved?: true      the merchant said this change is right (one time)
 // }]
 // locationMap: { [sourceLocationId]: targetLocationId | "" }
 // → { writes: [{ inventoryItemId, locationId, quantity, from, label }],
@@ -121,10 +122,10 @@ export function planInventoryWrites(items, locationMap, guards = DEFAULT_GUARDS)
         continue;
       }
       const change = Math.abs(quantity - (from ?? 0));
-      if (change > g.maxUnitChange && !pause) {
+      if (change > g.maxUnitChange && !pause && !item.approved) {
         pause = `${label} would change by ${change} units (your limit is ${g.maxUnitChange})`;
       }
-      if ((from ?? 0) > 0 && quantity === 0) zeroing++;
+      if ((from ?? 0) > 0 && quantity === 0 && !item.approved) zeroing++;
       writes.push({ inventoryItemId: item.target.inventoryItemId, locationId, quantity, from, label });
     }
   }

@@ -10,6 +10,7 @@ import { gql } from "../migrator.server";
 import {
   getLiveSettings,
   saveLiveSettings,
+  approveLiveChanges,
   readLocations,
   parseLocationMap,
   parseActivity,
@@ -190,6 +191,12 @@ export const action = async ({ request }) => {
       }
     }
     return { ok: true, intent, preview: rows.slice(0, 20), keep: rule.keepTargetPrices };
+  }
+
+  // "These changes are right, copy them", one time, while paused
+  if (intent === "approveLive") {
+    const r = await approveLiveChanges(shop, sourceShop);
+    return r.error ? { ok: false, intent, error: r.error } : { ok: true, intent, approved: true, queued: r.queued };
   }
 
   if (intent === "saveLive") {
