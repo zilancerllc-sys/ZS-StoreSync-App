@@ -23,6 +23,8 @@ const SOURCES = [
   "app/instant-sync.server.js",
   "app/lib/affiliate.server.js",
   "app/lib/manual-steps.js",
+  "app/lib/inventory-guards.js",
+  "app/lib/price-rules.js",
   "app/routes/webhooks.app.uninstalled.jsx",
   "app/jobs.server.js", // job errors (e.g. failStaleJobs) shown on History / Migrate / Sync
 ];
@@ -56,6 +58,11 @@ for (const file of [...new Set(SOURCES.flatMap(files))]) {
   // The Manual steps checklist renders its title / why fields through t().
   if (file.endsWith("manual-steps.js")) {
     for (const m of src.matchAll(/\b(?:title|why)\s*:\s*"((?:[^"\\]|\\.)*)"/g)) keys.add(unescape(m[1]));
+  }
+
+  // Form checks that return the message itself (guardsFormError, priceRuleFormError).
+  if (/(?:inventory-guards|price-rules)\.js$/.test(file)) {
+    for (const m of src.matchAll(/(?:\breturn|\?|:)\s*\(?\s*"((?:[^"\\]|\\.)*\.)"/g)) keys.add(unescape(m[1]));
   }
 
   // Label tables: { key: "Label" } and ["Sunday", …]

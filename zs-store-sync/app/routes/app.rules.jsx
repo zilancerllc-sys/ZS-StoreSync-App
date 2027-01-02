@@ -20,11 +20,12 @@ import { useT } from "../i18n";
 import {
   normalizePriceRule,
   parsePriceRule,
+  priceRuleFormError,
   priceFieldsFor,
   DEFAULT_PRICE_RULE,
   currencyDecimals,
 } from "../lib/price-rules.js";
-import { defaultLocationMap, DEFAULT_GUARDS } from "../lib/inventory-guards.js";
+import { defaultLocationMap, DEFAULT_GUARDS, guardsFormError } from "../lib/inventory-guards.js";
 import { planHas } from "../lib/plan-features.js";
 import { tStatus } from "../lib/status-text.js";
 import { PLAN_TURNED_OFF_LIVE_SUMMARY } from "../credits.server";
@@ -143,6 +144,8 @@ export const action = async ({ request }) => {
     });
 
   if (intent === "savePrice" || intent === "previewPrice") {
+    const missing = priceRuleFormError({ adjust: form.get("adjust"), amount: form.get("amount") });
+    if (missing) return { ok: false, intent, error: missing };
     const { rule, error } = ruleFromForm();
     if (error) return { ok: false, intent, error };
     if (intent === "savePrice") {
@@ -153,7 +156,7 @@ export const action = async ({ request }) => {
         where: { ownerShop: shop, sourceShop },
         data: { priceRuleJson: JSON.stringify(rule) },
       });
-      return { ok: true, intent, saved: true };
+      return { ok: true, intent, saved: true, enabled: rule.enabled };
     }
     // Preview: the 10 most recently changed source products, nothing written.
     let d;
@@ -194,6 +197,17 @@ export const action = async ({ request }) => {
 
   if (intent === "saveLive") {
     const enabled = form.get("enabled") === "true";
+    let guards = { maxZeroPerBatch: form.get("maxZeroPerBatch"), maxUnitChange: form.get("maxUnitChange") };
+    const guardError = guardsFormError(guards);
+    if (guardError) {
+      if (enabled) return { ok: false, intent, error: guardError };
+      // Turning it off always works: keep the limits that were saved.
+      const was = await getLiveSettings(shop, sourceShop);
+      guards = {
+        maxZeroPerBatch: was?.maxZeroPerBatch ?? DEFAULT_GUARDS.maxZeroPerBatch,
+        maxUnitChange: was?.maxUnitChange ?? DEFAULT_GUARDS.maxUnitChange,
+      };
+    }
     let sourceLocations = [];
     let targetLocations = [];
     try {
@@ -210,7 +224,7 @@ export const action = async ({ request }) => {
           sourceShop,
           enabled: false,
           locationMap: saved,
-          guards: { maxZeroPerBatch: form.get("maxZeroPerBatch"), maxUnitChange: form.get("maxUnitChange") },
+          guards,
           sourceLocations: Object.keys(saved).map((id) => ({ id })),
           targetLocations: Object.values(saved).filter(Boolean).map((id) => ({ id })),
         });
@@ -230,7 +244,7 @@ export const action = async ({ request }) => {
       sourceShop,
       enabled,
       locationMap,
-      guards: { maxZeroPerBatch: form.get("maxZeroPerBatch"), maxUnitChange: form.get("maxUnitChange") },
+      guards,
       sourceLocations,
       targetLocations,
     });
@@ -241,7 +255,6 @@ export const action = async ({ request }) => {
 };
 
 const pageStyles = `
-  @import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600&family=Hanken+Grotesk:wght@400;500;600;700&display=swap');
   .zs-root{--zs-font-display:"Fraunces",serif;--zs-font-body:"Hanken Grotesk",sans-serif;--zs-r-sm:10px;--zs-r-md:14px;--zs-r-lg:20px;--zs-shadow-sm:0 1px 2px rgba(58,49,40,.04),0 2px 8px rgba(58,49,40,.05);--zs-shadow-clay:0 10px 30px rgba(169,139,118,.28);font-family:var(--zs-font-body);color:var(--zs-dark);}
   .zs-section-wrap{width:100vw;position:relative;left:50%;right:50%;margin-left:-50vw;margin-right:-50vw;padding:1.5rem;box-sizing:border-box;}
   .zs-wrap{max-width:1100px;margin:0 auto;}
@@ -256,7 +269,8 @@ const pageStyles = `
   .zs-select,.zs-input{padding:10px 12px;border:1px solid var(--zs-border);border-radius:var(--zs-r-sm);font-size:14px;font-family:inherit;background:var(--zs-cream-soft);color:var(--zs-dark);}
   .zs-input{width:110px;}
   .zs-grid{display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end;}
-  .zs-field{display:flex;flex-direction:column;gap:5px;}
+  .zs-field{display:flex;flex-direction:column;gap:5px;min-width:0;max-width:100%;}
+  .zs-select{max-width:100%;}
   .zs-field>span{font-size:11px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;color:var(--zs-muted);}
   .zs-check{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin-top:14px;}
   .zs-check input{width:16px;height:16px;accent-color:var(--zs-clay);}
@@ -335,11 +349,14 @@ function PriceRuleCard({ source, rule, canPrice, ruleOffByPlan }) {
   const t = useT();
   const fetcher = useFetcher();
   const [r, setR] = useState(rule);
-  const set = (k) => (e) => setR((x) => ({ ...x, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value }));
+  // What the last answer said is about what was sent; an edit after it isn't saved.
+  const [edited, setEdited] = useState(false);
+  const set = (k) => (e) => { setEdited(true); setR((x) => ({ ...x, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value })); };
   const busy = fetcher.state !== "idle";
-  const res = fetcher.data;
+  const res = edited || busy ? null : fetcher.data;
 
   const submit = (intent) => {
+    setEdited(false);
     const fd = new FormData();
     fd.append("intent", intent);
     fd.append("sourceShop", source);
@@ -371,7 +388,7 @@ function PriceRuleCard({ source, rule, canPrice, ruleOffByPlan }) {
         <input type="checkbox" checked={!!r.enabled} onChange={set("enabled")} disabled={!canPrice} />
         <span>{t("Use a price rule for this store pair")}</span>
       </label>
-      <div className="zs-grid" style={{ marginTop: 14, opacity: r.enabled ? 1 : 0.55 }}>
+      <div className="zs-grid" style={{ marginTop: 14 }}>
         <label className="zs-field">
           <span>{t("Change")}</span>
           <select className="zs-select" value={r.adjust} onChange={set("adjust")}>
@@ -436,13 +453,19 @@ function PriceRuleCard({ source, rule, canPrice, ruleOffByPlan }) {
         </button>
       </div>
       {res?.error && (
-        <div className="zs-banner err">
+        <div className="zs-banner err" role="alert">
           <AlertCircle size={16} /> {t(res.error, res.errorVars)}
         </div>
       )}
+      {edited && !busy && (
+        <p className="zs-note" role="status">{t("Not saved yet.")}</p>
+      )}
       {res?.saved && (
-        <div className="zs-banner ok">
-          <CheckCircle2 size={16} /> {t("Saved. The next run from this store uses it.")}
+        <div className={res.enabled ? "zs-banner ok" : "zs-banner info"} role="status">
+          <CheckCircle2 size={16} />{" "}
+          {res.enabled
+            ? t("Saved. The next run from this store uses it.")
+            : t("Saved. The rule is switched off, so prices are copied unchanged.")}
         </div>
       )}
       {res?.preview && (
@@ -489,6 +512,8 @@ function LiveStockCard({ source, live, canLive }) {
   const t = useT();
   const fetcher = useFetcher();
   const [map, setMap] = useState(live?.locationMap || {});
+  const [edited, setEdited] = useState(false);
+  const change = (fn) => (e) => { setEdited(true); fn(e.target.value); };
   const [maxZero, setMaxZero] = useState(live?.maxZeroPerBatch ?? 20);
   const [maxChange, setMaxChange] = useState(live?.maxUnitChange ?? 1000);
   // Reset only when the saved map really changes: every revalidation (any POST
@@ -497,9 +522,10 @@ function LiveStockCard({ source, live, canLive }) {
   useEffect(() => setMap(JSON.parse(savedMapKey)), [savedMapKey]);
   if (!live) return null;
   const busy = fetcher.state !== "idle";
-  const res = fetcher.data;
+  const res = edited || busy ? null : fetcher.data;
 
   const submit = (enabled) => {
+    setEdited(false);
     const fd = new FormData();
     fd.append("intent", "saveLive");
     fd.append("sourceShop", source);
@@ -509,7 +535,10 @@ function LiveStockCard({ source, live, canLive }) {
     for (const [k, v] of Object.entries(map)) fd.append(`loc:${k}`, v || "");
     fetcher.submit(fd, { method: "post" });
   };
-  const allTo = (id) => setMap(Object.fromEntries(live.sourceLocations.map((l) => [l.id, id])));
+  const allTo = (id) => {
+    setEdited(true);
+    setMap(Object.fromEntries(live.sourceLocations.map((l) => [l.id, id])));
+  };
 
   return (
     <div className="zs-card" id="live-stock">
@@ -535,7 +564,7 @@ function LiveStockCard({ source, live, canLive }) {
           <PauseCircle size={16} />
           <span>
             <b>{t("Paused by the safety check on {date} UTC — nothing in that batch was written.", { date: live.pausedLabel })}</b>{" "}
-            {tStatus(t, live.pauseReason)}. {t("Check the stock on the source store, then press Resume.")}
+            {tStatus(t, live.pauseReason)}. {t("Check the stock on the source store. If it is right, raise the limit below and then press Resume; the waiting changes are then copied. With the same limit it pauses again.")}
           </span>
         </div>
       )}
@@ -580,7 +609,7 @@ function LiveStockCard({ source, live, canLive }) {
                       className="zs-select"
                       aria-label={t("Copy its stock to")}
                       value={map[l.id] || ""}
-                      onChange={(e) => setMap((m) => ({ ...m, [l.id]: e.target.value }))}
+                      onChange={change((v) => setMap((m) => ({ ...m, [l.id]: v })))}
                     >
                       <option value="">{t("Don't sync this location")}</option>
                       {live.targetLocations.map((tl) => (
@@ -613,11 +642,11 @@ function LiveStockCard({ source, live, canLive }) {
       <div className="zs-grid" style={{ marginTop: 14 }}>
         <label className="zs-field">
           <span>{t("Pause if more than this many variants would drop to 0 at once")}</span>
-          <input className="zs-input" type="number" min="1" value={maxZero} onChange={(e) => setMaxZero(e.target.value)} />
+          <input className="zs-input" type="number" min="1" max="10000" step="1" value={maxZero} onChange={change(setMaxZero)} />
         </label>
         <label className="zs-field">
           <span>{t("Pause if one change is bigger than (units)")}</span>
-          <input className="zs-input" type="number" min="1" value={maxChange} onChange={(e) => setMaxChange(e.target.value)} />
+          <input className="zs-input" type="number" min="1" max="1000000" step="1" value={maxChange} onChange={change(setMaxChange)} />
         </label>
       </div>
       <p className="zs-note">
@@ -640,8 +669,16 @@ function LiveStockCard({ source, live, canLive }) {
         )}
       </div>
       {res?.error && (
-        <div className="zs-banner err">
+        <div className="zs-banner err" role="alert">
           <AlertCircle size={16} /> {t(res.error, res.errorVars)}
+        </div>
+      )}
+      {edited && !busy && live.enabled && (
+        <p className="zs-note" role="status">{t("Not saved yet.")}</p>
+      )}
+      {res?.saved && (
+        <div className={res.enabled ? "zs-banner ok" : "zs-banner info"} role="status">
+          <CheckCircle2 size={16} /> {res.enabled ? t("Saved. Live stock sync is on with these settings.") : t("Live stock sync is off. Stock on this store stays as it is.")}
         </div>
       )}
       {live.activity.length > 0 && (

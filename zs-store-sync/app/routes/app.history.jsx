@@ -1,3 +1,4 @@
+import { networkSafeAction } from "../network-safe.js";
 import { useEffect, useRef, useState } from "react";
 import { useLoaderData, useFetcher, useRevalidator, Link as RouterLink } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
@@ -117,7 +118,6 @@ export const loader = async ({ request }) => {
 };
 
 const pageStyles = `
-  @import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;0,9..144,700&family=Hanken+Grotesk:wght@400;500;600;700&display=swap');
   .zs-root{--zs-font-display:"Fraunces",Georgia,serif;--zs-font-body:"Hanken Grotesk",sans-serif;
     --zs-r-sm:10px;--zs-r-md:14px;--zs-r-lg:20px;
     --zs-shadow-sm:0 1px 2px rgba(58,49,40,.04),0 2px 8px rgba(58,49,40,.05);
@@ -152,11 +152,11 @@ const pageStyles = `
   .zs-status.partial{background:var(--zs-cream-tint);color:var(--zs-clay-deep);}
   .zs-status.running{background:var(--zs-camel-soft);color:var(--zs-clay-deep);}
   .zs-status.failed{background:#fbeaea;color:#9a3412;}
-  .zs-status.queued{background:#eee;color:#777;}
+  .zs-status.queued{background:#eee;color:#555;}
   .zs-status.stopped{background:#eee;color:#555;}
   .zs-status.undone{background:#eee;color:#555;margin-right:6px;}
   .zs-undone-note{font-size:13px;color:var(--zs-muted);margin:0 0 12px;}
-  .zs-chev{color:var(--zs-camel);transition:transform .2s;}
+  .zs-chev{color:var(--zs-clay-deep);transition:transform .2s;}
   .zs-chev.open{transform:rotate(180deg);}
 
   .zs-job-body{padding:0 16px 16px;border-top:1px solid var(--zs-border);}
@@ -181,7 +181,7 @@ const pageStyles = `
   .zs-bd td.sk{color:var(--zs-muted);font-weight:600;}
   .zs-bd td.er{color:#9a3412;font-weight:700;}
   /* A zero is context, not a result — keep it readable but out of the way. */
-  .zs-bd td.zero{color:var(--zs-border);}
+  .zs-bd td.zero{color:var(--zs-muted);font-weight:400;}
   .zs-bd tr.quiet td.ty{font-weight:500;color:var(--zs-muted);}
   .zs-bd td.none{text-align:left;font-size:12px;color:var(--zs-muted);font-style:italic;}
   .zs-log{background:var(--zs-dark);border-radius:var(--zs-r-md);padding:14px 16px;max-height:240px;overflow:auto;font-family:ui-monospace,Menlo,monospace;font-size:12px;line-height:1.7;color:rgba(255,255,255,.8);}
@@ -497,6 +497,9 @@ export default function History() {
     </s-page>
   );
 }
+
+// A dropped connection shows an inline error on the button, not a crash page.
+export const clientAction = networkSafeAction;
 
 export const action = async ({ request }) => {
   const { session } = await authenticate.admin(request);

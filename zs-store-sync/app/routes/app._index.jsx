@@ -13,14 +13,15 @@ import { RECOMMENDED_APPS } from "../recommended-apps";
 import { useT, useLocale } from "../i18n";
 import MigrationQuoteCard from "../components/MigrationQuoteCard";
 import { isNoEmail } from "../lib/no-email.js";
-import { reviewPromptDue, reviewPromptCode, PROMPT_GAP_DAYS } from "../lib/review-ask.js";
+import { reviewPromptDue, reviewPromptCode, reviewCardDue, PROMPT_GAP_DAYS } from "../lib/review-ask.js";
 import { logAppEvent } from "../lib/app-events.server";
 import {
   ArrowLeftRight, Package, Layers, FileText, Image, Users,
   ShoppingCart, Boxes, Tag, Zap, ShieldCheck, BookOpen,
-  HelpCircle, Mail, Rocket, PlayCircle,
+  HelpCircle, Rocket, PlayCircle,
   Percent, Menu, Shuffle, Newspaper,
-  Star, MessageSquareHeart, X, PartyPopper,
+  Star, MessageSquareHeart, X, Warehouse, Languages, Gift, ScrollText,
+  MapPin, Truck, Globe, Building2, Repeat,
 } from "lucide-react";
 
 // Public app-store listing — deep-linked to open the "Write a review" modal.
@@ -48,7 +49,8 @@ export const loader = async ({ request }) => {
     id: j.id,
     source: j.sourceShop,
     target: j.targetShop,
-    summary: j.summary || `${j.itemCount ?? 0} items`,
+    summary: j.summary || null,
+    items: j.itemCount ?? 0,
     status: j.status,
     type: (j.dataTypes || "").split(",")[0] || "Products",
     createdAt: j.createdAt,
@@ -83,8 +85,11 @@ export const loader = async ({ request }) => {
     (c) => c.codeVerified && c.authorized,
   ).length;
 
-  // review card: only after a real migration or sync finished, never for no-contact stores
-  const finishedRuns = isNoEmail({ shop })
+  // Reviews are asked for only after a real migration or sync finished, while the
+  // newest run is a clean one, and never for no-contact stores.
+  const noAsk = isNoEmail({ shop });
+  const lastRunStatus = dbJobs[0]?.status || null;
+  const finishedRuns = noAsk || lastRunStatus !== "completed"
     ? 0
     : await db.migrationJob.count({
         where: { shop, status: "completed", mode: { in: ["migrate", "sync"] }, undoOfJobId: null },
@@ -99,11 +104,16 @@ export const loader = async ({ request }) => {
   // Shopify's in-app review prompt (lib/review-ask.js): after a completed run, at
   // most once in 30 days, never after a review. The page asks; the action records
   // Shopify's answer as an AppEvent "review_prompt".
+  // The card further down the page asks one time only: not once it was closed or
+  // used, and not when Shopify's own prompt already showed.
   let reviewPrompt = false;
+  let reviewAsk = false;
   if (finishedRuns > 0) {
-    const [lastPrompt, reviewedBefore, meta] = await Promise.all([
+    const [lastPrompt, reviewedBefore, prompted, cardClosed, meta] = await Promise.all([
       db.appEvent.findFirst({ where: { shop, type: "review_prompt" }, orderBy: { createdAt: "desc" }, select: { createdAt: true } }).catch(() => null),
       db.appEvent.count({ where: { shop, type: "review_prompt", detail: "already-reviewed" } }).catch(() => 0),
+      db.appEvent.count({ where: { shop, type: "review_prompt", detail: "success" } }).catch(() => 1),
+      db.appEvent.count({ where: { shop, type: "review_card" } }).catch(() => 1),
       db.storeMeta.findUnique({ where: { shop }, select: { reviewedAt: true } }).catch(() => null),
     ]);
     reviewPrompt = reviewPromptDue({
@@ -111,6 +121,14 @@ export const loader = async ({ request }) => {
       lastPromptAt: lastPrompt?.createdAt || null,
       everReviewed: reviewedBefore > 0,
       reviewedAt: meta?.reviewedAt || null,
+    });
+    reviewAsk = reviewCardDue({
+      lastRunStatus,
+      cardClosed: cardClosed > 0 || prompted > 0,
+      promptDue: reviewPrompt,
+      everReviewed: reviewedBefore > 0,
+      reviewedAt: meta?.reviewedAt || null,
+      noAsk,
     });
   }
 
@@ -121,7 +139,7 @@ export const loader = async ({ request }) => {
 
   return {
     setupHelpAt: setupHelp?.createdAt ? setupHelp.createdAt.toISOString() : null,
-    reviewAsk: finishedRuns > 0,
+    reviewAsk,
     reviewPrompt,
     needsSetup: readyConnections === 0 && pullingStores.length === 0,
     sourceFor: pullingStores,
@@ -160,6 +178,13 @@ export const action = async ({ request }) => {
     return { ok: true };
   }
 
+  if (form.get("intent") === "reviewCard") {
+    // Closed or used: the card is not shown to this store again.
+    const seen = await db.appEvent.count({ where: { shop: session.shop, type: "review_card" } });
+    if (!seen) logAppEvent(session.shop, "review_card", form.get("how") === "opened" ? "opened" : "closed");
+    return { ok: true };
+  }
+
   if (form.get("intent") === "setupHelp") {
     // "Set it up for me, free": the team is told, at most once a day per store.
     return requestSetupHelp({ shop: session.shop, note: form.get("note") || "" });
@@ -184,7 +209,6 @@ export const action = async ({ request }) => {
 
 // (styles + component are identical to the standalone homepage file)
 const pageStyles = `
-  @import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,500;0,9..144,600;0,9..144,700;1,9..144,500&family=Hanken+Grotesk:wght@400;500;600;700&display=swap');
   .zs-root { --zs-font-display:"Fraunces",Georgia,serif; --zs-font-body:"Hanken Grotesk",-apple-system,sans-serif;
     --zs-r-sm:10px; --zs-r-md:14px; --zs-r-lg:20px;
     --zs-shadow-sm:0 1px 2px rgba(58,49,40,.04),0 2px 8px rgba(58,49,40,.05);
@@ -199,12 +223,14 @@ const pageStyles = `
   .zs-setup-cta{display:flex;align-items:center;gap:16px;background:var(--zs-clay-soft);border:1px solid var(--zs-clay);border-radius:var(--zs-r-lg,20px);padding:18px 22px;flex-wrap:wrap;}
   .zs-setup-ico{width:42px;height:42px;border-radius:12px;background:var(--zs-clay);color:#fff;display:flex;align-items:center;justify-content:center;flex-shrink:0;}
   .zs-setup-txt{flex:1;min-width:230px;}
+  .zs-setup-alt{flex-basis:100%;font-size:13px;color:var(--zs-clay-deep);margin:0;}
+  .zs-setup-alt a{color:var(--zs-clay-deep);font-weight:700;}
   .zs-setup-help{flex-basis:100%;display:flex;align-items:center;gap:12px;flex-wrap:wrap;border-top:1px dashed var(--zs-clay);padding-top:12px;}
   .zs-setup-help p{flex:1;min-width:220px;font-size:13px;color:var(--zs-clay-deep);margin:0;line-height:1.55;}
   .zs-setup-help-btn{padding:10px 18px;border-radius:var(--zs-r-sm);font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;}
   .zs-setup-help-btn:disabled{opacity:.6;cursor:default;}
   .zs-setup-txt h3{font-family:var(--zs-font-display);font-size:17px;font-weight:600;margin:0 0 3px;color:var(--zs-clay-deep);}
-  .zs-setup-txt p{font-size:13px;color:var(--zs-clay-deep);margin:0;line-height:1.55;opacity:.85;}
+  .zs-setup-txt p{font-size:13px;color:var(--zs-clay-deep);margin:0;line-height:1.55;}
   @keyframes zsFadeUp{from{opacity:0;transform:translateY(14px);}to{opacity:1;transform:translateY(0);}}
   .zs-reveal{opacity:0;animation:zsFadeUp .6s cubic-bezier(.2,.7,.2,1) forwards;}
   .zs-d1{animation-delay:.04s;}.zs-d2{animation-delay:.12s;}.zs-d3{animation-delay:.20s;}.zs-d4{animation-delay:.28s;}.zs-d5{animation-delay:.36s;}.zs-d6{animation-delay:.44s;}
@@ -226,7 +252,7 @@ const pageStyles = `
   .zs-hero-chip-dot{width:6px;height:6px;border-radius:50%;background:var(--zs-sage);box-shadow:0 0 0 4px rgba(186,191,148,.22);}
   .zs-hero h1{font-family:var(--zs-font-display);font-size:42px;font-weight:600;color:#fff;margin:0 0 14px;line-height:1.04;letter-spacing:-.02em;}
   .zs-hero h1 em{font-style:italic;font-weight:500;color:var(--zs-camel);}
-  .zs-hero-lead{color:rgba(255,255,255,.62);font-size:15px;line-height:1.62;max-width:460px;margin:0 0 22px;}
+  .zs-hero-lead{color:rgba(255,255,255,.78);font-size:15px;line-height:1.62;max-width:460px;margin:0 0 22px;}
   .zs-hero-btns{display:flex;gap:12px;flex-wrap:wrap;align-items:center;}
   .zs-btn-primary{background:var(--zs-clay);color:#fff;border:none;padding:13px 26px;border-radius:var(--zs-r-sm);font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;text-decoration:none;display:inline-flex;align-items:center;gap:8px;box-shadow:var(--zs-shadow-clay);transition:transform .18s,box-shadow .18s,background .18s;}
   .zs-btn-primary:hover{transform:translateY(-2px);background:var(--zs-clay-deep);box-shadow:0 14px 36px rgba(169,139,118,.40);}
@@ -252,13 +278,9 @@ const pageStyles = `
   .zs-stat-body{display:flex;flex-direction:column;min-width:0;flex:1;}
   .zs-stat-value{font-family:var(--zs-font-display);font-size:22px;font-weight:600;color:var(--zs-dark);line-height:1;letter-spacing:-.01em;}
   .zs-stat-label{font-size:10px;color:var(--zs-muted);font-weight:600;margin-top:5px;text-transform:uppercase;letter-spacing:.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-  .zs-types-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;}
-  .zs-type{background:var(--zs-white);border:1px solid var(--zs-border);border-radius:var(--zs-r-md);padding:1.1rem 1.2rem;display:flex;align-items:center;gap:12px;box-shadow:var(--zs-shadow-sm);transition:transform .18s,border-color .18s,box-shadow .18s;}
-  .zs-type:hover{transform:translateY(-2px);border-color:var(--zs-sage);box-shadow:var(--zs-shadow-md);}
-  .zs-type-icon{width:40px;height:40px;border-radius:11px;background:var(--zs-cream-soft);color:var(--zs-clay-deep);display:flex;align-items:center;justify-content:center;flex-shrink:0;}
-  .zs-type-name{font-size:14px;font-weight:600;color:var(--zs-dark);}
-  .zs-type-sub{font-size:11px;color:var(--zs-muted);margin-top:2px;}
-  .zs-type-lock{margin-left:auto;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--zs-camel);background:var(--zs-camel-soft);padding:3px 8px;border-radius:20px;}
+  .zs-types-list{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:8px;}
+  .zs-types-list li{display:inline-flex;align-items:center;gap:7px;background:var(--zs-white);border:1px solid var(--zs-border);border-radius:20px;padding:8px 13px;font-size:13px;font-weight:600;color:var(--zs-dark);}
+  .zs-types-list svg{color:var(--zs-clay);flex-shrink:0;}
   .zs-steps-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;counter-reset:zs-step;}
   .zs-step{background:var(--zs-white);border:1px solid var(--zs-border);border-radius:var(--zs-r-lg);padding:1.5rem 1.4rem;box-shadow:var(--zs-shadow-sm);position:relative;overflow:hidden;transition:transform .18s,border-color .18s,box-shadow .18s;}
   .zs-step:hover{transform:translateY(-3px);border-color:var(--zs-clay);box-shadow:var(--zs-shadow-md);}
@@ -268,7 +290,9 @@ const pageStyles = `
   .zs-step-desc b{color:var(--zs-dark);font-weight:600;}
   .zs-step-conn{position:absolute;top:1.95rem;right:-9px;color:var(--zs-camel);opacity:.5;}
   .zs-step:last-child .zs-step-conn{display:none;}
-  .zs-nav-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;}
+  .zs-nav-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;}
+  @media(max-width:1240px){.zs-nav-grid{grid-template-columns:repeat(2,minmax(0,1fr));}}
+  @media(max-width:560px){.zs-nav-grid{grid-template-columns:minmax(0,1fr);}}
   .zs-nav-card{background:var(--zs-white);border:1px solid var(--zs-border);border-radius:var(--zs-r-lg);padding:1.75rem;text-decoration:none;display:flex;flex-direction:column;position:relative;overflow:hidden;box-shadow:var(--zs-shadow-sm);transition:transform .2s,border-color .2s,box-shadow .2s;}
   .zs-nav-card::after{content:"";position:absolute;bottom:0;left:0;right:0;height:3px;background:var(--zs-grad);transform:scaleX(0);transition:transform .26s;transform-origin:left;}
   .zs-nav-card:hover{transform:translateY(-4px);border-color:transparent;box-shadow:var(--zs-shadow-md);}
@@ -278,22 +302,22 @@ const pageStyles = `
   .zs-nav-card-icon.clay{background:var(--zs-clay-soft);color:var(--zs-clay-deep);}
   .zs-nav-card-icon.camel{background:var(--zs-camel-soft);color:var(--zs-clay);}
   .zs-nav-card-icon.sage{background:var(--zs-sage-soft);color:var(--zs-sage-deep);}
-  .zs-nav-card-arrow{width:32px;height:32px;border-radius:50%;flex-shrink:0;display:flex;align-items:center;justify-content:center;background:var(--zs-bg);color:var(--zs-camel);font-size:15px;transition:background .18s,color .18s,transform .18s;}
+  .zs-nav-card-arrow{width:32px;height:32px;border-radius:50%;flex-shrink:0;display:flex;align-items:center;justify-content:center;background:var(--zs-bg);color:var(--zs-clay-deep);font-size:15px;transition:background .18s,color .18s,transform .18s;}
   .zs-nav-card:hover .zs-nav-card-arrow{background:var(--zs-clay);color:#fff;transform:translateX(3px);}
   .zs-nav-card-title{font-family:var(--zs-font-display);font-size:19px;font-weight:600;color:var(--zs-dark);margin-bottom:8px;letter-spacing:-.01em;}
   .zs-nav-card-desc{font-size:13px;color:var(--zs-muted);line-height:1.6;margin-bottom:18px;flex:1;}
-  .zs-nav-card-meta{font-size:11px;font-weight:500;color:var(--zs-camel);padding-top:14px;border-top:1px solid var(--zs-border);}
-  .zs-split{display:grid;grid-template-columns:1.45fr 1fr;gap:24px;align-items:start;}
+  .zs-split{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:24px;align-items:start;}
   .zs-panel{background:var(--zs-white);border:1px solid var(--zs-border);border-radius:var(--zs-r-lg);padding:1.6rem;box-shadow:var(--zs-shadow-sm);}
   .zs-recent-item{display:flex;align-items:center;justify-content:space-between;padding:13px 14px;border-radius:var(--zs-r-sm);border:1px solid transparent;transition:background .15s,border-color .15s;}
   .zs-recent-item+.zs-recent-item{margin-top:4px;}
   .zs-recent-item:hover{background:var(--zs-bg);border-color:var(--zs-border);}
-  .zs-recent-left{display:flex;align-items:center;gap:13px;}
+  .zs-recent-left{display:flex;align-items:center;gap:13px;min-width:0;}
+  .zs-recent-left>div:last-child{min-width:0;overflow-wrap:anywhere;}
   .zs-recent-icon{width:40px;height:40px;border-radius:11px;background:var(--zs-sage-soft);color:var(--zs-sage-deep);display:flex;align-items:center;justify-content:center;flex-shrink:0;}
-  .zs-recent-name{font-size:14px;font-weight:600;color:var(--zs-dark);display:flex;align-items:center;gap:7px;}
+  .zs-recent-name{font-size:14px;font-weight:600;color:var(--zs-dark);display:flex;align-items:center;gap:7px;flex-wrap:wrap;}
   .zs-recent-sub{font-size:12px;color:var(--zs-muted);margin-top:3px;}
-  .zs-route{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--zs-muted);}
-  .zs-route b{font-weight:600;color:var(--zs-dark);}
+  .zs-route{font-weight:400;color:var(--zs-muted);font-size:13px;overflow-wrap:anywhere;}
+  .zs-route b{color:var(--zs-dark);font-weight:600;}
   .zs-badge-done{background:var(--zs-sage-soft);color:var(--zs-sage-deep);font-size:11px;font-weight:600;padding:4px 11px;border-radius:20px;display:inline-flex;align-items:center;gap:6px;}
   .zs-badge-done::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--zs-sage-deep);}
   .zs-badge-run{background:var(--zs-cream-tint);color:var(--zs-clay-deep);font-size:11px;font-weight:600;padding:4px 11px;border-radius:20px;display:inline-flex;align-items:center;gap:6px;}
@@ -309,17 +333,17 @@ const pageStyles = `
   .zs-plan-inner{position:relative;z-index:1;}
   .zs-plan-eyebrow{font-size:11px;font-weight:700;color:var(--zs-camel);text-transform:uppercase;letter-spacing:1.4px;margin-bottom:10px;}
   .zs-plan-name{font-family:var(--zs-font-display);font-size:27px;font-weight:600;color:#fff;margin-bottom:7px;letter-spacing:-.01em;}
-  .zs-plan-desc{font-size:13px;color:rgba(255,255,255,.55);line-height:1.55;margin-bottom:22px;}
+  .zs-plan-desc{font-size:13px;color:rgba(255,255,255,.75);line-height:1.55;margin-bottom:22px;}
   .zs-plan-meters{display:flex;flex-direction:column;gap:16px;margin-bottom:24px;}
   .zs-plan-meter-row{display:flex;align-items:center;justify-content:space-between;margin-bottom:7px;}
-  .zs-plan-meter-label{font-size:12px;color:rgba(255,255,255,.5);}
+  .zs-plan-meter-label{font-size:12px;color:rgba(255,255,255,.75);}
   .zs-plan-meter-value{font-size:12px;font-weight:600;color:#fff;}
   .zs-plan-meter-bar{height:5px;border-radius:20px;background:rgba(255,255,255,.1);overflow:hidden;}
   .zs-plan-meter-fill{height:100%;border-radius:20px;background:var(--zs-grad);}
   .zs-plan-upgrade-btn{width:100%;box-sizing:border-box;background:var(--zs-clay);color:#fff;border:none;padding:13px;border-radius:var(--zs-r-sm);font-size:14px;font-weight:700;cursor:pointer;font-family:inherit;transition:transform .18s,box-shadow .18s,background .18s;box-shadow:var(--zs-shadow-clay);text-align:center;text-decoration:none;display:block;}
   .zs-plan-upgrade-btn:hover{transform:translateY(-2px);background:var(--zs-clay-deep);box-shadow:0 14px 36px rgba(169,139,118,.4);}
-  .zs-plan-upgrade-note{font-size:11px;color:rgba(255,255,255,.35);text-align:center;margin-top:10px;}
-  .zs-resources-grid{display:grid;grid-template-columns:1.7fr 1fr 1fr;gap:16px;}
+  .zs-plan-upgrade-note{font-size:12px;color:rgba(255,255,255,.72);text-align:center;margin-top:10px;}
+  .zs-resources-grid{display:grid;grid-template-columns:1.7fr 1fr;gap:16px;}
   .zs-video-card{background:var(--zs-dark);border-radius:var(--zs-r-lg);min-height:220px;position:relative;overflow:hidden;display:flex;flex-direction:column;justify-content:flex-end;cursor:pointer;box-shadow:var(--zs-shadow-sm);transition:transform .2s,box-shadow .2s;text-decoration:none;}
   .zs-video-card:hover{transform:translateY(-3px);box-shadow:var(--zs-shadow-md);}
   .zs-video-card::before{content:"";position:absolute;inset:0;background:radial-gradient(circle at 50% 38%,rgba(169,139,118,.36) 0%,transparent 58%);}
@@ -328,21 +352,21 @@ const pageStyles = `
   .zs-video-info{position:relative;z-index:1;padding:1.4rem 1.6rem;}
   .zs-video-tag{display:inline-block;font-size:10px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:var(--zs-camel);margin-bottom:8px;}
   .zs-video-title{font-family:var(--zs-font-display);font-size:18px;font-weight:600;color:#fff;margin-bottom:5px;}
-  .zs-video-sub{font-size:12px;color:rgba(255,255,255,.5);}
+  .zs-video-sub{font-size:12px;color:rgba(255,255,255,.75);}
   .zs-link-card{background:var(--zs-white);border:1px solid var(--zs-border);border-radius:var(--zs-r-lg);padding:1.4rem;box-shadow:var(--zs-shadow-sm);}
   .zs-link-card-title{font-size:13px;font-weight:700;color:var(--zs-dark);margin-bottom:14px;display:flex;align-items:center;gap:8px;}
   .zs-res-link{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:var(--zs-r-sm);font-size:13px;color:var(--zs-dark);font-weight:500;text-decoration:none;transition:all .15s;cursor:pointer;}
   .zs-res-link+.zs-res-link{margin-top:2px;}
   .zs-res-link:hover{background:var(--zs-clay-soft);color:var(--zs-clay-deep);padding-left:16px;}
-  .zs-res-link span:last-child{color:var(--zs-camel);}
+  .zs-res-link span:last-child{color:var(--zs-clay-deep);}
   .zs-res-link:hover span:last-child{color:var(--zs-clay-deep);}
   .zs-empty{padding:2.75rem 1.5rem;text-align:center;border:1px dashed var(--zs-border);border-radius:var(--zs-r-md);}
   .zs-empty-icon{color:var(--zs-camel);margin-bottom:12px;display:flex;justify-content:center;}
   .zs-empty-title{font-family:var(--zs-font-display);font-size:17px;font-weight:600;color:var(--zs-dark);margin-bottom:6px;}
   .zs-empty-sub{font-size:13px;color:var(--zs-muted);}
-  @media(max-width:1100px){.zs-stats-grid{grid-template-columns:repeat(2,1fr);}.zs-types-grid{grid-template-columns:repeat(2,1fr);}.zs-steps-grid{grid-template-columns:repeat(2,1fr);}.zs-steps-grid .zs-step-conn{display:none;}.zs-nav-grid{grid-template-columns:1fr;}.zs-resources-grid{grid-template-columns:1fr;}}
-  @media(max-width:720px){.zs-split{grid-template-columns:1fr;}}
-  @media(max-width:600px){.zs-hero{padding:1.8rem 1.35rem;min-height:0;}.zs-hero-wave{width:120%;opacity:.45;}.zs-hero h1{font-size:32px;}.zs-stats-grid{grid-template-columns:1fr;}.zs-types-grid{grid-template-columns:1fr;}.zs-steps-grid{grid-template-columns:1fr;}}
+  @media(max-width:1100px){.zs-stats-grid{grid-template-columns:repeat(2,1fr);}.zs-steps-grid{grid-template-columns:repeat(2,1fr);}.zs-steps-grid .zs-step-conn{display:none;}.zs-resources-grid{grid-template-columns:1fr;}}
+  @media(max-width:1000px){.zs-split{grid-template-columns:minmax(0,1fr);}}
+  @media(max-width:600px){.zs-hero{padding:1.8rem 1.35rem;min-height:0;}.zs-hero-wave{width:120%;opacity:.45;}.zs-hero h1{font-size:32px;}.zs-stats-grid{grid-template-columns:1fr;}.zs-steps-grid{grid-template-columns:1fr;}}
 
   /* More Apps Recommendation section */
   .more-apps{background:var(--zs-white);border:1px solid var(--zs-border);border-radius:18px;padding:1.4rem 1.6rem 1.5rem;box-shadow:var(--zs-shadow-sm);position:relative;overflow:hidden;}
@@ -389,12 +413,14 @@ const pageStyles = `
   .zs-fb-banner-close{position:absolute;top:12px;right:12px;z-index:2;width:28px;height:28px;border-radius:8px;border:none;background:transparent;color:var(--zs-muted);cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background .15s,color .15s;}
   .zs-fb-banner-close:hover{background:var(--zs-bg);color:var(--zs-dark);}
   .zs-fb-banner::before{content:"";position:absolute;top:0;right:0;width:340px;height:100%;background:radial-gradient(circle at 100% 0%,rgba(226,158,73,.10) 0%,transparent 62%);pointer-events:none;}
-  .zs-fb-icon{width:58px;height:58px;border-radius:16px;flex-shrink:0;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(150deg,var(--zs-camel),var(--zs-clay-deep));box-shadow:0 8px 22px rgba(169,139,118,.32);}
   .zs-fb-copy{flex:1;min-width:0;position:relative;z-index:1;}
-  .zs-fb-eyebrow{font-size:11px;font-weight:700;letter-spacing:1.6px;text-transform:uppercase;color:var(--zs-clay);margin-bottom:5px;}
   .zs-fb-title{font-family:var(--zs-font-display);font-size:20px;font-weight:600;color:var(--zs-dark);letter-spacing:-.01em;margin:0 0 4px;}
   .zs-fb-sub{font-size:13px;color:var(--zs-muted);line-height:1.55;margin:0;max-width:560px;}
   .zs-fb-cta{flex-shrink:0;position:relative;z-index:1;background:var(--zs-clay);color:#fff;border:none;padding:12px 22px;border-radius:var(--zs-r-sm);font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:8px;box-shadow:var(--zs-shadow-clay);transition:transform .18s,box-shadow .18s,background .18s;}
+  .zs-help-btns{display:flex;gap:8px;flex-wrap:wrap;position:relative;z-index:1;}
+  .zs-help-btns .zs-fb-cta{text-decoration:none;font-size:13.5px;padding:11px 18px;}
+  .zs-help-btns .zs-fb-cta.quiet{background:var(--zs-white);color:var(--zs-clay-deep);border:1px solid var(--zs-border);box-shadow:none;}
+  .zs-help-btns .zs-fb-cta.quiet:hover{background:var(--zs-clay-soft);transform:none;}
   .zs-fb-cta:hover{transform:translateY(-2px);background:var(--zs-clay-deep);box-shadow:0 14px 36px rgba(169,139,118,.40);}
   @media(max-width:640px){.zs-fb-banner{flex-direction:column;align-items:flex-start;text-align:left;}.zs-fb-cta{width:100%;justify-content:center;}}
 
@@ -408,7 +434,7 @@ const pageStyles = `
   .zs-fb-modal-title{font-family:var(--zs-font-display);font-size:21px;font-weight:600;color:var(--zs-dark);letter-spacing:-.01em;margin:0 0 6px;padding-right:28px;}
   .zs-fb-modal-sub{font-size:13.5px;color:var(--zs-muted);line-height:1.55;margin:0 0 20px;}
   .zs-stars{display:flex;gap:8px;justify-content:center;margin:6px 0 18px;}
-  .zs-star-btn{background:none;border:none;cursor:pointer;padding:4px;line-height:0;color:var(--zs-border);transition:transform .12s,color .12s;}
+  .zs-star-btn{background:none;border:none;cursor:pointer;padding:4px;line-height:0;color:#8d8172;transition:transform .12s,color .12s;}
   .zs-star-btn:hover{transform:scale(1.14);}
   .zs-star-btn.on{color:#e29e49;}
   .zs-fb-textarea{width:100%;box-sizing:border-box;min-height:120px;resize:vertical;border:1.5px solid var(--zs-border);border-radius:var(--zs-r-md);padding:13px 15px;font-family:inherit;font-size:14px;color:var(--zs-dark);background:var(--zs-bg);transition:border-color .15s,box-shadow .15s;margin-bottom:16px;}
@@ -420,7 +446,6 @@ const pageStyles = `
   .zs-fb-btn.primary:disabled{opacity:.55;cursor:not-allowed;transform:none;box-shadow:none;}
   .zs-fb-btn.ghost{background:transparent;color:var(--zs-muted);border:1px solid var(--zs-border);}
   .zs-fb-btn.ghost:hover{border-color:var(--zs-camel);color:var(--zs-dark);}
-  .zs-fb-celebrate{width:64px;height:64px;border-radius:50%;margin:0 auto 16px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(150deg,var(--zs-camel),var(--zs-clay-deep));box-shadow:0 10px 28px rgba(169,139,118,.35);}
   .zs-fb-center{text-align:center;}
   .zs-fb-thanks-ico{width:56px;height:56px;border-radius:50%;margin:0 auto 14px;display:flex;align-items:center;justify-content:center;color:var(--zs-sage-deep);background:var(--zs-sage-soft);}
 `;
@@ -502,37 +527,28 @@ function StarRow({ value, hover, onPick, onHover, interactive }) {
   );
 }
 
-// ─── "Enjoying ZS Store Sync & Backup? Leave a review" card ────────────────────────────
-// The loader asks for it only after the first completed migration or sync run;
-// once dismissed or used it stays hidden.
-const REVIEW_CARD_KEY = "zsReviewCardDismissed";
+// ─── "Leave a review" card ───────────────────────────────────────────────────
+// The loader (lib/review-ask.js reviewCardDue) decides whether it is due: the
+// newest run finished without a problem and this store was never asked before.
 function ReviewCard() {
   const t = useT();
-  const [show, setShow] = useState(false);
-  useEffect(() => {
-    try {
-      if (localStorage.getItem(REVIEW_CARD_KEY)) return;
-    } catch {
-      // storage blocked: still show it; dismissing then lasts this visit
-    }
-    setShow(true);
-  }, []);
-  const hide = () => {
-    try { localStorage.setItem(REVIEW_CARD_KEY, "1"); } catch { /* this visit only */ }
+  const fetcher = useFetcher();
+  const [show, setShow] = useState(true);
+  const hide = (how) => {
     setShow(false);
+    fetcher.submit({ intent: "reviewCard", how }, { method: "post" });
   };
   if (!show) return null;
   return (
-    <div className="zs-reveal zs-d7">
+    <div className="zs-reveal zs-d3">
       <div className="zs-fb-banner">
-        <button className="zs-fb-banner-close" type="button" onClick={hide} aria-label={t("Dismiss")}>
+        <button className="zs-fb-banner-close" type="button" onClick={() => hide("closed")} aria-label={t("Dismiss")}>
           <X size={16} />
         </button>
-        <div className="zs-fb-icon"><Star size={28} /></div>
         <div className="zs-fb-copy">
-          <h2 className="zs-fb-title">{t("Enjoying ZS Store Sync & Backup? Leave a review")}</h2>
+          <h2 className="zs-fb-title">{t("How was your last copy?")}</h2>
           <p className="zs-fb-sub">
-            {t("A short review on the Shopify App Store helps other merchants find the app.")}
+            {t("If you have a minute, you can tell other merchants about it in a review on the Shopify App Store.")}
           </p>
         </div>
         <a
@@ -541,9 +557,9 @@ function ReviewCard() {
           href={APP_STORE_REVIEW_URL}
           target="_blank"
           rel="noopener noreferrer"
-          onClick={hide}
+          onClick={() => hide("opened")}
         >
-          <Star size={16} /> {t("Leave a review")}
+          {t("Write a review")}
         </a>
       </div>
     </div>
@@ -551,15 +567,13 @@ function ReviewCard() {
 }
 
 // ─── Feedback rating modal ────────────────────────────────────────────────────
-// Flow: pick stars → 1-3 asks for a written note that we email to the team;
-// 4-5 invites the merchant to leave a public App Store review. Every rating can
-// reach the App Store: the private note is an extra option, never a gate in
-// front of the public review (Shopify's review-gating rule).
+// Private feedback to the team. Every rating gets the same form and the same
+// thank-you; it never leads to, or stands in front of, a public review.
 // eslint-disable-next-line react/prop-types
 function FeedbackModal({ onClose }) {
   const t = useT();
   const fetcher = useFetcher();
-  const [step, setStep] = useState("rate"); // rate | write | rock | thanks
+  const [step, setStep] = useState("write"); // write | thanks
   const [rating, setRating] = useState(0);
   const [hover, setHover] = useState(0);
   const [message, setMessage] = useState("");
@@ -595,21 +609,11 @@ function FeedbackModal({ onClose }) {
     };
   }, []);
 
-  const pickRating = (n) => {
-    setRating(n);
-    setStep(n <= 3 ? "write" : "rock");
-  };
-
   const sendWritten = () => {
     fetcher.submit(
       { intent: "feedback", rating: String(rating), message },
       { method: "post" },
     );
-  };
-
-  const shareOnAppStore = () => {
-    window.open(APP_STORE_REVIEW_URL, "_blank", "noopener,noreferrer");
-    onClose();
   };
 
   return (
@@ -629,29 +633,13 @@ function FeedbackModal({ onClose }) {
           <X size={18} />
         </button>
 
-        {step === "rate" && (
-          <>
-            <h3 className="zs-fb-modal-title">{t("What do you think of ZS Store Sync & Backup?")}</h3>
-            <p className="zs-fb-modal-sub">
-              {t("Your feedback helps us keep improving. It only takes a moment.")}
-            </p>
-            <StarRow
-              value={rating}
-              hover={hover}
-              onPick={pickRating}
-              onHover={setHover}
-              interactive
-            />
-          </>
-        )}
-
         {step === "write" && (
           <>
-            <h3 className="zs-fb-modal-title">{t("Help us do better")}</h3>
+            <h3 className="zs-fb-modal-title">{t("Send feedback to our team")}</h3>
             <p className="zs-fb-modal-sub">
-              {t("We'd like to fix this. Tell us what went wrong or what you were expecting — we read every message.")}
+              {t("Tell us what works and what doesn't. Only our team reads it.")}
             </p>
-            <StarRow value={rating} interactive={false} />
+            <StarRow value={rating} hover={hover} onPick={setRating} onHover={setHover} interactive />
             <textarea
               className="zs-fb-textarea"
               placeholder={t("Write your feedback…")}
@@ -673,40 +661,13 @@ function FeedbackModal({ onClose }) {
               <button
                 className="zs-fb-btn primary"
                 onClick={sendWritten}
-                disabled={submitting || message.trim().length === 0}
+                disabled={submitting || !rating || message.trim().length === 0}
                 type="button"
               >
                 {submitting ? t("Sending…") : t("Send feedback")}
               </button>
             </div>
-            <p className="zs-fb-modal-sub" style={{ margin: "12px 0 0", textAlign: "center" }}>
-              <a href={APP_STORE_REVIEW_URL} target="_blank" rel="noopener noreferrer" style={{ color: "inherit", textDecoration: "underline" }}>
-                {t("Or leave a review on the Shopify App Store")}
-              </a>
-            </p>
           </>
-        )}
-
-        {step === "rock" && (
-          <div className="zs-fb-center">
-            <div className="zs-fb-celebrate">
-              <PartyPopper size={30} />
-            </div>
-            <h3 className="zs-fb-modal-title" style={{ paddingRight: 0 }}>
-              {t("You rock! 🎉")}
-            </h3>
-            <p className="zs-fb-modal-sub">
-              {t("It's awesome to see you succeed with ZS Store Sync & Backup. Just one click to share a quick review on the Shopify App Store — a small click for you, a big leap for us.")}
-            </p>
-            <div className="zs-fb-actions" style={{ justifyContent: "center" }}>
-              <button className="zs-fb-btn ghost" onClick={onClose} type="button">
-                {t("Maybe later")}
-              </button>
-              <button className="zs-fb-btn primary" onClick={shareOnAppStore} type="button">
-                {t("Yes, share on App Store")}
-              </button>
-            </div>
-          </div>
         )}
 
         {step === "thanks" && (
@@ -784,8 +745,6 @@ export default function Index() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reviewPrompt]);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
-  // Session-only dismissal — the banner returns on the next page load.
-  const [feedbackDismissed, setFeedbackDismissed] = useState(false);
 
   const sliderRef = useRef(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
@@ -843,33 +802,45 @@ export default function Index() {
     { icon: <ShieldCheck size={18} />, cls: "cream", label: t("Last Run"), value: fmtDate(stats.lastRun) },
   ];
 
+  // Everything a run can copy, the same list as New Migration.
   const dataTypes = [
-    { icon: <Package size={18} />, name: t("Products"), sub: t("Variants & images") },
-    { icon: <Layers size={18} />, name: t("Collections"), sub: t("Smart & manual") },
-    { icon: <FileText size={18} />, name: t("Pages"), sub: t("Content pages") },
-    { icon: <Percent size={18} />, name: t("Discounts"), sub: t("Codes & automatic") },
-    { icon: <Image size={18} />, name: t("Files"), sub: t("Media library") },
-    { icon: <Menu size={18} />, name: t("Menus"), sub: t("Navigation") },
-    { icon: <Shuffle size={18} />, name: t("Redirects"), sub: t("URL redirects") },
-    { icon: <Boxes size={18} />, name: t("Metaobjects"), sub: t("Definitions & entries") },
-    { icon: <Newspaper size={18} />, name: t("Blog Posts"), sub: t("Blogs & articles") },
-    { icon: <Tag size={18} />, name: t("Metafields"), sub: t("On products & more") },
-    { icon: <ShoppingCart size={18} />, name: t("Orders"), sub: t("Incl. drafts · Protected data") },
-    { icon: <Users size={18} />, name: t("Customers"), sub: t("Protected data") },
+    { id: "products", icon: <Package size={15} /> },
+    { id: "collections", icon: <Layers size={15} /> },
+    { id: "inventory", icon: <Warehouse size={15} /> },
+    { id: "metafields", icon: <Tag size={15} /> },
+    { id: "metaobjects", icon: <Boxes size={15} /> },
+    { id: "files", icon: <Image size={15} /> },
+    { id: "translations", icon: <Languages size={15} /> },
+    { id: "pages", icon: <FileText size={15} /> },
+    { id: "blogPosts", icon: <Newspaper size={15} /> },
+    { id: "menus", icon: <Menu size={15} /> },
+    { id: "redirects", icon: <Shuffle size={15} /> },
+    { id: "policies", icon: <ScrollText size={15} /> },
+    { id: "customers", icon: <Users size={15} /> },
+    { id: "orders", icon: <ShoppingCart size={15} /> },
+    { id: "giftCards", icon: <Gift size={15} /> },
+    { id: "discounts", icon: <Percent size={15} /> },
+    { id: "locations", icon: <MapPin size={15} /> },
+    { id: "shipping", icon: <Truck size={15} /> },
+    { id: "markets", icon: <Globe size={15} /> },
+    { id: "b2b", icon: <Building2 size={15} /> },
+    { id: "sellingPlans", icon: <Repeat size={15} /> },
   ];
 
   const featureCards = [
-    { icon: <ArrowLeftRight size={26} />, cls: "clay", title: t("New Migration"), desc: t("Connect a source store and copy products, collections, pages, files & metafields into this store — duplicates skipped automatically."), href: "/app/migrate", meta: t("Store → Store · Every run logged in History") },
-    { icon: <Zap size={26} />, cls: "camel", title: t("Sync Changes"), desc: t("Already migrated before? Run it again: new items are added and existing ones are updated to match the source, without starting over."), href: "/app/sync", meta: t("Smart delta · Matches by SKU & handle") },
-    { icon: <PlayCircle size={26} />, cls: "sage", title: t("Preview & Compare"), desc: t("See exactly what will transfer before you run it. Compare source vs target counts at a glance."), href: "/app/preview", meta: t("Dry run · Zero changes to your store") },
+    { icon: <ArrowLeftRight size={26} />, cls: "clay", title: t("New Migration"), desc: t("Connect a source store and copy products, collections, pages, files & metafields into this store — duplicates skipped automatically."), href: "/app/migrate" },
+    { icon: <Zap size={26} />, cls: "camel", title: t("Sync Changes"), desc: t("Already migrated before? Run it again: new items are added and existing ones are updated to match the source, without starting over."), href: "/app/sync" },
+    { icon: <PlayCircle size={26} />, cls: "sage", title: t("Preview & Compare"), desc: t("See exactly what will transfer before you run it. Compare source vs target counts at a glance."), href: "/app/preview" },
+    { icon: <ShieldCheck size={26} />, cls: "clay", title: t("Backups"), desc: t("Saved versions of this store's products. Bring back a deleted product or undo a bad edit."), href: "/app/backups" },
   ];
 
   const steps = [
     { title: t("Get the connection code"), desc: t("On the {source} store, open ZS Store Sync & Backup → {page} → “Copy FROM this store” and copy its code.", { source: <b>{t("source")}</b>, page: <b>{t("Get Started")}</b> }) },
     { title: t("Connect the source"), desc: t("On the store you copy into, open {page} → “Copy INTO this store”, enter the source store's address and paste its code.", { page: <b>{t("Get Started")}</b> }) },
     { title: t("Pick what to move"), desc: t("Choose the data types — products, collections, pages, files & more. {preview} counts before you run.", { preview: <b>{t("Preview")}</b> }) },
-    { title: t("Run & sync later"), desc: t("Run it — duplicates are skipped. Come back anytime and use {sync} to pull only what's new.", { sync: <b>{t("Sync Changes")}</b> }) },
+    { title: t("Run & sync later"), desc: t("Run it — duplicates are skipped. Come back any time and use {sync} to bring over what changed.", { sync: <b>{t("Sync Changes")}</b> }) },
   ];
+  const hasRuns = stats.totalJobs > 0;
 
   const planMeters = [
     plan.topType
@@ -933,6 +904,11 @@ export default function Index() {
                 </div>
                 <RouterLink to="/app/start?role=from" className="zs-btn-primary">{t("This store has the data")} <span>→</span></RouterLink>
                 <RouterLink to="/app/start?role=to" className="zs-btn-primary">{t("This store receives the data")} <span>→</span></RouterLink>
+                <p className="zs-setup-alt">
+                  {t("Only want backups of this store's products? You don't need a second store. {link}", {
+                    link: <RouterLink to="/app/backups">{t("Open Backups")}</RouterLink>,
+                  })}
+                </p>
                 <div className="zs-setup-help">
                   {setupHelpDone ? (
                     <p role="status">{t("Thanks! We'll email you within a few hours. We'll send a collaborator access request from Zilancer LLC — just approve it, no password needed.")}</p>
@@ -965,202 +941,125 @@ export default function Index() {
               </div>
             )}
 
-            {/* Next to the free setup help: a full one-time migration done by
-                the team, quoted by the owner and paid through Shopify. */}
-            <div className="zs-reveal zs-d2"><MigrationQuoteCard /></div>
-
-            <div className="zs-reveal zs-d2">
-              <div className="zs-sec-head"><div><div className="zs-sec-eyebrow">{t("How It Works")}</div><h2 className="zs-sec-title">{t("Migrate in 4 Steps")}</h2></div></div>
-              <div className="zs-steps-grid">
-                {steps.map((s, i) => (
-                  <div key={i} className="zs-step">
-                    <span className="zs-step-conn">→</span>
-                    <div className="zs-step-num">{i + 1}</div>
-                    <div className="zs-step-title">{s.title}</div>
-                    <div className="zs-step-desc">{s.desc}</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="zs-reveal zs-d3">
-              <div className="zs-sec-head"><div><div className="zs-sec-eyebrow">{t("Overview")}</div><h2 className="zs-sec-title">{t("Migration Activity")}</h2></div></div>
-              <div className="zs-stats-grid">
-                {statCards.map(({ icon, cls, label, value }) => (
-                  <div key={label} className="zs-stat">
-                    <div className={`zs-stat-icon ${cls}`}>{icon}</div>
-                    <div className="zs-stat-body"><div className="zs-stat-value">{value}</div><div className="zs-stat-label">{label}</div></div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="zs-reveal zs-d4">
-              <div className="zs-sec-head">
-                <div><div className="zs-sec-eyebrow">{t("Supported Data")}</div><h2 className="zs-sec-title">{t("What StoreSync Moves")}</h2></div>
-                <RouterLink to="/app/plan" className="zs-sec-link">{t("See plans")} →</RouterLink>
-              </div>
-              <div className="zs-types-grid">
-                {dataTypes.map(({ icon, name, sub }) => (
-                  <div key={name} className="zs-type">
-                    <div className="zs-type-icon">{icon}</div>
-                    <div><div className="zs-type-name">{name}</div><div className="zs-type-sub">{sub}</div></div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="zs-reveal zs-d5">
-              <div className="zs-sec-head"><div><div className="zs-sec-eyebrow">{t("Get Started")}</div><h2 className="zs-sec-title">{t("Run a Transfer")}</h2></div></div>
-              <div className="zs-nav-grid">
-                {featureCards.map(({ icon, cls, title, desc, href, meta }) => (
-                  <RouterLink key={href} to={href} className="zs-nav-card">
-                    <div className="zs-nav-card-top"><div className={`zs-nav-card-icon ${cls}`}>{icon}</div><span className="zs-nav-card-arrow">→</span></div>
-                    <div className="zs-nav-card-title">{title}</div>
-                    <div className="zs-nav-card-desc">{desc}</div>
-                    <div className="zs-nav-card-meta">{meta}</div>
-                  </RouterLink>
-                ))}
-              </div>
-            </div>
-
-            <div className="zs-split zs-reveal zs-d5">
-              <div className="zs-panel">
-                <div className="zs-sec-head">
-                  <div><div className="zs-sec-eyebrow">{t("Activity")}</div><h2 className="zs-sec-title">{t("Recent Migrations")}</h2></div>
-                  <RouterLink to="/app/history" className="zs-sec-link">{t("View all")} →</RouterLink>
-                </div>
-                {jobs.length === 0 ? (
-                  <div className="zs-empty">
-                    <div className="zs-empty-icon"><ArrowLeftRight size={34} /></div>
-                    <div className="zs-empty-title">{t("No migrations yet")}</div>
-                    <div className="zs-empty-sub">{t("Start your first transfer using the options above.")}</div>
-                  </div>
-                ) : (
-                  jobs.slice(0, 5).map((j) => (
-                    <div key={j.id} className="zs-recent-item">
-                      <div className="zs-recent-left">
-                        <div className="zs-recent-icon">{typeIcon(j.type)}</div>
-                        <div>
-                          <div className="zs-recent-name">{t(TYPE_LABEL[j.type] || j.type)}<span className="zs-route">· <b>{j.source}</b> → <b>{j.target}</b></span></div>
-                          <div className="zs-recent-sub">{j.summary}</div>
-                        </div>
-                      </div>
-                      <span className={RECENT_BADGE[j.status]?.cls || "zs-badge-run"}>
-                        {t(RECENT_BADGE[j.status]?.label || j.status)}
-                      </span>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              <div className="zs-plan-card">
-                <div className="zs-plan-inner">
-                  <div className="zs-plan-eyebrow">{t("Current Plan")}</div>
-                  <div className="zs-plan-name">{t(plan.name)}</div>
-                  <div className="zs-plan-desc">{t("Monthly item quota per data type. Upgrade for higher limits and automatic scheduled syncs. Cancel anytime.")}</div>
-                  <div className="zs-plan-meters">
-                    {planMeters.map(({ label, value, pct }) => (
-                      <div key={label}>
-                        <div className="zs-plan-meter-row"><span className="zs-plan-meter-label">{label}</span><span className="zs-plan-meter-value">{value}</span></div>
-                        <div className="zs-plan-meter-bar"><div className="zs-plan-meter-fill" style={{ width: `${pct}%` }} /></div>
+            {/* A store that has run something sees its runs first; a new one sees
+                how it works. */}
+            {hasRuns ? (
+              <>
+                <div className="zs-reveal zs-d3">
+                  <div className="zs-sec-head"><div><div className="zs-sec-eyebrow">{t("Overview")}</div><h2 className="zs-sec-title">{t("Migration Activity")}</h2></div></div>
+                  <div className="zs-stats-grid">
+                    {statCards.map(({ icon, cls, label, value }) => (
+                      <div key={label} className="zs-stat">
+                        <div className={`zs-stat-icon ${cls}`}>{icon}</div>
+                        <div className="zs-stat-body"><div className="zs-stat-value">{value}</div><div className="zs-stat-label">{label}</div></div>
                       </div>
                     ))}
                   </div>
-                  <RouterLink to="/app/plan" className="zs-plan-upgrade-btn">{upgradeCta}</RouterLink>
-                  <div className="zs-plan-upgrade-note">{t("Cancel anytime · No commitment")}</div>
                 </div>
-              </div>
-            </div>
-
-            <div className="zs-reveal zs-d6">
-              <div className="zs-sec-head"><div><div className="zs-sec-eyebrow">{t("Learn")}</div><h2 className="zs-sec-title">{t("Resources & Support")}</h2></div></div>
-              <div className="zs-resources-grid">
-                <a href="https://zs-storesync.zilancer.com/tutorials" target="_blank" rel="noreferrer" className="zs-video-card">
-                  <div className="zs-video-play"><PlayCircle size={26} /></div>
-                  <div className="zs-video-info">
-                    <span className="zs-video-tag">{t("Quick Start")}</span>
-                    <div className="zs-video-title">{t("Your First Store-to-Store Migration")}</div>
-                    <div className="zs-video-sub">{t("5 min · Connect, preview, and run a full transfer")}</div>
-                  </div>
-                </a>
-                <div className="zs-link-card">
-                  <div className="zs-link-card-title"><BookOpen size={14} /> {t("Documentation")}</div>
-                  {[
-                    { icon:<HelpCircle size={13}/>, label:t("Setup Guide"), href:"https://zs-storesync.zilancer.com/documentation" },
-                    { icon:<HelpCircle size={13}/>, label:t("How Sync Works"), href:"https://zs-storesync.zilancer.com/documentation" },
-                    { icon:<HelpCircle size={13}/>, label:t("FAQ"), href:"https://zs-storesync.zilancer.com/faq" },
-                  ].map(({ icon, label, href }) => (
-                    <a key={label} href={href} target="_blank" rel="noreferrer" className="zs-res-link">
-                      <span style={{display:"inline-flex",alignItems:"center",gap:"6px"}}>{icon} {label}</span><span>→</span>
-                    </a>
-                  ))}
-                </div>
-                <div className="zs-link-card">
-                  <div className="zs-link-card-title"><Mail size={14} /> {t("Support & Updates")}</div>
-                  {[
-                    { icon:<Mail size={13}/>, label:t("Email Support"), href:"mailto:contact@zilancer.com", mail:true },
-                    { icon:<Rocket size={13}/>, label:t("Changelog"), href:"https://zs-storesync.zilancer.com/changelog" },
-                  ].map(({ icon, label, href, mail }) =>
-                    mail ? (
-                      <a key={label} href={href} className="zs-res-link" target="_top">
-                        <span style={{display:"inline-flex",alignItems:"center",gap:"6px"}}>{icon} {label}</span><span>→</span>
-                      </a>
+                <div className="zs-split zs-reveal zs-d2">
+                  <div className="zs-panel">
+                    <div className="zs-sec-head">
+                      <div><div className="zs-sec-eyebrow">{t("Activity")}</div><h2 className="zs-sec-title">{t("Recent Migrations")}</h2></div>
+                      <RouterLink to="/app/history" className="zs-sec-link">{t("View all")} →</RouterLink>
+                    </div>
+                    {jobs.length === 0 ? (
+                      <div className="zs-empty">
+                        <div className="zs-empty-icon"><ArrowLeftRight size={34} /></div>
+                        <div className="zs-empty-title">{t("No migrations yet")}</div>
+                        <div className="zs-empty-sub">{t("Start your first transfer using the options above.")}</div>
+                      </div>
                     ) : (
-                      <a key={label} href={href} target="_blank" rel="noreferrer" className="zs-res-link">
-                        <span style={{display:"inline-flex",alignItems:"center",gap:"6px"}}>{icon} {label}</span><span>→</span>
-                      </a>
-                    )
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {reviewAsk && <ReviewCard />}
-
-            {!feedbackDismissed && (
-              <div className="zs-reveal zs-d7">
-                <div className="zs-fb-banner">
-                  <button
-                    className="zs-fb-banner-close"
-                    type="button"
-                    onClick={() => setFeedbackDismissed(true)}
-                    aria-label={t("Dismiss feedback")}
-                  >
-                    <X size={16} />
-                  </button>
-                  <div className="zs-fb-icon"><MessageSquareHeart size={28} /></div>
-                  <div className="zs-fb-copy">
-                    <div className="zs-fb-eyebrow">{t("Your opinion matters")}</div>
-                    <h2 className="zs-fb-title">{t("Enjoying ZS Store Sync & Backup?")}</h2>
-                    <p className="zs-fb-sub">
-                      {t("We value your opinion — it helps us evaluate our performance and make sure we're meeting your expectations. Share a quick rating and let us know how we're doing.")}
-                    </p>
+                      jobs.slice(0, 5).map((j) => (
+                        <div key={j.id} className="zs-recent-item">
+                          <div className="zs-recent-left">
+                            <div className="zs-recent-icon">{typeIcon(j.type)}</div>
+                            <div>
+                              <div className="zs-recent-name">{t(TYPE_LABEL[j.type] || j.type)}<span className="zs-route">· <b>{j.source}</b> → <b>{j.target}</b></span></div>
+                              <div className="zs-recent-sub">{j.summary || t("{n} items", { n: j.items })}</div>
+                            </div>
+                          </div>
+                          <span className={RECENT_BADGE[j.status]?.cls || "zs-badge-run"}>
+                            {t(RECENT_BADGE[j.status]?.label || j.status)}
+                          </span>
+                        </div>
+                      ))
+                    )}
                   </div>
-                  <button
-                    className="zs-fb-cta"
-                    type="button"
-                    onClick={() => setFeedbackOpen(true)}
-                  >
-                    <Star size={16} /> {t("Give feedback")}
-                  </button>
+
+                  <div className="zs-plan-card">
+                    <div className="zs-plan-inner">
+                      <div className="zs-plan-eyebrow">{t("Current Plan")}</div>
+                      <div className="zs-plan-name">{t(plan.name)}</div>
+                      <div className="zs-plan-desc">{t("Monthly item quota per data type. Upgrade for higher limits and automatic scheduled syncs. Cancel anytime.")}</div>
+                      <div className="zs-plan-meters">
+                        {planMeters.map(({ label, value, pct }) => (
+                          <div key={label}>
+                            <div className="zs-plan-meter-row"><span className="zs-plan-meter-label">{label}</span><span className="zs-plan-meter-value">{value}</span></div>
+                            <div className="zs-plan-meter-bar"><div className="zs-plan-meter-fill" style={{ width: `${pct}%` }} /></div>
+                          </div>
+                        ))}
+                      </div>
+                      <RouterLink to="/app/plan" className="zs-plan-upgrade-btn">{upgradeCta}</RouterLink>
+                      <div className="zs-plan-upgrade-note">{t("Cancel anytime · No commitment")}</div>
+                    </div>
+                  </div>
+                </div>
+                {reviewAsk && <ReviewCard />}
+              </>
+            ) : (
+              <div className="zs-reveal zs-d2">
+                <div className="zs-sec-head"><div><div className="zs-sec-eyebrow">{t("How It Works")}</div><h2 className="zs-sec-title">{t("Migrate in 4 Steps")}</h2></div></div>
+                <div className="zs-steps-grid">
+                  {steps.map((s, i) => (
+                    <div key={i} className="zs-step">
+                      <span className="zs-step-conn">→</span>
+                      <div className="zs-step-num">{i + 1}</div>
+                      <div className="zs-step-title">{s.title}</div>
+                      <div className="zs-step-desc">{s.desc}</div>
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
 
-            {/* A person to reach, not only the chat bot. The chat loads only
-                when asked for, through the layout's support button. */}
-            <div className="zs-reveal zs-d7">
+            {!needsSetup && (
+              <div className="zs-reveal zs-d3">
+                <div className="zs-sec-head"><div><div className="zs-sec-eyebrow">{t("Get Started")}</div><h2 className="zs-sec-title">{t("Run a Transfer")}</h2></div></div>
+                <div className="zs-nav-grid">
+                  {featureCards.map(({ icon, cls, title, desc, href }) => (
+                    <RouterLink key={href} to={href} className="zs-nav-card">
+                      <div className="zs-nav-card-top"><div className={`zs-nav-card-icon ${cls}`}>{icon}</div><span className="zs-nav-card-arrow">→</span></div>
+                      <div className="zs-nav-card-title">{title}</div>
+                      <div className="zs-nav-card-desc">{desc}</div>
+                    </RouterLink>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="zs-reveal zs-d4">
+              <div className="zs-sec-head">
+                <h2 className="zs-sec-title">{t("What can be copied")}</h2>
+                <RouterLink to="/app/plan" className="zs-sec-link">{t("See plans")} →</RouterLink>
+              </div>
+              <ul className="zs-types-list">
+                {dataTypes.map(({ id, icon }) => (
+                  <li key={id}>{icon} {t(TYPE_LABEL[id])}</li>
+                ))}
+              </ul>
+            </div>
+
+            {/* One place for help: a person to reach, the guides, and the paid
+                one-time migration (quoted by the owner, paid through Shopify). */}
+            <div className="zs-reveal zs-d5">
               <div className="zs-fb-banner" style={{ flexWrap: "wrap" }}>
-                <div className="zs-fb-icon"><Mail size={28} /></div>
-                <div className="zs-fb-copy">
-                  <div className="zs-fb-eyebrow">{t("Support from the team that builds the app")}</div>
+                <div className="zs-fb-copy" style={{ flexBasis: 320 }}>
                   <h2 className="zs-fb-title">{t("Need a hand?")}</h2>
                   <p className="zs-fb-sub">
                     {t("A sync stopped, or something is missing in the new store? Tell us which stores — we look at it with you and help you fix it.")}
                   </p>
                 </div>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <div className="zs-help-btns">
                   <button
                     className="zs-fb-cta"
                     type="button"
@@ -1174,12 +1073,32 @@ export default function Index() {
                   >
                     {t("Chat with us")}
                   </button>
-                  <a className="zs-fb-cta" href="https://wa.me/8801408270201" target="_blank" rel="noreferrer" style={{ textDecoration: "none" }}>
-                    WhatsApp
-                  </a>
-                  <a className="zs-fb-cta" href="mailto:contact@zilancer.com?subject=ZS%20StoreSync%20support" target="_blank" rel="noreferrer" style={{ textDecoration: "none" }}>
-                    {t("Email contact@zilancer.com")}
-                  </a>
+                  <a className="zs-fb-cta quiet" href="https://wa.me/8801408270201" target="_blank" rel="noreferrer">WhatsApp</a>
+                  <a className="zs-fb-cta quiet" href="mailto:contact@zilancer.com?subject=ZS%20StoreSync%20support" target="_blank" rel="noreferrer">{t("Email us")}</a>
+                  <button className="zs-fb-cta quiet" type="button" onClick={() => setFeedbackOpen(true)}>{t("Give feedback")}</button>
+                </div>
+              </div>
+              <MigrationQuoteCard />
+              <div className="zs-resources-grid">
+                <a href="https://zs-storesync.zilancer.com/tutorials" target="_blank" rel="noreferrer" className="zs-video-card">
+                  <div className="zs-video-play"><PlayCircle size={26} /></div>
+                  <div className="zs-video-info">
+                    <span className="zs-video-tag">{t("Quick Start")}</span>
+                    <div className="zs-video-title">{t("Your First Store-to-Store Migration")}</div>
+                    <div className="zs-video-sub">{t("5 min · Connect, preview, and run a full transfer")}</div>
+                  </div>
+                </a>
+                <div className="zs-link-card">
+                  <div className="zs-link-card-title"><BookOpen size={14} /> {t("Guides")}</div>
+                  {[
+                    { icon: <BookOpen size={13} />, label: t("Documentation"), href: "https://zs-storesync.zilancer.com/documentation" },
+                    { icon: <HelpCircle size={13} />, label: t("FAQ"), href: "https://zs-storesync.zilancer.com/faq" },
+                    { icon: <Rocket size={13} />, label: t("Changelog"), href: "https://zs-storesync.zilancer.com/changelog" },
+                  ].map(({ icon, label, href }) => (
+                    <a key={label} href={href} target="_blank" rel="noreferrer" className="zs-res-link">
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>{icon} {label}</span><span>→</span>
+                    </a>
+                  ))}
                 </div>
               </div>
             </div>

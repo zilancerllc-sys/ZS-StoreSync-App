@@ -7,9 +7,19 @@ import { useT } from "../i18n";
 // What the two overwrite-style data types do, shown once they're picked.
 export function NewTypeNotes({ picked }) {
   const t = useT();
-  const note = { margin: "8px 0", fontSize: 12.5, color: "#8a7d70" };
+  const note = { margin: "8px 0", fontSize: 12.5, color: "#706455" };
   return (
     <>
+      {picked.includes("products") && (
+        <p style={note}>
+          {t("New products show up as drafts for a moment while they are copied. A product whose only match here is a shared SKU (other URL and title) is not copied; it counts as failed, and the run's log says why.")}
+        </p>
+      )}
+      {(picked.includes("orders") || picked.includes("giftCards")) && (
+        <p style={note}>
+          {t("Orders and gift cards that were copied here from the other store are never copied back to it.")}
+        </p>
+      )}
       {picked.includes("inventory") && (
         <p style={note}>
           {t("Stock levels replaces the quantity on this store for matching variants. Locations are matched by name.")}
@@ -132,7 +142,7 @@ function ProductPicker({ sourceShop, input }) {
         <p role="alert" style={{ margin: "8px 0 0", fontSize: 12.5, color: "#b42318" }}>{t(search.data.error)}</p>
       )}
       {search.data && !search.data.error && results.length === 0 && (
-        <p style={{ margin: "8px 0 0", fontSize: 12.5, color: "#8a7d70" }}>{t("No products found.")}</p>
+        <p style={{ margin: "8px 0 0", fontSize: 12.5, color: "#706455" }}>{t("No products found.")}</p>
       )}
     </div>
   );
@@ -156,7 +166,7 @@ export function ProductFilterFields({ sourceShop }) {
       <summary style={{ cursor: "pointer", fontWeight: 600 }}>
         {t("Only copy some products (optional)")}
       </summary>
-      <p style={{ margin: "8px 0 10px", fontSize: 12.5, color: "#8a7d70" }}>
+      <p style={{ margin: "8px 0 10px", fontSize: 12.5, color: "#706455" }}>
         {t("Products must match every field you fill in. Leave all blank to copy all products. Applies to this run only.")}
       </p>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>

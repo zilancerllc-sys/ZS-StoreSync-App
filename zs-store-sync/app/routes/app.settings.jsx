@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { networkSafeAction } from "../network-safe.js";
+import { useEffect, useState } from "react";
 import { useLoaderData, useFetcher, Link as RouterLink } from "react-router";
 import { copyText } from "../lib/copy-text";
 import { boundary } from "@shopify/shopify-app-react-router/server";
@@ -11,6 +12,7 @@ import {
 } from "../connection.server";
 import { getEmailPreference, setEmailPreference } from "../lifecycle.server";
 import { brandStyles } from "./zs-styles.js";
+import ConfirmPanel from "../components/ConfirmPanel";
 import { useLocale, useT } from "../i18n";
 import {
   Mail,
@@ -49,6 +51,9 @@ export const loader = async ({ request }) => {
 const Q_SHOP_EMAIL = `#graphql
   { shop { email } }`;
 
+// A dropped connection shows an inline error on the card, not a crash page.
+export const clientAction = networkSafeAction;
+
 export const action = async ({ request }) => {
   const { session, admin } = await authenticate.admin(request);
   const form = await request.formData();
@@ -82,7 +87,6 @@ export const action = async ({ request }) => {
 };
 
 const pageStyles = `
-  @import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;0,9..144,700&family=Hanken+Grotesk:wght@400;500;600;700&display=swap');
   .zs-root{--zs-font-display:"Fraunces",serif;--zs-font-body:"Hanken Grotesk",sans-serif;--zs-r-sm:10px;--zs-r-md:14px;--zs-r-lg:20px;--zs-shadow-sm:0 1px 2px rgba(58,49,40,.04),0 2px 8px rgba(58,49,40,.05);--zs-shadow-clay:0 10px 30px rgba(169,139,118,.28);font-family:var(--zs-font-body);color:var(--zs-dark);}
   .zs-section-wrap{width:100vw;position:relative;left:50%;right:50%;margin-left:-50vw;margin-right:-50vw;padding:1.5rem;box-sizing:border-box;}
   .zs-wrap{max-width:760px;margin:0 auto;}
@@ -133,6 +137,18 @@ export default function Settings() {
   // Regenerating disconnects every store using the old code, so it asks first
   // (inline: a browser confirm() dialog is blocked in the embedded admin).
   const [confirmRegen, setConfirmRegen] = useState(false);
+  const [confirmRevoke, setConfirmRevoke] = useState(null); // pairing id
+  // "Saved" goes away once the box is changed again: that change isn't saved.
+  const [prefSaved, setPrefSaved] = useState(false);
+  useEffect(() => {
+    if (prefFetcher.state === "idle" && prefFetcher.data) setPrefSaved(!!prefFetcher.data.prefSaved);
+  }, [prefFetcher.state, prefFetcher.data]);
+  useEffect(() => {
+    if (revokeFetcher.state === "idle" && revokeFetcher.data && !revokeFetcher.data.error) setConfirmRevoke(null);
+  }, [revokeFetcher.state, revokeFetcher.data]);
+  useEffect(() => {
+    if (fetcher.state === "idle" && fetcher.data?.code) setConfirmRegen(false);
+  }, [fetcher.state, fetcher.data]);
 
   const code = fetcher.data?.code || initialCode;
   const regenerating = fetcher.state !== "idle";
@@ -218,31 +234,35 @@ export default function Settings() {
                 <RouterLink to="/app/start?role=from">{t("Open the step-by-step setup")}</RouterLink>
               </div>
 
-              <fetcher.Form
-                method="post"
-                className="zs-regen"
-                onSubmit={() => setConfirmRegen(false)}
-              >
-                <input type="hidden" name="intent" value="regenerate" />
-                <span className="zs-regen-txt">
-                  {confirmRegen
-                    ? pulling.length
-                      ? t("Make a new code? {n} connected store(s) will be disconnected and their automatic syncs removed until they enter the new code.", { n: pulling.length })
-                      : t("Make a new code? The current code stops working right away.")
-                    : regenerated
+              {confirmRegen ? (
+                <ConfirmPanel
+                  title={t("Make a new connection code?")}
+                  cancel={t("Keep the current code")}
+                  confirm={regenerating ? t("Generating…") : t("Yes, make a new code")}
+                  busy={regenerating}
+                  error={fetcher.state === "idle" ? fetcher.data?.error : null}
+                  onCancel={() => setConfirmRegen(false)}
+                  onConfirm={() => fetcher.submit({ intent: "regenerate" }, { method: "post" })}
+                >
+                  <p>{t("The current code stops working right away.")}</p>
+                  {pulling.length > 0 && (
+                    <>
+                      <p>{t("These stores are disconnected from this one: {stores}", { stores: pulling.map((p) => p.shop).join(", ") })}</p>
+                      <ul>
+                        <li>{t("Their automatic syncs are paused, and instant sync and live stock sync are turned off.")}</li>
+                        <li>{t("A copy that is running from this store is stopped. What was already copied stays.")}</li>
+                        <li>{t("To go on, each of them has to enter the new code and save its automatic sync again.")}</li>
+                      </ul>
+                    </>
+                  )}
+                </ConfirmPanel>
+              ) : (
+              <div className="zs-regen">
+                <span className="zs-regen-txt" role="status">
+                  {regenerated
                       ? t("New code created. The old one no longer works.")
                       : t("Regenerating creates a new code and immediately revokes the old one. Any store using the old code will need the new one.")}
                 </span>
-                {confirmRegen ? (
-                  <span style={{ display: "flex", gap: 8 }}>
-                    <button type="button" className="zs-regen-btn" onClick={() => setConfirmRegen(false)}>
-                      {t("Cancel")}
-                    </button>
-                    <button className="zs-regen-btn" disabled={regenerating}>
-                      <RefreshCw size={14} /> {t("Yes, make a new code")}
-                    </button>
-                  </span>
-                ) : (
                   <button
                     type="button"
                     className="zs-regen-btn"
@@ -259,8 +279,8 @@ export default function Settings() {
                       </>
                     )}
                   </button>
-                )}
-              </fetcher.Form>
+              </div>
+              )}
             </div>
 
             <div className="zs-card" id="connected-stores" style={{ marginTop: 20 }}>
@@ -299,13 +319,36 @@ export default function Settings() {
                             })}
                           </div>
                         </div>
-                        <revokeFetcher.Form method="post">
-                          <input type="hidden" name="intent" value="revoke" />
-                          <input type="hidden" name="id" value={p.id} />
-                          <button className="zs-regen-btn" disabled={busy}>
-                            {busy ? t("Revoking…") : t("Revoke")}
+                        {confirmRevoke !== p.id && (
+                          <button
+                            type="button"
+                            className="zs-regen-btn"
+                            disabled={busy}
+                            aria-label={t("Revoke {shop}", { shop: p.shop })}
+                            onClick={() => setConfirmRevoke(p.id)}
+                          >
+                            {t("Revoke")}
                           </button>
-                        </revokeFetcher.Form>
+                        )}
+                        {confirmRevoke === p.id && (
+                          <div style={{ flexBasis: "100%" }}>
+                            <ConfirmPanel
+                              title={t("Stop {shop} from copying this store?", { shop: p.shop })}
+                              cancel={t("Keep it connected")}
+                              confirm={busy ? t("Revoking…") : t("Yes, revoke access")}
+                              busy={busy}
+                              error={revokeFetcher.state === "idle" ? revokeFetcher.data?.error : null}
+                              onCancel={() => setConfirmRevoke(null)}
+                              onConfirm={() => revokeFetcher.submit({ intent: "revoke", id: p.id }, { method: "post" })}
+                            >
+                              <ul>
+                                <li>{t("Its automatic sync from this store is paused, and instant sync and live stock sync are turned off.")}</li>
+                                <li>{t("A copy that is running from this store is stopped. What was already copied stays.")}</li>
+                                <li>{t("It can connect again with the same code. To keep it out for good, make a new code above as well.")}</li>
+                              </ul>
+                            </ConfirmPanel>
+                          </div>
+                        )}
                       </li>
                     );
                   })}
@@ -333,6 +376,7 @@ export default function Settings() {
                     type="checkbox"
                     name="optedIn"
                     defaultChecked={emailOptedIn}
+                    onChange={() => setPrefSaved(false)}
                   />
                   <span>
                     {notifyEmail
@@ -352,8 +396,11 @@ export default function Settings() {
                 </span>
               </div>
 
-              {prefFetcher.data?.prefSaved && (
-                <div className="zs-pref-ok">
+              {prefFetcher.state === "idle" && prefFetcher.data?.error && (
+                <p role="alert" style={{ color: "#9a3412", fontSize: 13, fontWeight: 600, margin: "12px 0 0" }}>{t(prefFetcher.data.error)}</p>
+              )}
+              {prefSaved && prefFetcher.state === "idle" && (
+                <div className="zs-pref-ok" role="status">
                   <Check size={15} /> {t("Saved")}
                 </div>
               )}

@@ -30,6 +30,15 @@ export function normalizeGuards(input = {}) {
   };
 }
 
+// What the Rules page accepts. normalizeGuards() moves a bad number into range
+// without a word, so the merchant is told first. → error text, or null
+export function guardsFormError(input = {}) {
+  const ok = (v, max) => /^\d+$/.test(String(v ?? "").trim()) && Number(v) >= 1 && Number(v) <= max;
+  if (!ok(input.maxZeroPerBatch, 10000)) return "Enter a whole number from 1 to 10,000 for how many variants may drop to 0 at once.";
+  if (!ok(input.maxUnitChange, 1000000)) return "Enter a whole number from 1 to 1,000,000 for the biggest single stock change.";
+  return null;
+}
+
 // Pick the target variant for a source item: SKU first, then barcode.
 // candidatesBySku / candidatesByBarcode: arrays of target variants found.
 // → { match } | { skip: reason }

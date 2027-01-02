@@ -14,6 +14,7 @@ import { Link, useFetcher, useLocation } from "react-router";
 import { useLocale, useT } from "../i18n";
 import { downloadFile } from "../lib/download";
 import { tStatus } from "../lib/status-text.js";
+import { setupBarIrrelevant } from "../lib/admin-ui.js";
 
 const WAS_BLOCKED = "zsss-setup-was-blocked";
 const WELCOME_DONE = "zsss-welcome-done";
@@ -52,7 +53,7 @@ const CSS = `
 .zsss-ss.amber{background:#fff6e5;border:1px solid #f0d199;color:#6b4a0d}
 .zsss-ss.green{background:#e8f6ee;border:1px solid #a9dcbd;color:#14532d}
 .zsss-ss-i{width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:800;color:#fff;flex:none}
-.zsss-ss.red .zsss-ss-i{background:#b42318}.zsss-ss.amber .zsss-ss-i{background:#b7791f}.zsss-ss.green .zsss-ss-i{background:#1f9e6a}
+.zsss-ss.red .zsss-ss-i{background:#b42318}.zsss-ss.amber .zsss-ss-i{background:#8a5a00}.zsss-ss.green .zsss-ss-i{background:#1f9e6a}
 .zsss-ss-t{flex:1 1 300px;min-width:0;word-break:break-word}
 .zsss-ss-t b{display:block;margin-bottom:2px}
 .zsss-ss-a{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
@@ -61,10 +62,14 @@ const CSS = `
 .zsss-ss-btn.ghost{background:transparent !important;color:inherit !important;border:1.5px solid currentColor}
 .zsss-ss-x{background:none;border:0;color:inherit;font-size:20px;line-height:1;cursor:pointer;opacity:.6;padding:2px 6px}
 .zsss-wl-back{position:fixed;inset:0;z-index:1000;background:rgba(20,20,20,.45);display:flex;align-items:center;justify-content:center;padding:16px}
-.zsss-wl{background:#fff;border-radius:18px;max-width:560px;width:100%;padding:26px 28px;box-shadow:0 30px 80px rgba(0,0,0,.25);color:#1a1a1a;font-family:inherit}
+.zsss-wl{max-height:calc(100vh - 32px);overflow-y:auto;box-sizing:border-box;background:#fff;border-radius:18px;max-width:560px;width:100%;padding:26px 28px;box-shadow:0 30px 80px rgba(0,0,0,.25);color:#1a1a1a;font-family:inherit}
 .zsss-wl h2{margin:0 0 6px;font-size:22px}
 .zsss-wl p{margin:0 0 14px;color:#555;font-size:14.5px;line-height:1.55}
 .zsss-wl ol{margin:0 0 18px;padding-left:20px;display:grid;gap:8px;font-size:14.5px;line-height:1.5}
+.zsss-wl-c{display:flex;flex-direction:column;gap:8px}
+.zsss-wl-c a{display:block;border:1.5px solid #cfc4b6;border-radius:12px;padding:12px 14px;text-decoration:none;color:#1a1a1a;font-size:14.5px;font-weight:700;line-height:1.35}
+.zsss-wl-c a small{display:block;font-size:13px;font-weight:400;color:#555;margin-top:2px}
+.zsss-wl-c a:hover,.zsss-wl-c a:focus-visible{border-color:#1a1a1a;background:#faf6ef}
 .zsss-wl-f{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap}
 `;
 
@@ -120,12 +125,41 @@ export default function SetupStatus({ status: first }) {
     if (path === "/app" && status?.fresh && store(WELCOME_DONE) !== "1") setWelcome(true);
   }, [path, status]);
 
-  if (!mounted) return null;
-
   const closeWelcome = () => {
     store(WELCOME_DONE, "1");
     setWelcome(false);
   };
+  // The welcome is a real dialog: focus moves into it, Tab stays in it, Escape
+  // closes it, and focus goes back to where it was.
+  const dialog = useRef(null);
+  const before = useRef(null);
+  useEffect(() => {
+    if (!welcome) return undefined;
+    before.current = document.activeElement;
+    dialog.current?.focus();
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        closeWelcome();
+        return;
+      }
+      if (e.key !== "Tab" || !dialog.current) return;
+      const stops = [...dialog.current.querySelectorAll("a[href],button:not([disabled])")];
+      const at = stops.indexOf(document.activeElement);
+      if (e.shiftKey ? at <= 0 : at === stops.length - 1 || at < 0) {
+        e.preventDefault();
+        stops[e.shiftKey ? stops.length - 1 : 0]?.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      const back = before.current;
+      if (back && back !== document.body && back.isConnected) back.focus?.();
+    };
+  }, [welcome]);
+
+  if (!mounted) return null;
+
   const dKey = status ? dismissKey(status) : null;
   const dismissed = dKey && store(dKey) === "1";
   const dismiss = () => {
@@ -194,7 +228,9 @@ export default function SetupStatus({ status: first }) {
     case "run_failed":
       copy = {
         tone: "red",
-        title: t("Your last migration from {shop} failed.", { shop }),
+        title: status.mode === "sync"
+          ? t("Your last sync from {shop} failed.", { shop })
+          : t("Your last migration from {shop} failed.", { shop }),
         text: status.error ? t(status.error) : t("Open History to see what happened, then run it again."),
       };
       actions = <Link className="zsss-ss-btn" to="/app/history">{t("Open History")}</Link>;
@@ -216,7 +252,9 @@ export default function SetupStatus({ status: first }) {
     case "run_partial":
       copy = {
         tone: "amber",
-        title: t("Your last migration from {shop} finished, but {n} items failed.", { shop, n: status.failed }),
+        title: status.mode === "sync"
+          ? t("Your last sync from {shop} finished, but {n} items failed.", { shop, n: status.failed })
+          : t("Your last migration from {shop} finished, but {n} items failed.", { shop, n: status.failed }),
         text: status.parts?.length
           ? t("Failed: {list}. The report lists each item and why.", {
               list: status.parts.map((p) => `${t(p.label)} (${p.failed})`).join(", "),
@@ -242,7 +280,8 @@ export default function SetupStatus({ status: first }) {
       break;
   }
 
-  const hereAlready = blocked && (OWN_PAGE[status.code] || []).includes(path);
+  const hereAlready =
+    blocked && ((OWN_PAGE[status.code] || []).includes(path) || setupBarIrrelevant(status.code, path));
   const show = copy && !hereAlready && !dismissed && !welcome;
 
   return (
@@ -267,18 +306,22 @@ export default function SetupStatus({ status: first }) {
       )}
       {welcome && (
         <div className="zsss-wl-back" role="dialog" aria-modal="true" aria-labelledby="zsss-wl-t">
-          <div className="zsss-wl">
+          <div className="zsss-wl" ref={dialog} tabIndex={-1} style={{ outline: "none" }}>
             <h2 id="zsss-wl-t">{t("Welcome to ZS Store Sync & Backup")}</h2>
-            <p>{t("ZS Store Sync & Backup copies data from one of your Shopify stores into another. Three steps:")}</p>
-            <ol>
-              <li>{t("Install ZS Store Sync & Backup on both stores.")}</li>
-              <li>{t("On the store that has the data, choose “Copy FROM this store” and copy the code.")}</li>
-              <li>{t("On the store you are filling, choose “Copy INTO this store” and paste the code. Then pick what to copy and start.")}</li>
-            </ol>
-            <p><b>{t("Which store is this one?")}</b></p>
-            <div className="zsss-wl-f" style={{ justifyContent: "flex-start" }}>
-              <Link className="zsss-ss-btn" to="/app/start?role=from" onClick={closeWelcome}>{t("It has the data (copy FROM)")}</Link>
-              <Link className="zsss-ss-btn" to="/app/start?role=to" onClick={closeWelcome}>{t("It receives the data (copy INTO)")}</Link>
+            <p>{t("It copies data from one Shopify store into another, and it keeps backups of your products. What do you need?")}</p>
+            <div className="zsss-wl-c">
+              <Link to="/app/start?role=from" onClick={closeWelcome}>
+                {t("Copy this store into another store")}
+                <small>{t("This store has the data. We show you its connection code.")}</small>
+              </Link>
+              <Link to="/app/start?role=to" onClick={closeWelcome}>
+                {t("Fill this store from another store")}
+                <small>{t("This store receives the data. Have the other store's code ready; the app must be installed there too.")}</small>
+              </Link>
+              <Link to="/app/backups" onClick={closeWelcome}>
+                {t("Only back up this store's products")}
+                <small>{t("No second store needed. Product backups are part of every paid plan.")}</small>
+              </Link>
             </div>
             <p style={{ marginTop: 14 }}>{t("Stuck anywhere? A bar at the top of every page tells you what is missing and how to fix it. Our team can also set it up for you free.")}</p>
             <div className="zsss-wl-f">

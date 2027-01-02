@@ -74,6 +74,13 @@ export function normalizePriceRule(input) {
   return { rule: r };
 }
 
+// What the Rules page checks before saving or previewing: an empty amount is
+// not 0. (Stored rules keep the lenient reading above.) → error text, or null
+export function priceRuleFormError(input = {}) {
+  if (!["percent", "fixed"].includes(input.adjust)) return null;
+  return String(input.amount ?? "").trim() === "" ? "Enter how much to change prices by." : null;
+}
+
 export function parsePriceRule(json) {
   if (!json) return null;
   try {

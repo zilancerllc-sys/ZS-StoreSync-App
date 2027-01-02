@@ -9,13 +9,26 @@ import { syncAffiliate } from "../lib/affiliate.server";
 import { isOwnerShop } from "../lib/owner.server";
 import prisma from "../db.server";
 import { chatIdentity } from "../lib/chat-identity.server";
-import { I18nProvider, useT } from "../i18n";
+import { I18nProvider, useLocale, useT } from "../i18n";
 import { messagesFor, resolveLocale } from "../i18n/messages.server";
 
 import SetupBar from "../components/SetupBar.jsx";
 import SetupStatus from "../components/SetupStatus.jsx";
 import AppSidebar, { SIDEBAR_STYLES, activeItemFor } from "../components/AppSidebar.jsx";
 import { setupStatus } from "../lib/setup-status.server";
+
+// The pages' own fonts (see --zs-font-display in each page). An @import inside
+// a page's <style> block is ignored once any rule comes before it, so the
+// pages were showing their fallbacks.
+export const links = () => [
+  { rel: "preconnect", href: "https://fonts.googleapis.com" },
+  { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
+  {
+    rel: "stylesheet",
+    href: "https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;0,9..144,700;1,9..144,500&family=Hanken+Grotesk:wght@400;500;600;700&display=swap",
+  },
+];
+
 // Runs fn once the page has loaded and the browser has a quiet moment, so a
 // third-party script never competes with the page's first paint, hydration or a
 // merchant's first clicks. Returns a cancel function for an effect's cleanup.
@@ -153,6 +166,11 @@ function AppShell({ apiKey, shop, supportEmail, plan, isOwner, setup, chatToken 
   const t = useT();
   const location = useLocation();
   const [menuOpen, setMenuOpen] = useState(false);
+  const locale = useLocale();
+  // Screen readers and hyphenation follow the page's language.
+  useEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
 
   // The drawer (narrow screens) closes on navigation and on Escape.
   useEffect(() => setMenuOpen(false), [location.pathname, location.search, location.hash]);
@@ -243,7 +261,8 @@ function AppShell({ apiKey, shop, supportEmail, plan, isOwner, setup, chatToken 
             </button>
             <span className="zs-menu-title">{currentLabel}</span>
           </div>}
-          {!bare && <SetupBar appName="ZS Store Sync & Backup" shop={shop} email={supportEmail} />}
+          {/* Home makes the same offer in its own setup and help blocks. */}
+          {!bare && !/^\/app\/?$/.test(location.pathname) && <SetupBar appName="ZS Store Sync & Backup" shop={shop} email={supportEmail} />}
           <Suspense fallback={null}>
             <Await resolve={setup} errorElement={null}>
               {(status) => <SetupStatus status={status} />}

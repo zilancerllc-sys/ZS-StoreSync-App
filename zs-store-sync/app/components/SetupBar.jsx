@@ -15,7 +15,7 @@ const CSS = `
 .zs-sb-wrap{padding:10px 12px 2px}
 .zs-sb{position:relative;overflow:hidden;display:flex;align-items:center;gap:16px;flex-wrap:wrap;
   background:linear-gradient(90deg,#0b5a2a 0%,#0e6b31 45%,#0b5a2a 100%);border:2px solid #39d353;
-  border-radius:999px;padding:9px 48px 9px 24px;color:#fff;box-shadow:0 6px 18px rgba(14,107,49,.22);
+  border-radius:28px;padding:9px 48px 9px 24px;color:#fff;box-shadow:0 6px 18px rgba(14,107,49,.22);
   font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;line-height:1.3;min-height:52px}
 .zs-sb::before,.zs-sb::after{content:"";position:absolute;width:90px;height:90px;border-radius:50%;
   background:radial-gradient(circle at 50% 50%,rgba(76,217,100,.45),rgba(76,217,100,0) 70%);pointer-events:none}

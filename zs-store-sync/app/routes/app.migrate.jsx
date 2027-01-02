@@ -29,6 +29,9 @@ import { tStatus } from "../lib/status-text.js";
 import { ProductFilterFields, NewTypeNotes } from "../components/ProductFilterFields";
 import { Languages, Warehouse, Gift, ScrollText, MapPin, Truck, Globe, Building2, Repeat, ListChecks } from "lucide-react";
 import { StopRunButton } from "../components/StopRunButton";
+import ConfirmPanel from "../components/ConfirmPanel";
+import { runInProgress, runTone } from "../lib/admin-ui.js";
+import { toShopDomain } from "../lib/shop-domain";
 import { COPY_GROUPS } from "../components/AppSidebar.jsx";
 import { productFilterFromForm } from "../lib/product-filter";
 import {
@@ -63,9 +66,11 @@ export const loader = async ({ request }) => {
   const connections = await listConnections(shop);
 
   const usage = await getUsage(shop);
+  const run = runInProgress(await getActiveJob(shop), "migrate");
 
   return {
     shop,
+    run,
     connections: connections.map((c) => ({
       id: c.id,
       sourceShop: c.sourceShop,
@@ -105,25 +110,29 @@ export const action = async ({ request }) => {
 
   // ── Connect / verify a source store (requires connection code) ─────────────
   if (intent === "connect") {
-    let sourceShop = String(form.get("sourceShop") || "")
-      .trim()
-      .toLowerCase()
-      .replace(/^https?:\/\//, "")
-      .replace(/\/.*$/, "");
+    // The same reading as Get Started: an admin link or the bare store name
+    // works too, and the answers say what to type instead.
+    const raw = String(form.get("sourceShop") || "").trim();
+    const sourceShop = toShopDomain(raw);
     const code = String(form.get("code") || "").trim();
 
-    if (!sourceShop)
-      return { ok: false, error: "Please enter a store domain." };
     if (!isShopDomain(sourceShop)) {
+      if (raw.includes(".")) {
+        return {
+          ok: false,
+          error: "That looks like a custom domain. Use the store's .myshopify.com address: open ZS Store Sync & Backup on that store, choose “Copy FROM this store”, and copy the address shown there.",
+        };
+      }
       return {
         ok: false,
-        error: "Enter a full domain like store.myshopify.com",
+        error: "Enter the other store's address, like my-store.myshopify.com",
       };
     }
     if (sourceShop === shop) {
       return {
         ok: false,
-        error: "Source and target cannot be the same store.",
+        error:
+          "That's this store. Enter the OTHER store, the one that has the data. If this store has the data, choose “Copy FROM this store” instead.",
       };
     }
     if (!code) {
@@ -329,7 +338,6 @@ export const action = async ({ request }) => {
 
 // ─── Styles ──────────────────────────────────────────────────────────────────
 const pageStyles = `
-  @import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,500;0,9..144,600;0,9..144,700;1,9..144,500&family=Hanken+Grotesk:wght@400;500;600;700&display=swap');
   .zs-root { --zs-font-display:"Fraunces",Georgia,serif; --zs-font-body:"Hanken Grotesk",-apple-system,sans-serif;
     --zs-r-sm:10px; --zs-r-md:14px; --zs-r-lg:20px;
     --zs-shadow-sm:0 1px 2px rgba(58,49,40,.04),0 2px 8px rgba(58,49,40,.05);
@@ -359,7 +367,7 @@ const pageStyles = `
   .zs-btn-ghost{background:var(--zs-cream-soft);color:var(--zs-clay-deep);border:1px solid var(--zs-border);box-shadow:none;}
   .zs-btn-ghost:hover{background:var(--zs-clay-soft);}
   .zs-code-hint{display:flex;align-items:center;gap:7px;margin-top:10px;font-size:12px;color:var(--zs-muted);}
-  .zs-code-hint svg{color:var(--zs-camel);flex-shrink:0;}
+  .zs-code-hint svg{color:var(--zs-clay-deep);flex-shrink:0;}
   .zs-note{display:flex;gap:10px;align-items:flex-start;background:var(--zs-cream-tint);border:1px solid var(--zs-border);border-radius:var(--zs-r-sm);padding:13px 15px;font-size:13px;color:var(--zs-clay-deep);line-height:1.55;}
   .zs-note svg{flex-shrink:0;margin-top:2px;}
   .zs-conn-label{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:var(--zs-muted);margin:18px 0 10px;}
@@ -383,23 +391,35 @@ const pageStyles = `
   .zs-pill.no:hover{background:var(--zs-clay-soft);}
   .zs-remove{width:30px;height:30px;border-radius:8px;border:1px solid var(--zs-border);background:#fff;color:var(--zs-muted);display:flex;align-items:center;justify-content:center;cursor:pointer;transition:all .15s;flex-shrink:0;}
   .zs-remove:hover{border-color:#e0a0a0;background:#fbeaea;color:#9a3412;}
-  .zs-confirm{display:flex;align-items:center;gap:8px;}
-  .zs-confirm-txt{font-size:11px;color:#9a3412;font-weight:600;}
-  .zs-confirm-yes{background:#9a3412;color:#fff;border:none;padding:5px 11px;border-radius:7px;font-size:11px;font-weight:600;cursor:pointer;font-family:inherit;}
-  .zs-confirm-no{background:#fff;color:var(--zs-muted);border:1px solid var(--zs-border);padding:5px 11px;border-radius:7px;font-size:11px;font-weight:600;cursor:pointer;font-family:inherit;}
-  .zs-types{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:14px;}
+  .zs-conn-name{overflow-wrap:anywhere;flex-wrap:wrap;}
+  /* Phones: the status and the remove button go under the store's name. */
+  @media(max-width:640px){
+    .zs-conn{flex-wrap:wrap;gap:10px;}
+    .zs-conn-left{flex:1 1 100%;}
+    .zs-conn-left>div:last-child{min-width:0;}
+    .zs-conn-right{width:100%;justify-content:space-between;flex-shrink:1;min-width:0;}
+    .zs-conn-right .zs-pill{text-align:left;white-space:normal;}
+  }
+  .zs-types{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:14px;}
   .zs-type-chk{display:flex;align-items:center;gap:9px;padding:12px;border:1px solid var(--zs-border);border-radius:var(--zs-r-sm);cursor:pointer;transition:all .15s;user-select:none;background:none;font:inherit;color:inherit;text-align:left;width:100%;}
   .zs-type-chk:hover{border-color:var(--zs-camel);}
   .zs-type-chk.on{border-color:var(--zs-clay);background:var(--zs-clay-soft);}
-  .zs-type-chk.locked{opacity:.45;cursor:not-allowed;}
+  .zs-type-chk.locked{border-style:dashed;text-decoration:none;box-sizing:border-box;}
+  .zs-type-chk.locked .ico{opacity:.6;}
+  .zs-type-chk.locked .lk{color:var(--zs-clay-deep);}
+  .zs-type-chk>div:last-child{min-width:0;}
   .zs-type-chk .ico{width:32px;height:32px;border-radius:9px;background:var(--zs-cream-soft);color:var(--zs-clay-deep);display:flex;align-items:center;justify-content:center;flex-shrink:0;}
-  .zs-type-chk .nm{font-size:13px;font-weight:600;color:var(--zs-dark);}
-  .zs-type-chk .lk{font-size:9px;font-weight:700;color:var(--zs-camel);text-transform:uppercase;}
+  .zs-type-chk .nm{overflow-wrap:anywhere;hyphens:auto;font-size:13px;font-weight:600;color:var(--zs-dark);}
+  .zs-type-chk .lk{font-size:10px;font-weight:700;color:var(--zs-clay-deep);text-transform:uppercase;}
   .zs-banner{display:flex;align-items:flex-start;gap:10px;padding:13px 15px;border-radius:var(--zs-r-sm);font-size:13px;line-height:1.5;margin-top:14px;}
   .zs-banner.err{background:#fbeaea;color:#9a3412;border:1px solid #f3d2d2;}
   .zs-banner.ok{background:var(--zs-sage-soft);color:var(--zs-sage-deep);border:1px solid #d9e0c4;}
+  .zs-banner.warn{background:#fff6e5;color:#6b4a0d;border:1px solid #f0d199;}
+  .zs-banner>svg{flex-shrink:0;margin-top:1px;}
   .zs-banner.info{background:var(--zs-cream-tint);color:var(--zs-clay-deep);border:1px solid var(--zs-border);}
-  .zs-banner .gbtn{margin-left:auto;flex-shrink:0;background:var(--zs-clay);color:#fff;border:none;padding:7px 13px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:6px;}
+  .zs-banner .gbtn{margin-left:auto;flex-shrink:0;background:var(--zs-clay);color:#fff;border:none;padding:7px 13px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:6px;text-decoration:none;}
+  .zs-banner.wrap{flex-wrap:wrap;}
+  .zs-banner.wrap>span{flex:1 1 220px;min-width:0;overflow-wrap:anywhere;}
   .zs-log{margin-top:14px;background:var(--zs-dark);border-radius:var(--zs-r-md);padding:14px 16px;max-height:280px;overflow:auto;font-family:ui-monospace,Menlo,monospace;font-size:12px;line-height:1.7;color:rgba(255,255,255,.8);}
   .zs-log div{white-space:pre-wrap;}
   .zs-result{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-top:14px;}
@@ -408,8 +428,10 @@ const pageStyles = `
   .zs-result .l{font-size:10px;text-transform:uppercase;letter-spacing:.5px;color:var(--zs-muted);margin-top:4px;}
   .zs-spin{animation:zsRot 1s linear infinite;}
   @keyframes zsRot{to{transform:rotate(360deg);}}
-  @media(max-width:780px){.zs-types{grid-template-columns:repeat(2,1fr);}.zs-result{grid-template-columns:repeat(2,1fr);}.zs-input.code{max-width:none;}}
+  @media(max-width:780px){.zs-types{grid-template-columns:repeat(2,minmax(0,1fr));}.zs-result{grid-template-columns:repeat(2,minmax(0,1fr));}.zs-input.code{max-width:none;}}
 `;
+
+const PLAN_NAME = { free: "Free", starter: "Starter", growth: "Growth", pro: "Pro" };
 
 const ALL_TYPES = [
   { id: "products", name: "Products", icon: <Package size={16} /> },
@@ -462,7 +484,7 @@ function FollowLog({ lines }) {
 
 export default function Migrate() {
   const t = useT();
-  const { connections, allowedTypes, remaining, limits, plan, allowsOverage } =
+  const { connections, allowedTypes, remaining, limits, plan, allowsOverage, run } =
     useLoaderData();
   const connectFetcher = useFetcher();
   const recheckFetcher = useFetcher();
@@ -477,7 +499,8 @@ export default function Migrate() {
   const jobFetcherRef = useRef(jobFetcher);
   jobFetcherRef.current = jobFetcher;
   const revalidator = useRevalidator();
-  const [activeJobId, setActiveJobId] = useState(null);
+  // A migration that was already running when the page opened is picked up again.
+  const [activeJobId, setActiveJobId] = useState(run.jobId);
 
   // A pairing is usable only while the source is installed AND the code it
   // was made with is still that store's code. Unverified rows (the source
@@ -505,7 +528,9 @@ export default function Migrate() {
     if (allowed.length) setPicked(allowed);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hash]);
-  const [authOpenedFor, setAuthOpenedFor] = useState(null);
+  // { shop, url } of a source store that still needs the app. The link is shown
+  // for the merchant to press: a window opened after a request is blocked.
+  const [install, setInstall] = useState(null);
   const [confirmRemove, setConfirmRemove] = useState(null);
 
   const connecting = connectFetcher.state !== "idle";
@@ -531,25 +556,21 @@ export default function Migrate() {
       revalidator.revalidate(); // refresh remaining quota numbers
       return undefined;
     }
-    const timer = setInterval(() => {
+    const poll = () => {
       if (jobFetcherRef.current.state === "idle") {
         jobFetcherRef.current.load(`/app/jobs/${activeJobId}`);
       }
-    }, 2500);
+    };
+    poll();
+    const timer = setInterval(poll, 2500);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeJobId, job?.id, job?.finished]);
 
-  const openAuth = (url, shopName) => {
-    const full = `${window.location.origin}${url}`;
-    window.open(full, "_blank", "noopener,noreferrer");
-    setAuthOpenedFor(shopName);
-  };
-
   useEffect(() => {
     const d = connectFetcher.data;
     if (d?.needsAuth && d?.installUrl) {
-      openAuth(d.installUrl, d.sourceShop);
+      setInstall({ shop: d.sourceShop, url: d.installUrl });
     } else if (d?.authorized) {
       setSelectedSource(d.sourceShop);
       revalidator.revalidate();
@@ -561,10 +582,10 @@ export default function Migrate() {
     const d = recheckFetcher.data;
     if (d?.authorized) {
       setSelectedSource(d.sourceShop);
-      setAuthOpenedFor(null);
+      setInstall(null);
       revalidator.revalidate();
     } else if (d?.needsAuth && d?.installUrl) {
-      openAuth(d.installUrl, d.sourceShop);
+      setInstall({ shop: d.sourceShop, url: d.installUrl });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recheckFetcher.data]);
@@ -610,7 +631,7 @@ export default function Migrate() {
               <p className="zs-sec-sub">
                 {t("Connect the store you want to copy {from}, choose what to move, and run it into this store. Duplicates are skipped automatically · {plan} plan", {
                   from: <em>{t("from")}</em>,
-                  plan: <b>{plan.toUpperCase()}</b>,
+                  plan: <b>{t(PLAN_NAME[plan] || plan)}</b>,
                 })}
                 {allowsOverage ? ` · ${t("overage billed per item")}` : ""}.
               </p>
@@ -681,21 +702,25 @@ export default function Migrate() {
                 </div>
               )}
 
-              {authOpenedFor && (
-                <div className="zs-banner info">
+              {install && (
+                <div className="zs-banner info wrap" role="status">
                   <Link2 size={16} />
                   <span>
-                    {t("Opened {shop} in a new tab. Approve the app there, then come back and click {button}.", {
-                      shop: <b>{authOpenedFor}</b>,
+                    {t("The app is not installed on {shop} yet. Install it there, then come back and press {button}.", {
+                      shop: <b>{install.shop}</b>,
                       button: <b>“{t("I’ve authorized")}”</b>,
                     })}
                   </span>
+                  <a className="gbtn" href={install.url} target="_blank" rel="noreferrer">
+                    {t("Install it there")}
+                  </a>
                   <button
+                    type="button"
                     className="gbtn"
                     onClick={() => {
                       const fd = new FormData();
                       fd.append("intent", "recheck");
-                      fd.append("sourceShop", authOpenedFor);
+                      fd.append("sourceShop", install.shop);
                       recheckFetcher.submit(fd, { method: "post" });
                     }}
                   >
@@ -767,27 +792,7 @@ export default function Migrate() {
                               plain container, so these clicks were never going
                               to bubble into a selection. */}
                           <div className="zs-conn-right">
-                            {isConfirming ? (
-                              <div className="zs-confirm">
-                                <span className="zs-confirm-txt">
-                                  {t("Disconnect?")}
-                                </span>
-                                <button
-                                  className="zs-confirm-yes"
-                                  onClick={() => doDisconnect(c.sourceShop)}
-                                >
-                                  {disconnectFetcher.state !== "idle"
-                                    ? "…"
-                                    : t("Yes, remove")}
-                                </button>
-                                <button
-                                  className="zs-confirm-no"
-                                  onClick={() => setConfirmRemove(null)}
-                                >
-                                  {t("Cancel")}
-                                </button>
-                              </div>
-                            ) : (
+                            {isConfirming ? null : (
                               <>
                                 {!c.codeVerified ? (
                                   <button
@@ -821,6 +826,7 @@ export default function Migrate() {
                                   </button>
                                 )}
                                 <button
+                                  type="button"
                                   className="zs-remove"
                                   title={t("Disconnect this store")}
                                   aria-label={t("Disconnect this store")}
@@ -835,6 +841,25 @@ export default function Migrate() {
                       );
                     })}
                   </div>
+                  {confirmRemove && (
+                    <ConfirmPanel
+                      key={confirmRemove}
+                      title={t("Disconnect {shop}?", { shop: confirmRemove })}
+                      cancel={t("Keep it connected")}
+                      confirm={disconnectFetcher.state !== "idle" ? t("Disconnecting…") : t("Yes, disconnect")}
+                      busy={disconnectFetcher.state !== "idle"}
+                      error={disconnectFetcher.state === "idle" ? disconnectFetcher.data?.error : null}
+                      onCancel={() => setConfirmRemove(null)}
+                      onConfirm={() => doDisconnect(confirmRemove)}
+                    >
+                      <ul>
+                        <li>{t("Its automatic sync into this store is deleted, and instant sync and live stock sync are turned off.")}</li>
+                        <li>{t("A copy that is running from it is stopped.")}</li>
+                        <li>{t("Nothing already copied into this store is removed.")}</li>
+                        <li>{t("To connect it again you need its connection code.")}</li>
+                      </ul>
+                    </ConfirmPanel>
+                  )}
                 </>
               )}
             </div>
@@ -855,20 +880,30 @@ export default function Migrate() {
                   const on = picked.includes(ty.id);
                   const left = remaining[ty.id] ?? 0;
                   const lim = limits[ty.id] ?? 0;
+                  // Not on this plan: the tile is the way to the plans.
+                  if (locked) {
+                    return (
+                      <RouterLink key={ty.id} to="/app/plan" className="zs-type-chk locked">
+                        <div className="ico">{ty.icon}</div>
+                        <div>
+                          <div className="nm">{t(ty.name)}</div>
+                          <div className="lk">{t("Upgrade")} →</div>
+                        </div>
+                      </RouterLink>
+                    );
+                  }
                   return (
                     <button
                       type="button"
                       key={ty.id}
-                      className={`zs-type-chk ${on ? "on" : ""} ${locked ? "locked" : ""}`}
+                      className={`zs-type-chk ${on ? "on" : ""}`}
                       aria-pressed={on}
                       onClick={() => toggleType(ty.id)}
                     >
                       <div className="ico">{ty.icon}</div>
                       <div>
                         <div className="nm">{t(ty.name)}</div>
-                        {locked ? (
-                          <div className="lk">{t("Upgrade")}</div>
-                        ) : allowsOverage ? (
+                        {allowsOverage ? (
                           <div
                             className="lk"
                             style={{ color: "var(--zs-sage-deep)" }}
@@ -920,7 +955,7 @@ export default function Migrate() {
                 <input type="hidden" name="types" value={picked.join(",")} />
                 {picked.includes("products") && <ProductFilterFields key={selectedSource || ""} sourceShop={selectedSource} />}
                 <NewTypeNotes picked={picked} />
-                <p style={{ margin: "8px 0", fontSize: 12.5, color: "#8a7d70" }}>
+                <p style={{ margin: "8px 0", fontSize: 12.5, color: "#706455" }}>
                   <ListChecks size={13} style={{ verticalAlign: "-2px" }} />{" "}
                   {t("Some settings can't be copied by any app (payments, checkout, taxes, notifications, domains, staff). {link} lists them with links to this store's settings.", {
                     link: <RouterLink to="/app/manual-steps">{t("Manual steps")}</RouterLink>,
@@ -943,8 +978,19 @@ export default function Migrate() {
                 </button>
               </runFetcher.Form>
 
+              {run.other && !jobRunning && (
+                <div className="zs-banner info">
+                  <Loader2 size={16} />
+                  <span>
+                    {run.other === "sync"
+                      ? t("A sync is running right now. A migration can start when it has finished; follow it in {history}.", { history: <RouterLink to="/app/history">{t("History")}</RouterLink> })
+                      : t("Another run is in progress. A migration can start when it has finished; follow it in {history}.", { history: <RouterLink to="/app/history">{t("History")}</RouterLink> })}
+                  </span>
+                </div>
+              )}
+
               {result?.error && (
-                <div className="zs-banner err">
+                <div className="zs-banner err" role="alert">
                   <AlertCircle size={16} /> {t(
                     result.error,
                     result.errorTypes
@@ -988,12 +1034,22 @@ export default function Migrate() {
                       {job.error ? ` — ${tStatus(t, job.error)}` : "."}
                     </div>
                   ) : (
-                    <div className="zs-banner ok">
-                      <CheckCircle2 size={16} />
-                      {job.status === "stopped"
-                        ? t("Migration stopped — {summary}", { summary: job.summary })
-                        : t("Migration finished — {summary}", { summary: job.summary })}
-                      {job.status === "partial" ? ` ${t("(some items failed)")}` : ""}
+                    <div className={`zs-banner ${runTone(job.status)}`} role="status">
+                      {runTone(job.status) === "warn" ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
+                      <span>
+                        {job.status === "stopped"
+                          ? t("Migration stopped — {summary}", { summary: job.summary })
+                          : t("Migration finished — {summary}", { summary: job.summary })}
+                        {job.status === "partial" && (
+                          <>
+                            {" · "}
+                            {t("{n} items failed. {link} lists each one and why.", {
+                              n: job.failed,
+                              link: <RouterLink to="/app/history">{t("History")}</RouterLink>,
+                            })}
+                          </>
+                        )}
+                      </span>
                     </div>
                   )}
                   <div className="zs-result">

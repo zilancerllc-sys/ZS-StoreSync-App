@@ -1,8 +1,11 @@
-import { useEffect, useState } from "react";
+import { networkSafeAction } from "../network-safe.js";
+import { useEffect, useRef, useState } from "react";
 import { useLoaderData, useFetcher, useRevalidator, useSearchParams, Link as RouterLink } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import { brandStyles } from "./zs-styles.js";
+import ConfirmPanel from "../components/ConfirmPanel";
+import { previewForProduct } from "../lib/admin-ui.js";
 import { useLocale, useT } from "../i18n";
 import {
   backupOverview,
@@ -49,13 +52,21 @@ export const loader = async ({ request }) => {
   };
 };
 
+// A dropped connection shows an inline error on the card, not a crash page.
+export const clientAction = networkSafeAction;
+
 export const action = async ({ request }) => {
   const { session } = await authenticate.admin(request);
   const shop = session.shop;
   const form = await request.formData();
   const intent = form.get("intent");
-  if (intent === "backup-now") return requestManualBackup(shop);
-  if (intent === "preview") return { preview: await restorePreview(shop, String(form.get("versionId") || "")) };
+  if (intent === "backup-now") return { ...(await requestManualBackup(shop)), intent };
+  if (intent === "preview") {
+    // the id comes back with the answer: the page shows a comparison only next
+    // to the version it was made for
+    const versionId = String(form.get("versionId") || "");
+    return { versionId, preview: await restorePreview(shop, versionId) };
+  }
   if (intent === "cancel") {
     await cancelRestore(shop, String(form.get("id") || ""));
     return { ok: true };
@@ -75,10 +86,11 @@ export const action = async ({ request }) => {
         items = [];
       }
     }
-    return startRestore(shop, items, {
+    const started = await startRestore(shop, items, {
       onHandleTaken: form.get("onHandleTaken") === "overwrite" ? "overwrite" : "skip",
       restoreStock: form.get("restoreStock") !== "0",
     });
+    return { ...started, intent: "restore" };
   }
   return { error: "Unknown action." };
 };
@@ -118,6 +130,8 @@ export default function Backups() {
   const [onHandleTaken, setOnHandleTaken] = useState("skip");
   const [restoreStock, setRestoreStock] = useState(true);
   const [search, setSearch] = useState(q);
+  // What the merchant is being asked to confirm: nothing is written before that.
+  const [ask, setAsk] = useState(null); // { kind: "version" | "selected" | "all", ... }
   // A fixed time zone keeps the server render and the browser's hydration
   // producing the same text (as on History): a mismatch breaks the controls.
   const fmt = (d) =>
@@ -135,14 +149,65 @@ export default function Backups() {
     if (act.state === "idle" && act.data) revalidator.revalidate();
   }, [act.state, act.data]);
 
+  // "Back up now" only queues it; watch for the run so the page shows it start.
+  const lastRunId = overview.runs[0]?.id || "";
+  const [queuedAfter, setQueuedAfter] = useState(null);
+  useEffect(() => {
+    if (act.state === "idle" && act.data?.intent === "backup-now" && act.data.ok) setQueuedAfter(lastRunId);
+    if (act.state === "idle" && act.data?.intent === "restore" && !act.data.error) setAsk(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [act.state, act.data]);
+  const queued = queuedAfter !== null && queuedAfter === lastRunId;
+  useEffect(() => {
+    if (!queued) return undefined;
+    const timer = setInterval(() => revalidator.revalidate(), 10000);
+    const stop = setTimeout(() => setQueuedAfter(null), 10 * 60 * 1000);
+    return () => {
+      clearInterval(timer);
+      clearTimeout(stop);
+    };
+  }, [queued, revalidator]);
+
+  // The versions card sits between two long lists: bring it into view.
+  const versionsRef = useRef(null);
+  const openGid = history?.product?.productGid || "";
+  useEffect(() => {
+    setAsk(null);
+    if (!openGid || !versionsRef.current) return;
+    versionsRef.current.scrollIntoView({ block: "start" });
+    versionsRef.current.focus({ preventScroll: true });
+  }, [openGid]);
+  const shown = preview.state === "idle" ? previewForProduct(preview.data, history) : null;
+
   const { rules, row, plan } = overview;
   const send = (data) => act.submit(data, { method: "post" });
-  const restoreItems = (items) => {
+  const confirmRestore = () => {
+    setAsk({ ...ask, sent: true });
+    const opts = { onHandleTaken, restoreStock: restoreStock ? "1" : "0" };
+    if (ask.kind === "all") {
+      send({ intent: "restore-all-deleted", ...opts });
+      return;
+    }
     // picks are cleared once sent: restored products leave the Deleted list
     // and their histories move to new ids, so sending them again would fail
     setPicked(new Set());
-    send({ intent: "restore", items: JSON.stringify(items), onHandleTaken, restoreStock: restoreStock ? "1" : "0" });
+    send({ intent: "restore", items: JSON.stringify(ask.items), ...opts });
   };
+  const restoring = act.state !== "idle" && String(act.formData?.get("intent") || "").startsWith("restore");
+  const askError = ask?.sent && act.state === "idle" ? act.data?.error : null;
+  const blocked = act.state !== "idle" || restore?.status === "running";
+  // What happens when another product already has the URL, and to stock: the
+  // two choices above the Deleted list, said again where they take effect.
+  const choiceLines = (
+    <>
+      <li>
+        {onHandleTaken === "overwrite"
+          ? t("If another product already uses the same URL, that product is overwritten: its text, prices, variants and images are replaced. What it has now is saved first as a version.")
+          : t("If another product already uses the same URL, the deleted product is skipped and nothing is changed.")}
+      </li>
+      <li>{restoreStock ? t("Saved stock levels are restored too.") : t("Stock levels are not restored: the products come back with 0 in stock.")}</li>
+    </>
+  );
   const toggle = (gid) =>
     setPicked((prev) => {
       const next = new Set(prev);
@@ -169,7 +234,13 @@ export default function Backups() {
               {t("Every product is saved on a schedule, with its images, variants, prices, SEO, metafields and collections. If products are deleted or changed by mistake, bring any saved version back in one click.")}
             </p>
 
-            {act.data?.error && <div className="zs-note err">{t(act.data.error)}</div>}
+            {act.data?.error && !ask && <div className="zs-note err" role="alert">{t(act.data.error)}</div>}
+            {act.state === "idle" && act.data?.intent === "restore" && !act.data.error && (
+              <div className="zs-note ok" role="status">{t("Restore started. Follow it under “Last restore” below.")}</div>
+            )}
+            {queued && !running && (
+              <div className="zs-note ok" role="status">{t("Backup requested. It starts within a few minutes and shows up under “Recent backups”.")}</div>
+            )}
 
             {!overview.configured && (
               <div className="zs-note err">{t("Backups are being set up on our side. Please check back soon.")}</div>
@@ -183,7 +254,7 @@ export default function Backups() {
                   <ul className="zs-list">
                     <li>{t("Starter: daily backup, up to {n} products", { n: 500 })}</li>
                     <li>{t("Growth: daily backup, up to {n} products", { n: "5,000" })}</li>
-                    <li>{t("Pro: a backup every 6 hours, no product limit")}</li>
+                    <li>{t("Pro: a backup every 6 hours, up to {n} products", { n: "100,000" })}</li>
                     <li>{t("Every version is kept for as long as you stay on a paid plan.")}</li>
                   </ul>
                   {row?.purgeAfter && (
@@ -210,7 +281,7 @@ export default function Backups() {
                       <RouterLink to="/app/plan">{t("Upgrade")}</RouterLink>
                     </p>
                   )}
-                  <button type="button" className="zs-btn" disabled={act.state !== "idle" || running} onClick={() => send({ intent: "backup-now" })}>
+                  <button type="button" className="zs-btn" disabled={act.state !== "idle" || running || queued} onClick={() => send({ intent: "backup-now" })}>
                     {t("Back up now")}
                   </button>
                 </div>
@@ -281,21 +352,51 @@ export default function Backups() {
                       <button
                         type="button"
                         className="zs-btn"
-                        disabled={act.state !== "idle" || restore?.status === "running"}
-                        onClick={() => send({ intent: "restore-all-deleted", onHandleTaken, restoreStock: restoreStock ? "1" : "0" })}
+                        disabled={blocked}
+                        onClick={() => setAsk({ kind: "all" })}
                       >
                         <RotateCcw size={14} /> {t("Restore all {n} deleted products", { n: deleted.total })}
                       </button>
                       <button
                         type="button"
                         className="zs-btn zs-btn-ghost"
-                        disabled={!picked.size || act.state !== "idle" || restore?.status === "running"}
-                        onClick={() => restoreItems([...picked].map((productGid) => ({ productGid })))}
+                        disabled={!picked.size || blocked}
+                        onClick={() => setAsk({ kind: "selected", items: [...picked].map((productGid) => ({ productGid })) })}
                       >
                         {t("Restore selected ({n})", { n: picked.size })}
                       </button>
                     </div>
+                    {(ask?.kind === "all" || ask?.kind === "selected") && (
+                      <ConfirmPanel
+                        key={ask.kind}
+                        title={
+                          ask.kind === "all"
+                            ? deleted.total === 1
+                              ? t("Bring back the deleted product?")
+                              : t("Bring back all {n} deleted products?", { n: deleted.total })
+                            : ask.items.length === 1
+                              ? t("Bring back the selected product?")
+                              : t("Bring back the {n} selected products?", { n: ask.items.length })
+                        }
+                        confirm={restoring ? t("Starting…") : t("Yes, restore")}
+                        busy={restoring}
+                        error={askError}
+                        onCancel={() => setAsk(null)}
+                        onConfirm={confirmRestore}
+                      >
+                        <ul>
+                          <li>{t("Each one is created again in your store from its newest saved version, with the same status it had.")}</li>
+                          {choiceLines}
+                        </ul>
+                      </ConfirmPanel>
+                    )}
                     <p className="zs-muted">{t("Restored products come back as new products with the same URL, SKUs, images and prices. Shopify gives them a new ID.")}</p>
+                    {deleted.total > deleted.rows.length && (
+                      <p className="zs-muted">
+                        {t("Showing the {shown} most recently deleted of {total}. Restoring all deleted products includes the ones not shown.", { shown: deleted.rows.length, total: deleted.total })}
+                      </p>
+                    )}
+                    <div className="zs-scroll">
                     <table className="zs-tbl">
                       <thead>
                         <tr><th /><th>{t("Product")}</th><th>{t("SKU")}</th><th>{t("Deleted")}</th><th /></tr>
@@ -303,7 +404,7 @@ export default function Backups() {
                       <tbody>
                         {deleted.rows.map((p) => (
                           <tr key={p.id}>
-                            <td><input type="checkbox" checked={picked.has(p.productGid)} onChange={() => toggle(p.productGid)} /></td>
+                            <td><input type="checkbox" aria-label={t("Select {title}", { title: p.title })} checked={picked.has(p.productGid)} onChange={() => toggle(p.productGid)} /></td>
                             <td>
                               {p.title}
                               {/* a product another product's restore was written over */}
@@ -317,18 +418,45 @@ export default function Backups() {
                         ))}
                       </tbody>
                     </table>
+                    </div>
                   </>
                 )}
               </div>
             )}
 
             {rules && history && (
-              <div className="zs-card" id="versions">
+              <div className="zs-card zs-versions" id="versions" ref={versionsRef} tabIndex={-1}>
                 <div className="zs-card-t">
                   <History size={16} /> {t("Versions of {title}", { title: history.product.title })}
                   <button type="button" className="zs-link zs-right" onClick={() => openProduct(null)}>{t("Close")}</button>
                 </div>
                 <p className="zs-muted">{t("A new version is saved each time the product changed. Pick any version to see what restoring it would change.")}</p>
+                {ask?.kind === "version" && (
+                  <ConfirmPanel
+                    key={ask.version.id}
+                    title={t("Restore “{title}” to the version saved {date}?", { title: history.product.title, date: fmt(ask.version.capturedAt) })}
+                    confirm={restoring ? t("Starting…") : t("Yes, restore this version")}
+                    busy={restoring}
+                    error={askError}
+                    onCancel={() => setAsk(null)}
+                    onConfirm={confirmRestore}
+                  >
+                    {history.product.deletedAt && !history.product.restoredAt ? (
+                      <ul>
+                        <li>{t("This product is deleted. It is created again in your store from this version, with a new ID.")}</li>
+                        {choiceLines}
+                      </ul>
+                    ) : (
+                      <ul>
+                        <li>{t("The live product is overwritten: title, description, URL, status, tags, SEO, prices, SKUs, options, metafields and collections go back to what they were then.")}</li>
+                        <li>{t("Variants and images added after that date are removed from the product.")}</li>
+                        <li>{t("Stock of variants that are still on the product is not changed.")}</li>
+                        <li>{t("What the product has now is saved first as a version of its own. To undo the restore, bring that version back.")}</li>
+                      </ul>
+                    )}
+                  </ConfirmPanel>
+                )}
+                <div className="zs-scroll">
                 <table className="zs-tbl">
                   <thead>
                     <tr><th>{t("Saved")}</th><th>{t("What changed")}</th><th>{t("Price")}</th><th>{t("Variants")}</th><th>{t("Images")}</th><th /></tr>
@@ -348,8 +476,8 @@ export default function Backups() {
                           <button
                             type="button"
                             className="zs-btn zs-btn-sm"
-                            disabled={act.state !== "idle" || restore?.status === "running"}
-                            onClick={() => restoreItems([{ productGid: history.product.productGid, versionId: v.id }])}
+                            disabled={blocked || v.missing}
+                            onClick={() => setAsk({ kind: "version", version: v, items: [{ productGid: history.product.productGid, versionId: v.id }] })}
                           >
                             {t("Restore this version")}
                           </button>
@@ -358,24 +486,30 @@ export default function Backups() {
                     ))}
                   </tbody>
                 </table>
-                {preview.state !== "idle" && <div className="zs-muted">{t("Comparing with the live product…")}</div>}
-                {preview.data?.preview && (
-                  <div className="zs-preview">
-                    {preview.data.preview.error ? (
-                      <div className="zs-note err">{t(preview.data.preview.error)}</div>
-                    ) : preview.data.preview.gone ? (
+                </div>
+                {history.more && <p className="zs-muted">{t("Showing the newest {n} versions.", { n: history.versions.length })}</p>}
+                {preview.state !== "idle" && <div className="zs-muted" role="status">{t("Comparing with the live product…")}</div>}
+                {preview.state === "idle" && preview.data?.error && <div className="zs-note err" role="alert">{t(preview.data.error)}</div>}
+                {shown && (
+                  <div className="zs-preview" role="status">
+                    <div className="zs-preview-t">{t("What restoring the version saved {date} would change", { date: fmt(shown.version.capturedAt) })}</div>
+                    {shown.preview.error ? (
+                      <div className="zs-note err">{t(shown.preview.error)}</div>
+                    ) : shown.preview.gone ? (
                       <div className="zs-note">{t("This product is deleted from the store. Restoring creates it again from this version.")}</div>
-                    ) : preview.data.preview.rows.length === 0 ? (
+                    ) : shown.preview.rows.length === 0 ? (
                       <div className="zs-note">{t("The live product already matches this version.")}</div>
                     ) : (
+                      <div className="zs-scroll">
                       <table className="zs-tbl">
                         <thead><tr><th>{t("Field")}</th><th>{t("Now on the store")}</th><th>{t("After restore")}</th></tr></thead>
                         <tbody>
-                          {preview.data.preview.rows.map((r, i) => (
+                          {shown.preview.rows.map((r, i) => (
                             <tr key={i}><td>{fieldLabel(t, r.field)}</td><td className="zs-old">{r.before || "—"}</td><td className="zs-new">{r.after || "—"}</td></tr>
                           ))}
                         </tbody>
                       </table>
+                      </div>
                     )}
                   </div>
                 )}
@@ -396,9 +530,15 @@ export default function Backups() {
                     setParams(next);
                   }}
                 >
-                  <input type="search" value={search} placeholder={t("Search by title, URL handle or SKU")} onChange={(e) => setSearch(e.target.value)} />
+                  <input type="search" value={search} aria-label={t("Search by title, URL handle or SKU")} placeholder={t("Search by title, URL handle or SKU")} onChange={(e) => setSearch(e.target.value)} />
                   <button type="submit" className="zs-btn zs-btn-sm">{t("Search")}</button>
                 </form>
+                {products.total === 0 ? (
+                  <p className="zs-muted" style={{ marginTop: 12 }}>
+                    {q ? t("No saved product matches “{q}”.", { q }) : t("Nothing is saved yet. Products appear here after the first backup.")}
+                  </p>
+                ) : (
+                <div className="zs-scroll">
                 <table className="zs-tbl">
                   <thead><tr><th>{t("Product")}</th><th>{t("Versions")}</th><th>{t("Last changed")}</th><th /></tr></thead>
                   <tbody>
@@ -412,6 +552,8 @@ export default function Backups() {
                     ))}
                   </tbody>
                 </table>
+                </div>
+                )}
                 {products.total > PAGE && (
                   <div className="zs-actions">
                     <button type="button" className="zs-btn zs-btn-ghost zs-btn-sm" disabled={page === 0} onClick={() => setParams((p) => { p.set("page", String(page - 1)); return p; })}>{t("Previous")}</button>
@@ -429,6 +571,14 @@ export default function Backups() {
 }
 
 const pageStyles = `
+  .zs-root{--zs-font-display:"Fraunces",Georgia,serif;--zs-font-body:"Hanken Grotesk",-apple-system,sans-serif;font-family:var(--zs-font-body);color:var(--zs-dark);}
+  .zs-section-wrap{width:100vw;position:relative;left:50%;right:50%;margin-left:-50vw;margin-right:-50vw;box-sizing:border-box;}
+  .zs-sec-eyebrow{font-size:11px;font-weight:700;letter-spacing:1.6px;text-transform:uppercase;color:var(--zs-clay);margin-bottom:6px;}
+  .zs-sec-title{font-family:var(--zs-font-display);font-size:22px;font-weight:600;color:var(--zs-dark);margin:0 0 4px;letter-spacing:-.01em;}
+  .zs-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%;}
+  .zs-versions{scroll-margin-top:12px;outline:none;}
+  .zs-preview-t{font-weight:700;font-size:13.5px;margin-bottom:4px;}
+  .zs-note.ok{background:#eaf4e3;border-color:#cfe6c0;color:#2e6b1a;}
   .zs-wrap{max-width:1100px;margin:0 auto;padding:24px 16px 48px;}
   .zs-lead{color:var(--zs-dark-2);max-width:760px;margin:6px 0 18px;}
   .zs-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px;}

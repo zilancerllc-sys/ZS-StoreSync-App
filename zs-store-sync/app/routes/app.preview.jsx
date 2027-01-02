@@ -10,7 +10,7 @@ import { previewCounts, DRY_RUN_TYPES } from "../migrator.server";
 import { getActiveJob, startMigrationJob } from "../jobs.server";
 import { brandStyles } from "./zs-styles.js";
 import { useT } from "../i18n";
-import { Eye, Loader2, AlertCircle } from "lucide-react";
+import { Eye, Loader2, AlertCircle, Lock } from "lucide-react";
 
 export const loader = async ({ request }) => {
   const { session } = await authenticate.admin(request);
@@ -91,7 +91,6 @@ export const action = async ({ request }) => {
 };
 
 const pageStyles = `
-  @import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600&family=Hanken+Grotesk:wght@400;500;600;700&display=swap');
   .zs-root{--zs-font-display:"Fraunces",serif;--zs-font-body:"Hanken Grotesk",sans-serif;--zs-r-sm:10px;--zs-r-md:14px;--zs-r-lg:20px;--zs-shadow-sm:0 1px 2px rgba(58,49,40,.04),0 2px 8px rgba(58,49,40,.05);--zs-shadow-clay:0 10px 30px rgba(169,139,118,.28);font-family:var(--zs-font-body);color:var(--zs-dark);}
   .zs-section-wrap{width:100vw;position:relative;left:50%;right:50%;margin-left:-50vw;margin-right:-50vw;padding:1.5rem;box-sizing:border-box;}
   .zs-wrap{max-width:1400px;margin:0 auto;}
@@ -104,7 +103,7 @@ const pageStyles = `
   .zs-chk-row{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0;}
   .zs-chk{font-size:13px;font-weight:600;padding:8px 14px;border:1px solid var(--zs-border);border-radius:20px;cursor:pointer;user-select:none;transition:all .15s;background:none;font-family:inherit;color:inherit;}
   .zs-chk.on{background:var(--zs-clay-soft);border-color:var(--zs-clay);color:var(--zs-clay-deep);}
-  .zs-chk.lock{opacity:.4;cursor:not-allowed;}
+  .zs-chk.lock{display:inline-flex;align-items:center;gap:5px;border-style:dashed;color:var(--zs-clay-deep);text-decoration:none;}
   .zs-btn{background:var(--zs-clay);color:#fff;border:none;padding:12px 22px;border-radius:var(--zs-r-sm);font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:8px;box-shadow:var(--zs-shadow-clay);}
   .zs-btn:disabled{opacity:.5;cursor:not-allowed;}
   .zs-btn-ghost{background:var(--zs-white);color:var(--zs-clay-deep);border:1px solid var(--zs-border);}
@@ -223,16 +222,21 @@ export default function Preview() {
                       const locked = !allowedTypes.includes(ty.id);
                       const left = remaining[ty.id] ?? 0;
                       const lim = limits[ty.id] ?? 0;
-                      const meta = locked
-                        ? ""
-                        : allowsOverage
-                          ? ` · ${t("{n}/mo +overage", { n: lim })}`
-                          : ` · ${left}/${lim}`;
+                      if (locked) {
+                        return (
+                          <RouterLink key={ty.id} to="/app/plan" className="zs-chk lock">
+                            <Lock size={12} /> {t(ty.name)} · {t("Upgrade")}
+                          </RouterLink>
+                        );
+                      }
+                      const meta = allowsOverage
+                        ? ` · ${t("{n}/mo +overage", { n: lim })}`
+                        : ` · ${left}/${lim}`;
                       return (
                         <button
                           type="button"
                           key={ty.id}
-                          className={`zs-chk ${picked.includes(ty.id) ? "on" : ""} ${locked ? "lock" : ""}`}
+                          className={`zs-chk ${picked.includes(ty.id) ? "on" : ""}`}
                           aria-pressed={picked.includes(ty.id)}
                           onClick={() => toggle(ty.id)}
                         >

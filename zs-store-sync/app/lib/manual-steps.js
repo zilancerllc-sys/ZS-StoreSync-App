@@ -87,7 +87,7 @@ export const MANUAL_STEPS = [
   {
     id: "theme",
     title: "Theme",
-    why: "Theme copy waits for Shopify's theme permission. Until then, follow the Copy your theme guide.",
+    why: "Download the theme from the old store and upload it here. The Copy your theme guide shows each step.",
     path: "themes",
     appPath: "/app/theme-guide",
   },

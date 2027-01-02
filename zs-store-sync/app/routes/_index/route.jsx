@@ -63,9 +63,9 @@ export default function App() {
             redirects, metaobjects, metafields and blog posts in one run.
           </li>
           <li>
-            <strong>Smart delta sync</strong>. Re-run anytime — items that
-            already exist in the target store are detected live and skipped, so
-            only new items are created.
+            <strong>Sync changes</strong>. Re-run anytime — items that already
+            exist in the target store are updated to match the source, and new
+            items are created. Nothing is deleted.
           </li>
           <li>
             <strong>Secure pairing</strong>. A source store is only readable

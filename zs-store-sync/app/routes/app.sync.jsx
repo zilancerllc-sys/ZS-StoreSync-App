@@ -26,6 +26,8 @@ import { useT } from "../i18n";
 import { ProductFilterFields, NewTypeNotes } from "../components/ProductFilterFields";
 import { setInstantSync } from "../instant-sync.server";
 import { StopRunButton } from "../components/StopRunButton";
+import ConfirmPanel from "../components/ConfirmPanel";
+import { runInProgress, runTone } from "../lib/admin-ui.js";
 import { productFilterFromForm } from "../lib/product-filter";
 import { tStatus } from "../lib/status-text.js";
 import { pickedForSource, frequencyForSchedule } from "../lib/sync-schedule-ui.js";
@@ -48,7 +50,9 @@ export const loader = async ({ request }) => {
     .sort((a, b) => (b.lastUsedAt?.getTime() ?? 0) - (a.lastUsedAt?.getTime() ?? 0));
   const usage = await getUsage(shop);
   const schedules = await listSchedules(shop);
+  const run = runInProgress(await getActiveJob(shop), "sync");
   return {
+    run,
     connections: connections.map((c) => ({
       sourceShop: c.sourceShop,
       lastUsedAt: c.lastUsedAt,
@@ -319,7 +323,6 @@ export const action = async ({ request }) => {
 };
 
 const pageStyles = `
-  @import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600&family=Hanken+Grotesk:wght@400;500;600;700&display=swap');
   .zs-root{--zs-font-display:"Fraunces",serif;--zs-font-body:"Hanken Grotesk",sans-serif;--zs-r-sm:10px;--zs-r-md:14px;--zs-r-lg:20px;--zs-shadow-sm:0 1px 2px rgba(58,49,40,.04),0 2px 8px rgba(58,49,40,.05);--zs-shadow-clay:0 10px 30px rgba(169,139,118,.28);font-family:var(--zs-font-body);color:var(--zs-dark);}
   .zs-section-wrap{width:100vw;position:relative;left:50%;right:50%;margin-left:-50vw;margin-right:-50vw;padding:1.5rem;box-sizing:border-box;}
   .zs-wrap{max-width:1400px;margin:0 auto;}
@@ -331,11 +334,14 @@ const pageStyles = `
   .zs-chk-row{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0;}
   .zs-chk{font-size:13px;font-weight:600;padding:8px 14px;border:1px solid var(--zs-border);border-radius:20px;cursor:pointer;user-select:none;transition:all .15s;background:none;font-family:inherit;color:inherit;}
   .zs-chk.on{background:var(--zs-clay-soft);border-color:var(--zs-clay);color:var(--zs-clay-deep);}
-  .zs-chk.lock{opacity:.4;cursor:not-allowed;}
+  .zs-chk.lock{display:inline-flex;align-items:center;gap:5px;border-style:dashed;color:var(--zs-clay-deep);text-decoration:none;}
   .zs-btn{background:var(--zs-clay);color:#fff;border:none;padding:12px 22px;border-radius:var(--zs-r-sm);font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:8px;box-shadow:var(--zs-shadow-clay);}
   .zs-btn:disabled{opacity:.5;cursor:not-allowed;}
   .zs-banner{display:flex;gap:9px;align-items:center;padding:13px 15px;border-radius:var(--zs-r-sm);font-size:13px;margin-top:14px;}
   .zs-banner.err{background:#fbeaea;color:#9a3412;border:1px solid #f3d2d2;}
+  .zs-banner.warn{background:#fff6e5;color:#6b4a0d;border:1px solid #f0d199;}
+  .zs-banner.info{background:var(--zs-cream-tint);color:var(--zs-clay-deep);border:1px solid var(--zs-border);}
+  .zs-banner>svg{flex-shrink:0;}
   .zs-banner.ok{background:var(--zs-sage-soft);color:var(--zs-sage-deep);border:1px solid #d9e0c4;}
   .zs-log{margin-top:14px;background:var(--zs-dark);border-radius:var(--zs-r-md);padding:14px 16px;max-height:240px;overflow:auto;font-family:ui-monospace,monospace;font-size:12px;line-height:1.7;color:rgba(255,255,255,.8);}
   .zs-log div{white-space:pre-wrap;}
@@ -348,7 +354,7 @@ const pageStyles = `
   .zs-locked svg{flex-shrink:0;margin-top:2px;}
   .zs-locked a{color:var(--zs-clay-deep);font-weight:700;}
   .zs-sched-state{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border:1px solid var(--zs-border);border-left:3px solid var(--zs-sage-deep);border-radius:0 var(--zs-r-sm) var(--zs-r-sm) 0;padding:12px 14px;margin-bottom:14px;font-size:13px;color:var(--zs-dark);background:var(--zs-cream-soft);}
-  .zs-sched-state.off{border-left-color:var(--zs-muted);opacity:.75;}
+  .zs-sched-state.off{border-left-color:var(--zs-muted);}
   .zs-sched-meta{font-size:12px;color:var(--zs-muted);margin-top:3px;}
   .zs-btn-link{background:none;border:none;font-family:inherit;font-size:12.5px;font-weight:600;color:var(--zs-muted);cursor:pointer;display:inline-flex;align-items:center;gap:5px;padding:4px 0;}
   .zs-btn-link:hover{color:#9a3412;}
@@ -359,8 +365,11 @@ const pageStyles = `
   .zs-sched-hint{font-size:12px;color:var(--zs-muted);margin-top:11px;line-height:1.55;}
   .zs-check{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--zs-dark);cursor:pointer;padding-bottom:11px;}
   .zs-check input{width:16px;height:16px;accent-color:var(--zs-clay);cursor:pointer;}
+  .zs-input{padding:12px 14px;border:1px solid var(--zs-border);border-radius:var(--zs-r-sm);font-size:14px;font-family:inherit;color:var(--zs-dark);background:var(--zs-cream-soft);box-sizing:border-box;max-width:100%;}
   .zs-field input.zs-input{min-width:230px;flex:none;}
 `;
+
+const PLAN_NAME = { free: "Free", starter: "Starter", growth: "Growth", pro: "Pro" };
 
 const TYPES = [
   { id: "products", name: "Products" },
@@ -383,7 +392,7 @@ export default function Sync() {
   const {
     connections, allowedTypes, remaining, limits, allowsOverage,
     plan, canSchedule, allowedFrequencies, schedules, instantSources,
-    orphanSchedules,
+    orphanSchedules, run,
   } = useLoaderData();
   const fetcher = useFetcher();
   const jobFetcher = useFetcher();
@@ -401,7 +410,8 @@ export default function Sync() {
   const [picked, setPicked] = useState(() =>
     pickedForSource(schedules, connections[0]?.sourceShop || "", allowedTypes),
   );
-  const [activeJobId, setActiveJobId] = useState(null);
+  // A sync that was already running when the page opened is picked up again.
+  const [activeJobId, setActiveJobId] = useState(run.jobId);
   const data = fetcher.data;
 
   const job = jobFetcher.data?.job;
@@ -422,11 +432,13 @@ export default function Sync() {
       revalidator.revalidate();
       return undefined;
     }
-    const timer = setInterval(() => {
+    const poll = () => {
       if (jobFetcherRef.current.state === "idle") {
         jobFetcherRef.current.load(`/app/jobs/${activeJobId}`);
       }
-    }, 2500);
+    };
+    poll();
+    const timer = setInterval(poll, 2500);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeJobId, job?.id, job?.finished]);
@@ -477,15 +489,20 @@ export default function Sync() {
                       const locked = !allowedTypes.includes(ty.id);
                       const left = remaining[ty.id] ?? 0;
                       const lim = limits[ty.id] ?? 0;
-                      const meta = locked
-                        ? ""
-                        : allowsOverage
-                          ? ` · ${t("{n}/mo +overage", { n: lim })}`
-                          : ` · ${left}/${lim}`;
+                      if (locked) {
+                        return (
+                          <RouterLink key={ty.id} to="/app/plan" className="zs-chk lock">
+                            <Lock size={12} /> {t(ty.name)} · {t("Upgrade")}
+                          </RouterLink>
+                        );
+                      }
+                      const meta = allowsOverage
+                        ? ` · ${t("{n}/mo +overage", { n: lim })}`
+                        : ` · ${left}/${lim}`;
                       return (
                         <button key={ty.id}
                           type="button"
-                          className={`zs-chk ${picked.includes(ty.id) ? "on" : ""} ${locked ? "lock" : ""}`}
+                          className={`zs-chk ${picked.includes(ty.id) ? "on" : ""}`}
                           aria-pressed={picked.includes(ty.id)}
                           onClick={() => toggle(ty.id)}>
                           {t(ty.name)}{meta}
@@ -502,8 +519,18 @@ export default function Sync() {
                 </fetcher.Form>
               )}
 
+              {run.other && !jobRunning && (
+                <div className="zs-banner info">
+                  <Loader2 size={16} />
+                  <span>
+                    {run.other === "migrate"
+                      ? t("A migration is running right now. A sync can start when it has finished; follow it in {history}.", { history: <RouterLink to="/app/history">{t("History")}</RouterLink> })
+                      : t("Another run is in progress. A sync can start when it has finished; follow it in {history}.", { history: <RouterLink to="/app/history">{t("History")}</RouterLink> })}
+                  </span>
+                </div>
+              )}
               {data?.error && (
-                <div className="zs-banner err"><AlertCircle size={16} /> {t(data.error)}</div>
+                <div className="zs-banner err" role="alert"><AlertCircle size={16} /> {t(data.error)}</div>
               )}
               {jobRunning && (
                 <>
@@ -525,15 +552,25 @@ export default function Sync() {
                       <AlertCircle size={16} /> {t("Sync failed")}{job.error ? ` — ${tStatus(t, job.error)}` : "."}
                     </div>
                   ) : (
-                    <div className="zs-banner ok">
-                      <CheckCircle2 size={16} />{" "}
-                      {job.status === "stopped" && `${t("Stopped")} — `}
-                      {t("Synced — {created} new, {updated} updated, {skipped} already up to date.", {
-                        created: job.created,
-                        updated: job.updated ?? 0,
-                        skipped: job.skipped,
-                      })}
-                      {job.status === "partial" ? ` ${t("(some items failed)")}` : ""}
+                    <div className={`zs-banner ${runTone(job.status)}`} role="status">
+                      {runTone(job.status) === "warn" ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
+                      <span>
+                        {job.status === "stopped" && `${t("Stopped")} — `}
+                        {t("Synced — {created} new, {updated} updated, {skipped} already up to date.", {
+                          created: job.created,
+                          updated: job.updated ?? 0,
+                          skipped: job.skipped,
+                        })}
+                        {job.status === "partial" && (
+                          <>
+                            {" "}
+                            {t("{n} items failed. {link} lists each one and why.", {
+                              n: job.failed,
+                              link: <RouterLink to="/app/history">{t("History")}</RouterLink>,
+                            })}
+                          </>
+                        )}
+                      </span>
                     </div>
                   )}
                   {job.logs?.length > 0 && (
@@ -622,6 +659,25 @@ function OrphanSchedules({ items }) {
   );
 }
 
+// Turning the schedule off deletes it, so it asks first.
+function UnscheduleConfirm({ src, fetcher, onClose }) {
+  const t = useT();
+  const busy = fetcher.state !== "idle";
+  return (
+    <ConfirmPanel
+      title={t("Turn off automatic sync from {shop}?", { shop: src })}
+      cancel={t("Keep it on")}
+      confirm={busy ? t("Turning off…") : t("Yes, turn it off")}
+      busy={busy}
+      error={!busy ? fetcher.data?.error : null}
+      onCancel={onClose}
+      onConfirm={() => fetcher.submit({ intent: "unschedule", sourceShop: src }, { method: "post" })}
+    >
+      <p>{t("The schedule is deleted, with its data types, time and email setting. Changes on the source store are no longer copied on their own. Nothing already copied is removed, and you can set up a new schedule any time.")}</p>
+    </ConfirmPanel>
+  );
+}
+
 function InstantSyncCard({ src, canUse, on }) {
   const t = useT();
   const fetcher = useFetcher();
@@ -674,6 +730,11 @@ function AutoSyncCard({
 }) {
   const t = useT();
   const scheduleFetcher = useFetcher();
+  const offFetcher = useFetcher();
+  const [askOff, setAskOff] = useState(false);
+  useEffect(() => {
+    if (offFetcher.state === "idle" && offFetcher.data?.scheduleRemoved) setAskOff(false);
+  }, [offFetcher.state, offFetcher.data]);
   const existing = schedules.find((s) => s.sourceShop === src) || null;
 
   const [frequency, setFrequency] = useState(
@@ -719,7 +780,7 @@ function AutoSyncCard({
         <div className="zs-locked">
           <Lock size={15} />
           <span>
-            {t("Automatic sync isn't included on the {plan} plan.", { plan })}{" "}
+            {t("Automatic sync isn't included on the {plan} plan.", { plan: t(PLAN_NAME[plan] || plan) })}{" "}
             <RouterLink to="/app/plan">{t("See plans")}</RouterLink>{" "}
             {t("— Starter syncs weekly, Growth daily, Pro every 6 hours.")}
           </span>
@@ -741,15 +802,14 @@ function AutoSyncCard({
                     : ""}
                 </div>
               </div>
-              <scheduleFetcher.Form method="post">
-                <input type="hidden" name="intent" value="unschedule" />
-                <input type="hidden" name="sourceShop" value={src} />
-                <button className="zs-btn-link" disabled={saving}>
+              {!askOff && (
+                <button type="button" className="zs-btn-link" disabled={saving} onClick={() => setAskOff(true)}>
                   <Trash2 size={13} /> {t("Turn off")}
                 </button>
-              </scheduleFetcher.Form>
+              )}
             </div>
           )}
+          {existing && askOff && <UnscheduleConfirm src={src} fetcher={offFetcher} onClose={() => setAskOff(false)} />}
 
           {existing?.lastError && (
             <div className="zs-banner err" style={{ marginBottom: 12 }}>
@@ -862,12 +922,12 @@ function AutoSyncCard({
               <AlertCircle size={16} /> {tError(t, scheduleFetcher.data)}
             </div>
           )}
-          {scheduleFetcher.data?.scheduleSaved && (
+          {scheduleFetcher.data?.scheduleSaved && existing && (
             <div className="zs-banner ok">
               <CheckCircle2 size={16} /> {t("Automatic sync is on.")}
             </div>
           )}
-          {scheduleFetcher.data?.scheduleRemoved && (
+          {offFetcher.data?.scheduleRemoved && !existing && (
             <div className="zs-banner ok">
               <CheckCircle2 size={16} /> {t("Automatic sync turned off.")}
             </div>

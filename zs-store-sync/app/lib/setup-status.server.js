@@ -88,6 +88,7 @@ export function blockerFrom({
     return {
       code: "run_failed",
       jobId: lastRun.id,
+      mode: lastRun.mode,
       sourceShop: lastRun.sourceShop,
       error: String(lastRun.error || "").slice(0, 220),
     };
@@ -126,6 +127,7 @@ export function blockerFrom({
     return {
       code: "run_partial",
       jobId: lastRun.id,
+      mode: lastRun.mode,
       sourceShop: lastRun.sourceShop,
       failed: lastRun.failedCount || parts.reduce((n, p) => n + p.failed, 0),
       parts,
@@ -151,7 +153,7 @@ export async function setupStatus(shop) {
       .findFirst({
         where: { shop, mode: { in: RUN_MODES } },
         orderBy: { createdAt: "desc" },
-        select: { id: true, status: true, error: true, statsJson: true, sourceShop: true, failedCount: true },
+        select: { id: true, mode: true, status: true, error: true, statsJson: true, sourceShop: true, failedCount: true },
       })
       .catch(() => null),
     prisma.subscription

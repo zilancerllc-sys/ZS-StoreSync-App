@@ -1,3 +1,4 @@
+import { networkSafeAction } from "../network-safe.js";
 import { authenticate } from "../shopify.server";
 import { applyReferralCode, getAffiliateState, isAffiliateEnabled } from "../lib/affiliate.server";
 
@@ -16,6 +17,9 @@ export const loader = async ({ request }) => {
     return { enabled: false, code: null };
   }
 };
+
+// A dropped connection shows an inline error on the card, not a crash page.
+export const clientAction = networkSafeAction;
 
 export const action = async ({ request }) => {
   const { admin, session } = await authenticate.admin(request);

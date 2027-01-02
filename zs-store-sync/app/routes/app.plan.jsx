@@ -1,3 +1,4 @@
+import { networkSafeAction } from "../network-safe.js";
 import { useEffect, useState } from "react";
 import { useFetcher, useLoaderData } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
@@ -12,6 +13,7 @@ import {
   PLAN_LIMITS,
 } from "../credits.server";
 import { brandStyles } from "./zs-styles.js";
+import ConfirmPanel from "../components/ConfirmPanel";
 import { useT } from "../i18n";
 import { Lock, Undo, Zap, MessageCircle, Check } from "lucide-react";
 import { planHas } from "../lib/plan-features.js";
@@ -171,6 +173,9 @@ export const loader = async ({ request }) => {
 // Development stores (incl. the ones App Review uses) can't be charged real
 // money: isDevelopmentStore lives in lib/billing-store.server.js, shared with
 // the one-time migration quote.
+
+// A dropped connection shows an inline error on the page, not a crash page.
+export const clientAction = networkSafeAction;
 
 export const action = async ({ request }) => {
   const { billing, session, admin } = await authenticate.admin(request);
@@ -340,7 +345,6 @@ export const action = async ({ request }) => {
 
 // ─── Styles ───────────────────────────────────────────────────────────────────
 const pageStyles = `
-  @import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;0,9..144,700;1,9..144,500&family=Hanken+Grotesk:wght@400;500;600;700&display=swap');
 
   .zs-root {
     --zs-font-display: "Fraunces", Georgia, serif;
@@ -369,11 +373,11 @@ const pageStyles = `
   .zs-pricing-eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 1.8px; text-transform: uppercase; color: var(--zs-clay); margin-bottom: 14px; }
   .zs-pricing-title { font-family: var(--zs-font-display); font-size: 38px; font-weight: 600; color: var(--zs-dark); line-height: 1.08; letter-spacing: -.02em; margin: 0 0 14px; }
   .zs-pricing-title em { font-style: italic; color: var(--zs-clay); }
-  .zs-pricing-sub { font-size: 15px; color: #948d86; line-height: 1.65; margin: 0; }
+  .zs-pricing-sub { font-size: 15px; color: var(--zs-muted); line-height: 1.65; margin: 0; }
 
   /* ── Toggle ── */
   .zs-toggle-wrap { display: flex; align-items: center; justify-content: center; gap: 14px; margin-top: 26px; flex-wrap: wrap; }
-  .zs-toggle-label { font-size: 13px; font-weight: 600; color: #b4ada5; transition: color .15s; cursor: pointer; user-select: none; background: none; border: none; font-family: inherit; padding: 0; }
+  .zs-toggle-label { font-size: 13px; font-weight: 600; color: var(--zs-muted); transition: color .15s; cursor: pointer; user-select: none; background: none; border: none; font-family: inherit; padding: 0; }
   .zs-toggle-label.active { color: var(--zs-dark); }
   .zs-toggle-cb { position: absolute; opacity: 0; width: 0; height: 0; pointer-events: none; }
   .zs-toggle-track { width: 52px; height: 28px; border-radius: 20px; background: var(--zs-clay); cursor: pointer; position: relative; flex-shrink: 0; display: inline-block; transition: background .2s; border: none; padding: 0; }
@@ -382,7 +386,7 @@ const pageStyles = `
   .zs-save-badge { font-size: 11px; font-weight: 700; color: #3a7020; background: #eaf4e3; padding: 4px 10px; border-radius: 20px; }
 
   /* ── Grid ── */
-  .zs-plan-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; align-items: stretch; }
+  .zs-plan-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 18px; align-items: stretch; }
 
   /* ── Card ── */
   .zs-plan { background: var(--zs-white); border: 1px solid var(--zs-border); border-radius: var(--zs-r-lg); padding: 2rem 1.75rem; box-shadow: var(--zs-shadow-sm); display: flex; flex-direction: column; position: relative; transition: transform .2s, box-shadow .2s, border-color .2s; }
@@ -394,28 +398,28 @@ const pageStyles = `
   .zs-plan-badge.cur { background: var(--zs-sage-deep, #4a7c59); }
 
   .zs-plan-name { font-family: var(--zs-font-display); font-size: 22px; font-weight: 600; letter-spacing: -.01em; margin-bottom: 6px; position: relative; z-index: 1; }
-  .zs-plan-tagline { font-size: 13px; color: #948d86; line-height: 1.5; margin-bottom: 22px; min-height: 38px; position: relative; z-index: 1; }
+  .zs-plan-tagline { font-size: 13px; color: var(--zs-muted); line-height: 1.5; margin-bottom: 22px; min-height: 38px; position: relative; z-index: 1; }
   .zs-plan.featured .zs-plan-name { color: #fff; }
-  .zs-plan.featured .zs-plan-tagline { color: rgba(255,255,255,.6); }
+  .zs-plan.featured .zs-plan-tagline { color: rgba(255,255,255,.75); }
 
   .zs-plan-price-row { display: flex; align-items: baseline; gap: 4px; margin-bottom: 4px; position: relative; z-index: 1; }
   .zs-plan-price { font-family: var(--zs-font-display); font-size: 44px; font-weight: 600; color: var(--zs-dark); line-height: 1; letter-spacing: -.02em; }
   .zs-plan.featured .zs-plan-price { color: #fff; }
-  .zs-plan-period { font-size: 14px; color: #b4ada5; font-weight: 500; }
-  .zs-plan.featured .zs-plan-period { color: rgba(255,255,255,.5); }
-  .zs-plan-billed { font-size: 12px; color: #b4ada5; margin-bottom: 22px; min-height: 18px; position: relative; z-index: 1; }
-  .zs-plan.featured .zs-plan-billed { color: rgba(255,255,255,.45); }
+  .zs-plan-period { font-size: 14px; color: var(--zs-muted); font-weight: 500; }
+  .zs-plan.featured .zs-plan-period { color: rgba(255,255,255,.75); }
+  .zs-plan-billed { font-size: 12px; color: var(--zs-muted); margin-bottom: 22px; min-height: 18px; position: relative; z-index: 1; }
+  .zs-plan.featured .zs-plan-billed { color: rgba(255,255,255,.75); }
 
   .zs-plan-cta { width: 100%; padding: 13px; border-radius: var(--zs-r-sm); font-size: 14px; font-weight: 700; cursor: pointer; font-family: inherit; transition: transform .16s, box-shadow .16s, opacity .16s; margin-bottom: 26px; position: relative; z-index: 1; border: 1px solid var(--zs-border); background: var(--zs-white); color: var(--zs-dark); display: flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none; box-sizing: border-box; }
   .zs-plan-cta:hover { border-color: var(--zs-clay); color: var(--zs-clay); }
   .zs-plan-cta.primary { background: var(--zs-clay); border-color: var(--zs-clay); color: #fff; box-shadow: var(--zs-shadow-clay); }
   .zs-plan-cta.primary:hover { transform: translateY(-2px); box-shadow: 0 14px 34px rgba(169,139,118,.4); color: #fff; }
-  .zs-plan-cta.current { background: var(--zs-bg, #f7f4f1); border-color: var(--zs-border); color: #b4ada5; cursor: default; }
-  .zs-plan-cta.current:hover { transform: none; border-color: var(--zs-border); color: #b4ada5; }
+  .zs-plan-cta.current { background: var(--zs-bg, #f7f4f1); border-color: var(--zs-border); color: var(--zs-muted); cursor: default; }
+  .zs-plan-cta.current:hover { transform: none; border-color: var(--zs-border); color: var(--zs-muted); }
   .zs-plan-cta:disabled { opacity: .6; cursor: default; }
   .zs-spin { animation: zsRot 1s linear infinite; } @keyframes zsRot { to { transform: rotate(360deg); } }
 
-  .zs-feat-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .8px; color: #b4ada5; margin-bottom: 14px; position: relative; z-index: 1; }
+  .zs-feat-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .8px; color: var(--zs-muted); margin-bottom: 14px; position: relative; z-index: 1; }
   .zs-plan.featured .zs-feat-label { color: rgba(255,220,130,.8); }
   .zs-feat-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; flex: 1; position: relative; z-index: 1; }
   .zs-feat { display: flex; align-items: flex-start; gap: 9px; font-size: 13px; color: var(--zs-dark); line-height: 1.45; }
@@ -429,7 +433,7 @@ const pageStyles = `
   .zs-usage-title { font-family: var(--zs-font-display); font-size: 18px; font-weight: 600; margin-bottom: 16px; }
   .zs-usage-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 24px; }
   .zs-usage-row { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; }
-  .zs-usage-label { display: flex; justify-content: space-between; font-size: 13px; color: #948d86; }
+  .zs-usage-label { display: flex; justify-content: space-between; font-size: 13px; color: var(--zs-muted); }
   .zs-usage-label b { color: var(--zs-dark); }
   .zs-bar-wrap { height: 4px; background: var(--zs-border); border-radius: 4px; overflow: hidden; }
   .zs-bar { height: 100%; border-radius: 4px; background: var(--zs-clay); transition: width .4s; }
@@ -438,17 +442,18 @@ const pageStyles = `
 
   /* ── Trust strip ── */
   .zs-trust { display: flex; align-items: center; justify-content: center; gap: 32px; flex-wrap: wrap; padding: 1rem; }
-  .zs-trust-item { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #948d86; font-weight: 500; }
+  .zs-trust-item { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--zs-muted); font-weight: 500; }
 
   /* ── FAQ ── */
   .zs-faq-title { font-family: var(--zs-font-display); font-size: 24px; font-weight: 600; color: var(--zs-dark); text-align: center; letter-spacing: -.01em; margin-bottom: 20px; }
   .zs-faq-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   .zs-faq-card { background: var(--zs-white); border: 1px solid var(--zs-border); border-radius: var(--zs-r-md); padding: 1.3rem 1.5rem; box-shadow: var(--zs-shadow-sm); }
   .zs-faq-q { font-size: 14px; font-weight: 700; color: var(--zs-dark); margin-bottom: 7px; }
-  .zs-faq-a { font-size: 13px; color: #948d86; line-height: 1.6; }
+  .zs-faq-a { font-size: 13px; color: var(--zs-muted); line-height: 1.6; }
 
-  @media (max-width: 1100px) { .zs-plan-grid { grid-template-columns: repeat(2, 1fr); } }
-  @media (max-width: 640px) { .zs-plan-grid { grid-template-columns: 1fr; } .zs-faq-grid { grid-template-columns: 1fr; } .zs-usage-grid { grid-template-columns: 1fr 1fr; } .zs-pricing-title { font-size: 30px; } }
+  /* The app's sidebar takes 236px of the window, so four columns need a wide one. */
+  @media (max-width: 1360px) { .zs-plan-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 640px) { .zs-plan-grid { grid-template-columns: minmax(0, 1fr); } .zs-faq-grid { grid-template-columns: 1fr; } .zs-usage-grid { grid-template-columns: 1fr 1fr; } .zs-pricing-title { font-size: 30px; } }
 `;
 
 // ─── Plan data ────────────────────────────────────────────────────────────────
@@ -543,6 +548,10 @@ const faqs = [
     a: "Upgrades apply immediately — Shopify prorates so you only pay the difference. Downgrades and cancellations can be requested anytime but take effect at the end of your current billing period; you keep your paid features until then, and nothing is refunded mid-period.",
   },
   {
+    q: "What happens to my product backups if I cancel?",
+    a: "Backups stop when your paid plan ends, and the saved versions are deleted 7 days later. Choose any paid plan before then and every version is kept. Products in your store are not touched.",
+  },
+  {
     q: "Is there a free trial?",
     a: "The Free plan is yours forever with no credit card required — use it to try the app before upgrading. Paid plans are billed from day one through Shopify.",
   },
@@ -582,7 +591,7 @@ const SYNC_FEATURE = {
 
 // Every plan has every data type; only the limits and the sync cadence differ.
 // Store backup (store-backup-core.js BACKUP_PLANS; not imported: it uses node modules)
-const STORE_BACKUP = { starter: { n: 500 }, growth: { n: 5000 }, pro: { every6h: true } };
+const STORE_BACKUP = { starter: { n: 500 }, growth: { n: 5000 }, pro: { n: 100000, every6h: true } };
 
 function buildFeatures(planId, L, t) {
   if (!SYNC_FEATURE[planId]) return [];
@@ -624,18 +633,19 @@ function buildFeatures(planId, L, t) {
     { text: t("{n} B2B companies with catalogs (Shopify Plus stores)", { n: fmt(L.b2b) }), ok: (L.b2b || 0) > 0 },
     { text: t("Manual steps checklist for what Shopify keeps out of apps"), ok: true },
     { text: t(sync.text), ok: sync.ok },
+    // every plan with automatic sync has it (app.sync.jsx, plan-features.js)
+    { text: t("Instant sync: product changes copied about a minute after they are saved"), ok: sync.ok },
     { text: t("Price rules on sync (markup, markdown, rounding)"), ok: planHas(planId, "priceRules") },
     { text: t("Backup before sync, one-click restore (30 days)"), ok: planHas(planId, "backups") },
     {
       text: STORE_BACKUP[planId]?.every6h
-        ? t("Product backup every 6 hours, restore any saved version")
+        ? t("Product backup every 6 hours (up to {n} products), restore any saved version", { n: fmt(STORE_BACKUP[planId].n) })
         : STORE_BACKUP[planId]
           ? t("Daily product backup (up to {n} products), restore any saved version", { n: fmt(STORE_BACKUP[planId].n) })
           : t("Daily product backup and one-click restore"),
       ok: !!STORE_BACKUP[planId],
     },
     { text: t("Live stock sync from the source store"), ok: planHas(planId, "liveInventory") },
-    { text: t("Theme copy as an unpublished theme (once Shopify approves the theme permission)"), ok: (L.theme || 0) > 0 },
   ];
 }
 
@@ -663,7 +673,15 @@ export default function Plan() {
   // attached), keeping us authenticated for both billing redirects and the
   // in-place free downgrade.
   const planFetcher = useFetcher();
-  const [annual, setAnnual] = useState(false);
+  // Starts on the merchant's own billing interval, so the current plan reads
+  // "Current Plan" instead of offering a switch nobody asked for.
+  const [annual, setAnnual] = useState(current !== "free" && currentInterval === "annual");
+  // Going back to Free asks first: backups are deleted afterwards.
+  const [askFree, setAskFree] = useState(false);
+  const goFree = () => planFetcher.submit({ plan: "free", interval: "monthly" }, { method: "post" });
+  useEffect(() => {
+    if (planFetcher.state === "idle" && planFetcher.data && !planFetcher.data.error) setAskFree(false);
+  }, [planFetcher.state, planFetcher.data]);
 
   const submittingPlan =
     planFetcher.state !== "idle" ? planFetcher.formData?.get("plan") : null;
@@ -772,6 +790,11 @@ export default function Plan() {
                       next: <strong>{planName(pendingPlan)}</strong>,
                       current: <strong>{planName(current)}</strong>,
                     })}
+                {pendingPlan === "free" && (
+                  <div style={{ fontWeight: 400, marginTop: 6 }}>
+                    {t("Your saved product backups are deleted 7 days after the paid plan ends. Press “Keep {plan}” before then to keep them.", { plan: planName(current) })}
+                  </div>
+                )}
               </div>
             )}
 
@@ -798,7 +821,7 @@ export default function Plan() {
             )}
 
             {/* Action errors (e.g. attempted change while locked) */}
-            {planFetcher.data?.error && (
+            {planFetcher.data?.error && !askFree && (
               <div
                 className="zs-activated zs-reveal zs-d1"
                 style={{
@@ -870,6 +893,35 @@ export default function Plan() {
               </div>
             </div>
 
+            {askFree && (
+              <ConfirmPanel
+                title={
+                  lockedUntilLabel && !frozen
+                    ? t("Cancel the {plan} plan and go back to Free on {date}?", { plan: planName(current), date: lockedUntilLabel })
+                    : t("Cancel your subscription and go back to Free?")
+                }
+                cancel={t("Keep my plan")}
+                confirm={submittingPlan === "free" ? t("Scheduling…") : t("Yes, go back to Free")}
+                busy={!!submittingPlan}
+                error={planFetcher.state === "idle" ? planFetcher.data?.error : null}
+                onCancel={() => setAskFree(false)}
+                onConfirm={goFree}
+              >
+                <ul>
+                  <li>
+                    {lockedUntilLabel && !frozen
+                      ? t("You are not charged again. Your plan keeps working until {date}; the days already paid are not refunded.", { date: lockedUntilLabel })
+                      : frozen
+                        ? t("You are not charged again, and the paid features stay off.")
+                        : t("You are not charged again. If days are already paid, your plan keeps working until they end; they are not refunded.")}
+                  </li>
+                  <li>{t("When the paid plan ends, automatic sync, instant sync, live stock sync and price rules stop, and the Free limits apply.")}</li>
+                  <li><b>{t("Product backups stop too, and every saved version is deleted 7 days after the paid plan ends.")}</b></li>
+                  <li>{t("Products, orders and other data in your stores are not touched.")}</li>
+                </ul>
+              </ConfirmPanel>
+            )}
+
             {/* Plan cards */}
             <div className="zs-plan-grid zs-reveal zs-d2">
               {Object.keys(planPrice).map((planId) => {
@@ -918,17 +970,14 @@ export default function Plan() {
                     ) : isCurrent && isFree && frozen ? (
                       // A frozen subscription reads as Free; it can still be
                       // cancelled outright.
-                      <planFetcher.Form method="post" style={{ marginBottom: 0 }}>
-                        <input type="hidden" name="plan" value="free" />
-                        <input type="hidden" name="interval" value="monthly" />
-                        <button
-                          type="submit"
-                          className="zs-plan-cta"
-                          disabled={!!submittingPlan}
-                        >
-                          {t("Cancel subscription")}
-                        </button>
-                      </planFetcher.Form>
+                      <button
+                        type="button"
+                        className="zs-plan-cta"
+                        disabled={!!submittingPlan}
+                        onClick={() => setAskFree(true)}
+                      >
+                        {t("Cancel subscription")}
+                      </button>
                     ) : isCurrent && !isFree && !frozen && annual !== (currentInterval === "annual") ? (
                       // Same plan, other billing interval (the toggle): monthly →
                       // annual applies now; annual → monthly at period end.
@@ -974,18 +1023,13 @@ export default function Plan() {
                         ✓ {t("Current Plan")}
                       </button>
                     ) : isFree ? (
-                      // Free has no charge to request — submit via the fetcher so
-                      // it cancels in place (no reload) and the loader
-                      // revalidates once it finishes.
-                      <planFetcher.Form
-                        method="post"
-                        style={{ marginBottom: 0 }}
-                      >
-                        <input type="hidden" name="plan" value="free" />
-                        <input type="hidden" name="interval" value="monthly" />
+                      // Free has no charge to request: the panel above the cards
+                      // asks first, then submits via the fetcher so it cancels
+                      // in place (no reload) and the loader revalidates.
                         <button
-                          type="submit"
+                          type="button"
                           className="zs-plan-cta"
+                          onClick={() => setAskFree(true)}
                           disabled={!!submittingPlan || !!pendingPlan}
                           title={
                             pendingPlan
@@ -1003,7 +1047,6 @@ export default function Plan() {
                                 ? t("Downgrade at period end")
                                 : t("Downgrade to {plan}", { plan: planName("free") })}
                         </button>
-                      </planFetcher.Form>
                     ) : (
                       <planFetcher.Form
                         method="post"
@@ -1049,7 +1092,7 @@ export default function Plan() {
                                 <span style={{ fontSize: 11 }}>—</span>
                               )}
                             </span>
-                            <span style={f.ok ? {} : { color: "#c7c0b8" }}>
+                            <span style={f.ok ? undefined : { opacity: 0.72 }}>
                               {f.text}
                             </span>
                           </li>

@@ -8,6 +8,16 @@
 //
 // No incentive, no star-rating step in front of it, nothing gated on the answer.
 
+// The small "leave a review" card on Home: only while the newest run is a clean
+// one, one time (closing or using it is recorded as AppEvent "review_card"),
+// and not on a visit where Shopify's own prompt is due.
+export function reviewCardDue({ lastRunStatus = null, cardClosed = false, promptDue = false, everReviewed = false, reviewedAt = null, noAsk = false } = {}) {
+  if (noAsk || cardClosed || promptDue || everReviewed) return false;
+  const r = ms(reviewedAt);
+  if (r != null && r > 0) return false;
+  return lastRunStatus === "completed";
+}
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const PROMPT_GAP_DAYS = 30;
 

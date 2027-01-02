@@ -1,3 +1,4 @@
+import { networkSafeAction } from "../network-safe.js";
 import { authenticate } from "../shopify.server";
 import db from "../db.server";
 import { parseLogsJson, failStaleJobs } from "../jobs.server";
@@ -39,6 +40,9 @@ export const loader = async ({ request, params }) => {
 };
 
 // Stop button. Same shop scope as the loader; a finished run matches nothing.
+// A dropped connection shows an inline error on the button, not a crash page.
+export const clientAction = networkSafeAction;
+
 export const action = async ({ request, params }) => {
   const { session } = await authenticate.admin(request);
   const { count } = await db.migrationJob.updateMany({

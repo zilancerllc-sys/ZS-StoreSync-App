@@ -54,6 +54,11 @@ export const NAV_GROUPS = [
     ],
   },
   {
+    id: "backup",
+    label: "Back up & restore",
+    items: [{ key: "backups", to: "/app/backups", label: "Backups", icon: "shield" }],
+  },
+  {
     id: "copy",
     label: "Copy & migrate",
     items: [
@@ -249,6 +254,12 @@ const ICONS = {
     <>
       <path d="M3 21V9l9-6 9 6v12" />
       <path d="M7 21v-8h10v8M7 17h10" />
+    </>
+  ),
+  shield: (
+    <>
+      <path d="M12 3 4.5 6v5.5c0 4.6 3.2 7.8 7.5 9.5 4.3-1.7 7.5-4.9 7.5-9.5V6z" />
+      <path d="m8.8 12 2.3 2.3 4.2-4.6" />
     </>
   ),
   history: (
