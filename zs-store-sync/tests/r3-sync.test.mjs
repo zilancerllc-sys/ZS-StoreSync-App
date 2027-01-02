@@ -9,7 +9,7 @@ const connection = read("app/connection.server.js");
 
 test("the ticker sweeps dead running jobs for every shop", () => {
   const fn = jobs.slice(jobs.indexOf("export async function failAllStaleJobs"), jobs.indexOf("export function startJobHeartbeat"));
-  assert.match(fn, /status: "running", updatedAt: \{ lt: new Date\(Date\.now\(\) - STALE_MS\) \}/);
+  assert.match(fn, /where: isStale\(\)/);
   assert.match(fn, /distinct: \["shop"\]/);
   assert.match(fn, /await failStaleJobs\(shop\)/);
   assert.match(schedules, /import \{ startMigrationJob, failAllStaleJobs \} from "\.\/jobs\.server";/);

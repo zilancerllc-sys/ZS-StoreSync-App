@@ -183,3 +183,44 @@ test("a deletion request reads a store's logs one at a time", async () => {
   assert.match(db.tables.jobLogChunk[1].linesJson, /removed/);
   assert.equal(db.tables.migrationJob[0].logJson, '["c#1"]');
 });
+
+// ── runs cut off by a restart, or given up while still going ─────────────────
+test("a run from before this server started is given up after 2 minutes, its own after 10", async () => {
+  const { failStaleJobs } = await load("jobs.server.js");
+  const ago = (min) => new Date(Date.now() - min * 60000);
+  const row = (id, created, updated) => ({ id, shop: SHOP, sourceShop: SRC, status: "running", mode: "migrate", createdAt: created, updatedAt: updated });
+  const db = memoryDb({ migrationJob: { rows: [row("old", ago(600), ago(3)), row("alive", ago(600), ago(1)), row("own", new Date(), ago(3)), row("own-dead", new Date(), ago(11))] } });
+  stub.db = db;
+  await failStaleJobs(SHOP);
+  assert.deepEqual(db.tables.migrationJob.map((j) => j.status), ["failed", "running", "running", "failed"]);
+});
+test("a run whose row was given up stops, so two runs never copy side by side", async () => {
+  const J = await load("jobs.server.js");
+  const list = Array.from({ length: 30 }, (_, i) => product({ id: `gid://shopify/Product/${i + 1}`, handle: `p${i}`, title: `P${i}`, variants: [variant({ id: `v${i}`, sku: `S${i}` })] }));
+  const tables = Object.fromEntries("session storeConnection subscription jobCreatedItem jobLogChunk mediaLink productLink syncBackup usageCounter syncSchedule pendingProductSync".split(" ").map((t) => [t, {}]));
+  const db = memoryDb({ ...tables, migrationJob: {} });
+  stub.db = new Proxy(db, { get: (d, k) => d[k] ?? new Proxy({}, { get: () => async () => null }) });
+  const target = targetStore([]);
+  const source = sourceStore(list);
+  stub.admin = async (shop) => ({ admin: shop === SRC ? source : target });
+  let n = 0;
+  const create = target.graphql;
+  target.graphql = async (q, o) => {
+    if (/productCreate\(/.test(q) && ++n === 3) {
+      db.tables.migrationJob[0].status = "failed"; // the sweep gave it up
+      await new Promise((f) => setTimeout(f, 20));
+      for (let i = 0; i < 50; i++) await new Promise((f) => setImmediate(f));
+    }
+    return create.call(target, q, o);
+  };
+  const realInterval = globalThis.setInterval;
+  globalThis.setInterval = (fn) => realInterval(fn, 1);
+  try {
+    await J.startMigrationJob({ shop: SHOP, sourceShop: SRC, mode: "migrate", types: ["products"], limits: {} });
+  } finally {
+    globalThis.setInterval = realInterval;
+  }
+  for (const end = Date.now() + 8000; !db.tables.migrationJob[0].finishedAt && Date.now() < end; ) await new Promise((f) => setImmediate(f));
+  assert.equal(db.tables.migrationJob[0].status, "stopped");
+  assert.ok(target.products.length < 30, `${target.products.length} products`);
+});

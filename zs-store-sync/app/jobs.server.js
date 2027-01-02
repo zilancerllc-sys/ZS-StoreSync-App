@@ -33,6 +33,19 @@ const STALE_MS = 10 * 60 * 1000;
 // How often the runner touches its row while it has nothing new to log.
 const HEARTBEAT_MS = 30 * 1000;
 
+// A run from before this server started can't be one of its own. After a few
+// missed heartbeats it is dead: a merchant whose copy a restart cut off can
+// start it again after two minutes instead of ten.
+const BOOTED_AT = new Date(Date.now() - process.uptime() * 1000);
+const ORPHAN_MS = 2 * 60 * 1000;
+const isStale = () => ({
+  status: "running",
+  OR: [
+    { updatedAt: { lt: new Date(Date.now() - STALE_MS) } },
+    { createdAt: { lt: BOOTED_AT }, updatedAt: { lt: new Date(Date.now() - ORPHAN_MS) } },
+  ],
+});
+
 // ─── Log serialization that can never produce invalid JSON ────────────────────
 // The old code sliced the JSON string, which could cut mid-token and make the
 // History page crash on JSON.parse. Trim the ARRAY until the JSON fits instead.
@@ -113,11 +126,7 @@ export function parseLogsJson(json) {
 // Each row is marked by its own conditional update, so when two machines
 // look at once only the one whose update matched does the follow-ups.
 export async function failStaleJobs(shop) {
-  const staleWhere = {
-    shop,
-    status: "running",
-    updatedAt: { lt: new Date(Date.now() - STALE_MS) },
-  };
+  const staleWhere = { shop, ...isStale() };
   const stale = await db.migrationJob.findMany({
     where: staleWhere,
     select: { id: true, sourceShop: true, mode: true, scheduleId: true, instantSyncIds: true },
@@ -162,7 +171,7 @@ export async function failStaleJobs(shop) {
 // is marked failed, requeued and emailed about even when nobody opens the app.
 export async function failAllStaleJobs() {
   const rows = await db.migrationJob.findMany({
-    where: { status: "running", updatedAt: { lt: new Date(Date.now() - STALE_MS) } },
+    where: isStale(),
     distinct: ["shop"],
     select: { shop: true },
   });
@@ -439,9 +448,12 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
     flushCreated();
     flushChunks();
     db.migrationJob
-      .findUnique({ where: { id: jobId }, select: { cancelRequested: true } })
+      .findUnique({ where: { id: jobId }, select: { cancelRequested: true, status: true } })
       .then((j) => {
-        if (j?.cancelRequested) stopRequested = true;
+        // No longer "running": after minutes without the database this run was
+        // given up as dead, and the merchant may have started it again. Two
+        // runs at once could make items twice, so this one ends.
+        if (!j || j.cancelRequested || (j.status && j.status !== "running")) stopRequested = true;
       })
       .catch(() => {});
     if (dirty) {
