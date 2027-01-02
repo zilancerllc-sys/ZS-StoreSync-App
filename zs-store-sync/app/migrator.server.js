@@ -24,7 +24,7 @@ import {
 } from "./lib/collection-sources";
 import { completeProduct, mediaInputs, chunk, MAX_VARIANTS } from "./lib/product-paging.js";
 import { variantSellingFields } from "./lib/variant-selling.js";
-import { exactSkuHit } from "./lib/sku-match.js";
+import { exactSkuHit, onlySkuHit } from "./lib/sku-match.js";
 import { pageRest, loadOnce } from "./lib/paging.js";
 import { classifyGqlError, TRANSIENT_RETRIES, transientDelayMs, isMutation, isSafeToResendMutation } from "./lib/gql-errors.js";
 import { orderCreateInput, orderFallbackInput, draftOrderInput, refundedQuantities, needsRefundRead } from "./lib/order-input.js";
@@ -314,12 +314,23 @@ async function metafieldsSetDroppingBad(ctx, mutation, list, shape = (m) => m) {
 }
 
 // ── Generic paginated fetch over a connection ────────────────────────────────
-export { gql, sleep, fetchAll, errText, qv, metafieldsInput, mapGid, findOnTarget, isReservedNamespace };
+export { gql, sleep, fetchAll, errText, qv, metafieldsInput, mapGid, findOnTarget, isReservedNamespace, targetCustomerIdByEmail };
+
+// Thrown between two pages when the merchant pressed Stop; not a failure.
+class RunStopped extends Error {
+  constructor() {
+    super("stopped");
+    this.stopped = true;
+  }
+}
 
 async function fetchAll(admin, query, rootKey, variables = {}, onPage) {
   let cursor = null;
   const all = [];
   do {
+    // admin.shouldStop: only the run's source store has it. A list that
+    // belongs to one item (read by id) is finished, so the item is too.
+    if (cursor && admin.shouldStop?.() && variables.id == null) throw new RunStopped();
     const data = await gql(admin, query, { ...variables, cursor });
     const conn = data?.[rootKey];
     const edges = conn?.edges ?? [];
@@ -1461,19 +1472,17 @@ async function isUnfinishedCopy(ctx, existing, p) {
 }
 
 async function migrateProducts(ctx) {
-  const { source, target, onLog, counters, consume } = ctx;
+  const { source, target, onLog, counters, consume, hasQuota } = ctx;
 
-  const products = await fetchAll(
-    source,
-    Q_PRODUCTS,
-    "products",
-    { query: ctx.productQuery },
-    async (n) => onLog(`Fetched ${n} products from source…`),
+  const failedBefore = counters.failed;
+  let limited = false;
+  const products = eachItem(source, Q_PRODUCTS, "products", { query: ctx.productQuery }, (n) =>
+    onLog(`Read ${n} products from the source store…`),
   );
-  onLog(`Total ${products.length} products found. Importing…`);
 
-  for (const p of products) {
+  for await (const p of products) {
     if (ctx.stopOnQuota()) {
+      limited = true;
       onLog("Quota reached — stopping product import.");
       break;
     }
@@ -1812,6 +1821,10 @@ async function migrateProducts(ctx) {
     }
 
     await sleep(200); // pace writes
+  }
+
+  if (ctx._productImages && !ctx.dryRun && (limited || counters.failed > failedBefore || !hasQuota())) {
+    onLog("  ⚠ not every product was copied, so the images of the others aren't on this store. They come with their product once it is copied; to have them without the products, run a copy with only Files selected.");
   }
 }
 
@@ -2350,7 +2363,7 @@ async function findOnTarget(ctx, n) {
       const d = await gql(target, Q_TARGET_VARIANT_BY_SKU, {
         q: `sku:${qv(n.sku)}`,
       });
-      return exactSkuHit(d?.productVariants?.edges, n.sku)?.id || null;
+      return onlySkuHit(d?.productVariants?.edges, n.sku)?.id || null;
     }
     default:
       return null; // customer/company/order references etc. aren't mappable
@@ -2992,7 +3005,8 @@ async function migrateFiles(ctx) {
       const n = before - files.length;
       if (n) {
         counters.skipped += n;
-        onLog(`↪︎ ${n} file(s) are product images — they are copied with their products, not into Files.`);
+        ctx._productImages = n; // migrateProducts says so when some are left out
+        onLog(`↪︎ ${n} file(s) are product images: each one comes with its product, not into Files.`);
       }
     } catch (err) {
       onLog(`  ⚠ Couldn't tell which files are product images — ${String(err.message).slice(0, 100)}`);
@@ -3393,7 +3407,8 @@ async function migrateMetaobjects(ctx) {
       let n = 0;
       try {
         n = (await fetchAll(source, Q_METAOBJECTS_BY_TYPE, "metaobjects", { type: def.type })).length;
-      } catch {
+      } catch (err) {
+        if (err.stopped) throw err;
         n = 0;
       }
       if (ctx.dryRun) {
@@ -3775,6 +3790,7 @@ async function migrateMetafields(ctx) {
         ownerType,
       });
     } catch (err) {
+      if (err.stopped) throw err;
       // one unreadable owner type (missing scope, etc.) must not kill the rest
       if (OPTIONAL_OWNER_TYPES.has(ownerType)) {
         onLog(`↪︎ ${ownerType} definitions not available on the source store — skipped`);
@@ -4028,12 +4044,11 @@ async function addCustomerAddresses(ctx, c, customerId, have) {
 
 async function migrateCustomers(ctx) {
   const { source, target, onLog, counters, consume } = ctx;
-  const customers = await fetchAll(source, Q_CUSTOMERS, "customers", {}, (n) =>
-    onLog(`Fetched ${n} customers…`),
+  const customers = eachItem(source, Q_CUSTOMERS, "customers", {}, (n) =>
+    onLog(`Read ${n} customers from the source store…`),
   );
-  onLog(`Total ${customers.length} customers found. Importing…`);
 
-  for (const c of customers) {
+  for await (const c of customers) {
     if (ctx.stopOnQuota()) {
       onLog("Quota reached — stopping customers.");
       break;
@@ -4510,6 +4525,17 @@ async function currencyDiffers(ctx) {
 // Pages through a connection lazily, so a store with years of orders isn't
 // loaded into memory before the first one is copied (and a run that reaches
 // its quota stops reading).
+// Every item of a connection, one page in memory at a time. The caller's loop
+// checks the plan limit and Stop, so nothing past them is read.
+async function* eachItem(admin, query, rootKey, variables, onPage) {
+  let n = 0;
+  for await (const page of pages(admin, query, rootKey, variables)) {
+    n += page.length;
+    onPage(n);
+    yield* page;
+  }
+}
+
 async function* pages(admin, query, rootKey, variables = {}) {
   let cursor = null;
   do {
@@ -5939,7 +5965,10 @@ async function discountItemsInput(ctx, items) {
       const d = await gql(ctx.target, Q_TARGET_VARIANT_BY_SKU, {
         q: `sku:${qv(v.sku)}`,
       });
-      const id = exactSkuHit(d?.productVariants?.edges, v.sku)?.id || ctx.placeholder?.("sku", v.sku.trim());
+      if (exactSkuHit(d?.productVariants?.edges, v.sku) && !onlySkuHit(d?.productVariants?.edges, v.sku)) {
+        return { error: `SKU ${v.sku} is on several variants of this store` };
+      }
+      const id = onlySkuHit(d?.productVariants?.edges, v.sku)?.id || ctx.placeholder?.("sku", v.sku.trim());
       if (!id) return { error: `variant SKU "${v.sku}" isn't on this store yet` };
       productVariantsToAdd.push(id);
     }
@@ -7923,7 +7952,7 @@ async function migrateInventory(ctx) {
       const candidates = await variantsOf(variant.product.handle);
       const match =
         candidates.find((v) => v.title === variant.title) ||
-        (variant.sku && candidates.find((v) => v.sku === variant.sku));
+        (variant.sku && onlySkuHit(candidates, variant.sku));
       if (!match) {
         counters.skipped++;
         onLog(`↪︎ Skipped (not on this store): ${name}`);
@@ -7939,21 +7968,32 @@ async function migrateInventory(ctx) {
 
       const quantities = [];
       const unmatched = [];
+      let unread = false;
       for (const { node: level } of item.inventoryLevels?.edges || []) {
         const location = locationFor(level.location?.name);
         if (!location) {
           unmatched.push(level.location?.name);
           continue;
         }
+        const quantity = level.quantities?.[0]?.quantity;
+        if (quantity == null) {
+          unread = true; // never taken for 0
+          continue;
+        }
         quantities.push({
           inventoryItemId: match.inventoryItem.id,
           locationId: location.id,
-          quantity: level.quantities?.[0]?.quantity ?? 0,
+          quantity,
           changeFromQuantity: null,
         });
       }
       if (unmatched.length) {
         onLog(`  ⚠ No location named ${unmatched.join(", ")} on this store — ${name}`);
+      }
+      if (unread) {
+        counters.failed++;
+        onLog(`✕ Stock failed: ${name} — the source store didn't give its quantity; nothing was changed`);
+        continue;
       }
       if (!quantities.length) {
         counters.skipped++;
@@ -8243,6 +8283,7 @@ async function migrateTranslations(ctx) {
       try {
         resources = await fetchAll(source, Q_SOURCE_TRANSLATIONS, "translatableResources", { type, locale });
       } catch (err) {
+        if (err.stopped) throw err;
         onLog(`↪︎ ${type.toLowerCase()} translations not readable — ${String(err.message).slice(0, 100)}`);
         continue;
       }
@@ -8444,6 +8485,13 @@ export async function runMigration({
   recentCreatedItems = null,
 }) {
   const dryRun = mode === "dryrun";
+  // Stop also works while a long list of the source store is being read.
+  const realSource = source;
+  source = {
+    graphql: (query, options) => realSource.graphql(query, options),
+    refresh: realSource.refresh ? () => realSource.refresh() : undefined,
+    shouldStop,
+  };
   // A dry run must never write, whatever a module tries: mutations are refused
   // here rather than trusting every code path to check.
   if (dryRun) {
@@ -8601,7 +8649,9 @@ export async function runMigration({
     try {
       await RUNNERS[t](ctx);
     } catch (err) {
-      if (countsAsModuleFailure(err, dryRun)) {
+      if (err?.stopped) {
+        /* the merchant pressed Stop: said once, below */
+      } else if (countsAsModuleFailure(err, dryRun)) {
         // a whole step that stopped is a failure: the run ends "partial"
         moduleFailed = true;
         counters.failed++;
