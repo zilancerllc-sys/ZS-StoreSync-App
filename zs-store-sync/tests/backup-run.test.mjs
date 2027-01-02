@@ -277,3 +277,18 @@ test("large images: one in memory at a time, and one over 25 MB is not read to i
   assert.ok(served < 30, String(served));
   assert.match(w.db.tables.backupRun[0].error, /p5-a.jpg not copied \(image over 25 MB\)/);
 });
+
+test("a product deleted right after an older version was put back comes back as that version", async () => {
+  const w = setup([fullProduct(1)]);
+  const before = state(w);
+  await w.backup();
+  const old = w.db.tables.productVersion[0].id;
+  w.products[0].title = "Changed";
+  await w.backup();
+  await w.restore([{ productGid: w.products[0].id, versionId: old }]);
+  assert.deepEqual(state(w), before);
+  w.products.splice(0);
+  await w.backup();
+  await w.restore(w.deleted().map((productGid) => ({ productGid })));
+  assert.deepEqual(state(w), before);
+});

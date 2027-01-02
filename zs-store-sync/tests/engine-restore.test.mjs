@@ -64,9 +64,9 @@ test("what the product has now is saved as a version before it is overwritten, a
   const { job } = await w.restore();
   assert.equal(job.status, "completed");
   const kept = w.db.tables.productVersion.filter((v) => v.id !== "v");
-  assert.equal(kept.length, 1);
-  assert.equal((await readVersion(kept[0])).title, "Typed today");
-  assert.equal(w.db.tables.backupProduct[0].latestHash, kept[0].hash);
+  // then what was put back goes on top: it is what the product has now
+  assert.deepEqual(await Promise.all(kept.map(async (v) => (await readVersion(v)).title)), ["Typed today", "Saved"]);
+  assert.equal(w.db.tables.backupProduct[0].latestHash, kept[1].hash);
   // no noted pair may overwrite what was just put back
   assert.deepEqual(w.db.tables.productLink.map((l) => l.id), ["l2"]);
   await w.restore({}, [{ productGid: G, versionId: kept[0].id }]);
@@ -77,9 +77,9 @@ test("the same state isn't saved twice, and 'newest version' means the newest fr
   const w = await setup();
   await w.restore({}, [{ productGid: G }]);
   assert.equal(w.sets[0].input.title, "Saved");
-  const n = w.db.tables.productVersion.length;
   await w.restore();
-  assert.equal(w.db.tables.productVersion.length, n);
+  const hashes = w.db.tables.productVersion.map((v) => v.hash);
+  assert.ok(hashes.every((h, i) => h !== hashes[i - 1]));
 });
 
 test("what it has now can't be saved: nothing is overwritten", async () => {

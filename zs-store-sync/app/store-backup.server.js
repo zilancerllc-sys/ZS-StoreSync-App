@@ -1316,6 +1316,18 @@ async function pagedIds(admin, query, root) {
   return ids;
 }
 
+// What was just put back is what the product has now, so it goes on top of the
+// history. Otherwise the state saved right before the restore stays the newest
+// one, and a product deleted before the next backup would come back as that.
+async function markNewest(shop, productGid, version) {
+  const top = await db.productVersion.findFirst({ where: { shop, productGid }, orderBy: { capturedAt: "desc" }, select: { hash: true, capturedAt: true } });
+  if (!top || top.hash === version.hash) return;
+  const { hash, r2Key, bytes } = version;
+  const now = new Date(Math.max(Date.now(), new Date(top.capturedAt).getTime() + 1));
+  await db.productVersion.create({ data: { shop, productGid, hash, r2Key, bytes, capturedAt: now } });
+  await db.backupProduct.updateMany({ where: { shop, productGid }, data: { latestHash: hash, lastChangedAt: now, versionCount: { increment: 1 } } });
+}
+
 // making: this item was being created again when the server running the restore
 // stopped (see noteMaking): { handle, at, free }
 async function restoreOne(admin, shop, item, ctx, making = null) {
@@ -1509,6 +1521,7 @@ async function restoreOne(admin, shop, item, ctx, making = null) {
           data: { title: snap.title, handle: snap.handle, deletedAt: null, deletedVia: null, restoredAt: new Date() },
         });
       }
+      await markNewest(shop, newId, version).catch((err) => console.error("[backup] restored version not noted as newest:", err?.message || err));
       const stockNote =
         ctx.restoreStock && stockCount.wanted && !stockCount.found ? "no stock levels saved for this product, stock left at 0" : "";
       const lost = [fallbackNote(skip), pubNote].filter(Boolean);
