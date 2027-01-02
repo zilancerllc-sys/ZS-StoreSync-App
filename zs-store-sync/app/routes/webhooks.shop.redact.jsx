@@ -1,6 +1,7 @@
 import { authenticateWebhook } from "../lib/webhook-auth.server";
 import db from "../db.server";
 import { deleteAllBackups } from "../store-backup.server";
+import { installState } from "../lib/install-check.server.js";
 
 // GDPR — shop/redact
 // Sent 48h after a store uninstalls the app. Remove everything we hold for the
@@ -8,6 +9,19 @@ import { deleteAllBackups } from "../store-backup.server";
 export const action = async ({ request }) => {
   const { shop, topic } = await authenticateWebhook(request);
   console.log(`Received ${topic} webhook for ${shop}`);
+
+  // Sent 48 hours after an uninstall, even when the store has installed the
+  // app again since: its pairings, backups and paid plan are in use then.
+  // A store that left has no session any more (app/uninstalled deletes it).
+  const state = await installState(shop);
+  if (state === "installed") {
+    console.warn(`[shop/redact] ${shop} has the app installed again, nothing deleted`);
+    return new Response();
+  }
+  if (state === "unknown") {
+    console.warn(`[shop/redact] couldn't tell whether ${shop} has the app installed; asking Shopify to send this again`);
+    return new Response(null, { status: 503 });
+  }
 
   // Purge all shop-scoped records we persist.
   await db.session.deleteMany({ where: { shop } });
