@@ -1208,6 +1208,14 @@ const M_CATALOG_CREATE = `#graphql
     }
   }`;
 
+const M_CATALOG_STATUS = `#graphql
+  mutation MoreCatalogStatus($id: ID!, $input: CatalogUpdateInput!) {
+    catalogUpdate(id: $id, input: $input) {
+      catalog { id }
+      userErrors { field message }
+    }
+  }`;
+
 const Q_LOCATION_CATALOG_TITLES = `#graphql
   query MoreLocationCatalogTitles($cursor: String) {
     catalogs(first: 100, after: $cursor, type: COMPANY_LOCATION) { pageInfo { hasNextPage endCursor } nodes { id title } }
@@ -1236,10 +1244,12 @@ const M_PUBLISH = `#graphql
     }
   }`;
 
+// → what is wrong with the copied prices, or null
 async function copyFixedPrices(ctx, sourcePriceListId, targetPriceListId, label) {
   let cursor = null;
   let copied = 0;
   let missing = 0;
+  let problem = null;
   do {
     const d = await gql(ctx.source, Q_PRICE_LIST_PRICES, { id: sourcePriceListId, cursor });
     const conn = d?.priceList?.prices;
@@ -1252,15 +1262,19 @@ async function copyFixedPrices(ctx, sourcePriceListId, targetPriceListId, label)
     missing += built.missing.length;
     if (built.prices.length) {
       const { errs } = await mutate(ctx, M_FIXED_PRICES_ADD, { priceListId: targetPriceListId, prices: built.prices }, "priceListFixedPricesAdd");
-      if (errs.length) ctx.onLog(`  ⚠ ${label}: some fixed prices weren't copied — ${errText(errs)}`);
-      else copied += built.prices.length;
+      if (errs.length) {
+        problem = "some of its fixed prices weren't copied";
+        ctx.onLog(`  ⚠ ${label}: some fixed prices weren't copied — ${errText(errs)}`);
+      } else copied += built.prices.length;
     }
     cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
   } while (cursor);
   if (copied) ctx.onLog(`  ✓ ${copied} fixed price(s)`);
   if (missing) ctx.onLog(`  ⚠ ${label}: ${missing} fixed price(s) skipped — their products aren't on this store`);
+  return problem;
 }
 
+// → what is wrong with the copied product list, or null
 async function copyPublication(ctx, sourcePub, catalogId, label) {
   const { data, errs } = await mutate(
     ctx,
@@ -1270,7 +1284,7 @@ async function copyPublication(ctx, sourcePub, catalogId, label) {
   );
   if (errs.length) {
     ctx.onLog(`  ⚠ ${label}: product list not copied — ${errText(errs)}`);
-    return;
+    return "its product list wasn't copied";
   }
   const publicationId = data?.publication?.id;
   let cursor = null;
@@ -1292,11 +1306,15 @@ async function copyPublication(ctx, sourcePub, catalogId, label) {
     cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
   } while (cursor);
   ctx.onLog(`  ✓ ${added} product(s) in the catalog${missing ? `, ${missing} not on this store yet` : ""}`);
+  return null;
 }
 
 // → target catalog id, or null. context: { marketIds } | { companyLocationIds }
+// Made as a draft and switched on last: without its price list customers would
+// see the normal prices, without its product list every product.
 async function copyCatalog(ctx, cat, context, label) {
   let priceListId = null;
+  let problem = null;
   if (cat.priceList) {
     const { data, errs } = await mutate(
       ctx,
@@ -1305,12 +1323,14 @@ async function copyCatalog(ctx, cat, context, label) {
       "priceListCreate",
     );
     if (errs.length) {
+      problem = "its prices weren't copied";
       ctx.onLog(`  ⚠ ${label}: price list not copied — ${errText(errs)}`);
     } else {
       priceListId = data?.priceList?.id;
     }
   }
-  const input = { title: cat.title, status: cat.status || "ACTIVE", context };
+  const live = (cat.status || "ACTIVE") === "ACTIVE";
+  const input = { title: cat.title, status: live ? "DRAFT" : cat.status, context };
   if (priceListId) input.priceListId = priceListId;
   const { data, errs } = await mutate(ctx, M_CATALOG_CREATE, { input }, "catalogCreate");
   if (errs.length) {
@@ -1322,8 +1342,27 @@ async function copyCatalog(ctx, cat, context, label) {
   const catalogId = data?.catalog?.id;
   ctx.record(catalogId);
   ctx.onLog(`  ✓ Catalog "${cat.title}"${priceListId ? ` with price list (${cat.priceList.parent?.adjustment?.type === "PERCENTAGE_INCREASE" ? "+" : "−"}${cat.priceList.parent?.adjustment?.value ?? 0}%, ${cat.priceList.currency})` : ""}`);
-  if (priceListId) await copyFixedPrices(ctx, cat.priceList.id, priceListId, label);
-  if (cat.publication?.id) await copyPublication(ctx, cat.publication, catalogId, label);
+  let stopped = null;
+  try {
+    if (priceListId) problem = (await copyFixedPrices(ctx, cat.priceList.id, priceListId, label)) || problem;
+    if (cat.publication?.id) problem = (await copyPublication(ctx, cat.publication, catalogId, label)) || problem;
+  } catch (err) {
+    if (err?.stopped) stopped = err;
+    problem = `its prices or products weren't all copied (${short(err)})`;
+  }
+  if (live && !problem) {
+    try {
+      const r = await mutate(ctx, M_CATALOG_STATUS, { id: catalogId, input: { status: "ACTIVE" } }, "catalogUpdate");
+      if (r.errs.length) problem = `it couldn't be switched on (${errText(r.errs)})`;
+    } catch (err) {
+      problem = `it couldn't be switched on (${short(err)})`;
+    }
+  }
+  if (live && problem) {
+    ctx.counters.failed++;
+    ctx.onLog(`  ✕ ${label}: catalog "${cat.title}" is left as a draft, so customers don't see it — ${problem}. Check its products and prices in Shopify admin, then set it to Active (see Manual steps).`);
+  }
+  if (stopped) throw stopped;
   return catalogId;
 }
 

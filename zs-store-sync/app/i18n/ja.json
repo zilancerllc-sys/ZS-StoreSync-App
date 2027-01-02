@@ -1192,7 +1192,9 @@
   "You approve up to {n} variants going to 0. If it would be more, live stock sync pauses again.": "在庫が0になるバリエーションを{n}件まで承認します。それを超える場合、在庫のリアルタイム同期は再び一時停止します。",
   "Couldn't read both stores just now. Try again in a few minutes. If it happens again, open ZS Store Sync & Backup on the other store once.": "現在、両方のストアを読み取れませんでした。数分後にもう一度お試しください。再び発生する場合は、もう一方のストアで ZS Store Sync & Backup を一度開いてください。",
   "Images inside descriptions, pages and posts": "説明文・ページ・記事の中の画像",
-  "Product photos are copied. An image placed inside a text still loads from the old store's file address and may stop working when that store is closed. Before you close it, open those texts and choose the same image from Files on this store.": "商品写真はコピーされます。文章の中に置かれた画像は元のストアのファイルから読み込まれ続けるため、そのストアを閉鎖すると表示されなくなる可能性があります。閉鎖する前に該当する文章を開き、このストアの「ファイル」から同じ画像を選んでください。",
   "Country of origin": "原産国",
-  "HS code": "HSコード"
+  "HS code": "HSコード",
+  "Product photos, and images inside product and collection descriptions, pages and blog posts, are copied. Texts copied before January 2027, and images in metafields or theme sections, can still load from the old store's file address and may stop working when that store is closed. Before you close it, run Sync Changes once for the older texts, and look at the rest.": "商品写真と、商品・コレクションの説明文、ページ、ブログ記事の中の画像はコピーされます。2027年1月より前にコピーした文章や、メタフィールド・テーマセクション内の画像は、元のストアのファイルから読み込まれ続けることがあり、そのストアを閉鎖すると表示されなくなる可能性があります。閉鎖する前に、古い文章については「変更を同期」を一度実行し、残りを確認してください。",
+  "Catalogs left as drafts": "下書きのままのカタログ",
+  "A market or B2B catalog whose prices or product list couldn't be copied in full is left as a draft, so nobody sees wrong prices or products. Open it, check its products and prices, then set it to Active.": "価格または商品リストをすべてコピーできなかったマーケット・B2Bカタログは、誤った価格や商品が表示されないよう下書きのままになります。開いて商品と価格を確認し、「有効」に設定してください。"
 }

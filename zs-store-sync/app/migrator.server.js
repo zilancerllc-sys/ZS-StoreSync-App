@@ -22,6 +22,7 @@ import {
   metafieldDefinitionKey,
   statusConditionsFromSources,
 } from "./lib/collection-sources";
+import { textImages as textImageCopier, textImageKey } from "./lib/text-images.js";
 import { completeProduct, mediaInputs, chunk, MAX_VARIANTS } from "./lib/product-paging.js";
 import { variantSellingFields } from "./lib/variant-selling.js";
 import { sameSku } from "./lib/sku-match.js";
@@ -1729,7 +1730,6 @@ async function migrateProducts(ctx) {
     try {
       if (!later.has(p)) {
         await readWholeProduct(ctx, p);
-        ctx.noteTextImages(p.descriptionHtml);
       }
     } catch (err) {
       // Never copy half a product silently: say so and move on.
@@ -1769,6 +1769,8 @@ async function migrateProducts(ctx) {
       onLog(`✕ Couldn't check ${p.title} on this store — ${String(err.message).slice(0, 120)}`);
       continue;
     }
+
+    if (ctx.mode === "sync" || !existing) p.descriptionHtml = await ctx.moveTextImages(p.descriptionHtml, existing);
 
     const realOptions = hasRealOptions(p);
     const product = {
@@ -2368,7 +2370,6 @@ async function migrateCollections(ctx) {
       break;
     }
     // one failed lookup fails this collection, not the rest of the step
-    ctx.noteTextImages(c.descriptionHtml);
     let existingCol;
     let collectionMf;
     let units = null;
@@ -2384,6 +2385,7 @@ async function migrateCollections(ctx) {
       onLog(`✕ Couldn't check ${c.title} on this store — ${String(err.message).slice(0, 120)}`);
       continue;
     }
+    if (ctx.mode === "sync" || !existingCol) c.descriptionHtml = await ctx.moveTextImages(c.descriptionHtml, existingCol);
     const input = {
       title: c.title,
       handle: c.handle,
@@ -3118,7 +3120,7 @@ async function migratePages(ctx) {
       onLog("Quota reached — stopping pages.");
       break;
     }
-    ctx.noteTextImages(pg.body);
+    if (ctx.mode === "sync" || !targetPageMap.get(pg.handle)) pg.body = await ctx.moveTextImages(pg.body, targetPageMap.get(pg.handle));
     const pageMf = await metafieldsInput(ctx, pg);
     const pageBody = {
       title: pg.title,
@@ -3398,6 +3400,8 @@ async function migrateFiles(ctx) {
         counters.created++;
         consume(data?.fileCreate?.files?.[0]?.id);
         const newId = data?.fileCreate?.files?.[0]?.id;
+        // the same picture inside a text uses this file, not a second copy
+        if (newId && contentType === "IMAGE") await ctx.mediaLinks?.save([{ sourceId: textImageKey(url), targetId: newId }]).catch(() => {});
         if (key) {
           existingKeys.add(key);
           if (newId) targetIndex.set(key, newId); // resolvable by later references
@@ -5642,7 +5646,7 @@ async function migrateBlogPosts(ctx) {
         onLog("Quota reached — stopping blog posts.");
         return;
       }
-      ctx.noteTextImages(a.body);
+      if (ctx.mode === "sync" || !targetArticles[a.handle]) a.body = await ctx.moveTextImages(a.body, targetArticles[a.handle]);
       const articleMf = await metafieldsInput(ctx, a);
       const article = {
         blogId: targetBlogId,
@@ -8722,6 +8726,7 @@ async function migrateTranslations(ctx) {
             counters.skipped++;
             continue;
           }
+          for (const tr of translations) if (/body|description/i.test(tr.key)) tr.value = await ctx.moveTextImages(tr.value, true);
           // Shopify takes at most 100 keys per translationsRegister call (and 250 items per
           // input array), so big resources such as theme JSON templates go in chunks.
           const errs = [];
@@ -8912,7 +8917,9 @@ export async function runMigration({
     onConsume(type);
   };
 
-  // texts that show an image from the source store's files, see noteTextImages
+  // images inside texts (lib/text-images.js), and how many texts still show
+  // one from the source store's files
+  const inTexts = textImageCopier({ gql, source, target, links: mediaLinks, sleep, shouldStop });
   let textImages = 0;
   // the plan's monthly limit left items uncopied: said in the run's summary
   let limitReached = false;
@@ -8929,10 +8936,13 @@ export async function runMigration({
       onLog(msg);
     },
     counters,
-    // The HTML of a description, page or post is copied as it is, so an image
-    // in it keeps loading from the source store's files.
-    noteTextImages: (html) => {
-      if (/<img[^>]+(cdn\.shopify\.com\/s\/files|\/cdn\/shop\/)/i.test(html || "")) textImages++;
+    // The HTML with its images copied to this store. existing: the item is on
+    // this store already (nothing is uploaded for one that won't be created).
+    moveTextImages: async (html, existing) => {
+      if (dryRun || !html || shouldStop() || (!existing && !hasQuota(currentType))) return html;
+      const r = await inTexts.move(html);
+      if (r.left) textImages++;
+      return r.html;
     },
     mode,
     productQuery,
@@ -9076,8 +9086,11 @@ export async function runMigration({
     }
   }
 
+  if (inTexts.copied()) {
+    onLog(`✓ ${inTexts.copied()} image(s) shown inside descriptions, pages or posts were copied into this store's Files, and the texts use them. Undo leaves them in Files.`);
+  }
   if (textImages) {
-    onLog(`⚠ ${textImages} description(s), page(s) or post(s) show images that are still loaded from the source store's files. They work while that store is open; before you close it, choose those images from Files on this store (see Manual steps).`);
+    onLog(`⚠ ${textImages} description(s), page(s) or post(s) show images that couldn't be copied and are still loaded from the source store's files. They work while that store is open; before you close it, choose those images from Files on this store (see Manual steps).`);
   }
 
   const stopped = shouldStop();

@@ -92,9 +92,15 @@ export const MANUAL_STEPS = [
     appPath: "/app/theme-guide",
   },
   {
+    id: "draft-catalogs",
+    title: "Catalogs left as drafts",
+    why: "A market or B2B catalog whose prices or product list couldn't be copied in full is left as a draft, so nobody sees wrong prices or products. Open it, check its products and prices, then set it to Active.",
+    path: "catalogs",
+  },
+  {
     id: "text-images",
     title: "Images inside descriptions, pages and posts",
-    why: "Product photos are copied. An image placed inside a text still loads from the old store's file address and may stop working when that store is closed. Before you close it, open those texts and choose the same image from Files on this store.",
+    why: "Product photos, and images inside product and collection descriptions, pages and blog posts, are copied. Texts copied before January 2027, and images in metafields or theme sections, can still load from the old store's file address and may stop working when that store is closed. Before you close it, run Sync Changes once for the older texts, and look at the rest.",
     path: "content/files",
   },
   {
