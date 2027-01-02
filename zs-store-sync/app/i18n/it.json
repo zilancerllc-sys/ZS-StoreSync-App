@@ -1189,5 +1189,6 @@
   "The waiting changes are still being counted. Reload this page and try again.": "Le modifiche in attesa sono ancora in fase di conteggio. Ricarica questa pagina e riprova.",
   "Counting how many of them would set the stock to 0 here. This can take a few minutes; the button works when it is done.": "Conteggio di quante porterebbero lo stock a 0 qui. Può richiedere qualche minuto; poi il pulsante sarà attivo.",
   "New changes came in; the number of variants going to 0 is being counted again.": "Sono arrivate nuove modifiche; il numero di varianti che scendono a 0 viene ricontato.",
-  "You approve up to {n} variants going to 0. If it would be more, live stock sync pauses again.": "Approvi fino a {n} varianti che scendono a 0. Se fossero di più, la sincronizzazione dello stock in tempo reale si rimette in pausa."
+  "You approve up to {n} variants going to 0. If it would be more, live stock sync pauses again.": "Approvi fino a {n} varianti che scendono a 0. Se fossero di più, la sincronizzazione dello stock in tempo reale si rimette in pausa.",
+  "Couldn't read both stores just now. Try again in a few minutes. If it happens again, open ZS Store Sync & Backup on the other store once.": "Impossibile leggere entrambi i negozi in questo momento. Riprova tra qualche minuto. Se succede di nuovo, apri ZS Store Sync & Backup una volta nell'altro negozio."
 }

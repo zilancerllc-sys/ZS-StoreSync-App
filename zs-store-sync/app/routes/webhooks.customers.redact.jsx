@@ -33,7 +33,7 @@ export const action = async ({ request }) => {
 
   const jobs = await db.migrationJob.findMany({
     where: { OR: [{ shop }, { sourceShop: shop }] },
-    select: { id: true, logJson: true },
+    select: { id: true },
   });
 
   // A customer this app created can no longer be offered for Undo.
@@ -45,7 +45,9 @@ export const action = async ({ request }) => {
 
   let scrubbed = 0;
   for (const job of jobs) {
-    const logs = parseLogsJson(job.logJson);
+    // read one by one: a store's logs together can be large
+    const row = await db.migrationJob.findUnique({ where: { id: job.id }, select: { logJson: true } });
+    const logs = parseLogsJson(row?.logJson);
     if (logs.length === 0) continue;
 
     const next = redactCustomerFromLogs(logs, { tag, email });

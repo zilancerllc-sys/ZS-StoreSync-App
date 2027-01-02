@@ -1189,5 +1189,6 @@
   "The waiting changes are still being counted. Reload this page and try again.": "保留中の変更をまだ数えています。このページを再読み込みして、もう一度お試しください。",
   "Counting how many of them would set the stock to 0 here. This can take a few minutes; the button works when it is done.": "このうち何件がこのストアの在庫を0にするかを数えています。数分かかることがあります。終わるとボタンが使えるようになります。",
   "New changes came in; the number of variants going to 0 is being counted again.": "新しい変更が届いたため、在庫が0になるバリエーションの件数を数え直しています。",
-  "You approve up to {n} variants going to 0. If it would be more, live stock sync pauses again.": "在庫が0になるバリエーションを{n}件まで承認します。それを超える場合、在庫のリアルタイム同期は再び一時停止します。"
+  "You approve up to {n} variants going to 0. If it would be more, live stock sync pauses again.": "在庫が0になるバリエーションを{n}件まで承認します。それを超える場合、在庫のリアルタイム同期は再び一時停止します。",
+  "Couldn't read both stores just now. Try again in a few minutes. If it happens again, open ZS Store Sync & Backup on the other store once.": "現在、両方のストアを読み取れませんでした。数分後にもう一度お試しください。再び発生する場合は、もう一方のストアで ZS Store Sync & Backup を一度開いてください。"
 }

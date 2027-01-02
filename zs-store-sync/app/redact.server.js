@@ -66,10 +66,12 @@ const REDACTED_LINE = "… line removed (customer data deletion request) …";
 // write. Exported separately from the DB work so it is unit-testable.
 export function redactCustomerFromLogs(logs, { tag, email }) {
   let hit = false;
+  // c#12 must not also take the lines of c#123
+  const tagRe = tag ? new RegExp(`${tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!\\d)`) : null;
   const out = logs.map((line) => {
     const s = String(line);
     const matches =
-      (tag && s.includes(tag)) ||
+      (tagRe && tagRe.test(s)) ||
       // Legacy rows written before logs were masked still hold raw addresses.
       (email && s.toLowerCase().includes(String(email).toLowerCase()));
     if (!matches) return s;

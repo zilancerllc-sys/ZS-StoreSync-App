@@ -382,9 +382,12 @@ async function runRestore(restoreJobId, targetJobId, shop) {
     const admin = await refreshingAdmin(() => unauthenticated.admin(shop)).ready();
     // A run that touched an item twice kept two backups; only the oldest is
     // the item as it was before the run, so that is the one put back.
+    // The snapshots themselves (data) are read one at a time below: a big sync
+    // keeps up to 20,000, more than the server's memory holds at once.
     const all = await db.syncBackup.findMany({
       where: { jobId: targetJobId, shop, restoredAt: null },
       orderBy: { createdAt: "asc" },
+      select: { id: true, shop: true, kind: true, gid: true, label: true },
     });
     const { restore: rows, superseded } = oldestBackupPerItem(all);
     if (superseded.length) {
@@ -413,7 +416,9 @@ async function runRestore(restoreJobId, targetJobId, shop) {
         // it is what the merchant had before the sync again, and maybe no copy
         // at all: a noted pair must not overwrite it on the next sync
         if (row.kind === "product") await forgetPairsOf(db, row.shop, [row.gid]);
-        const r = await restoreOne(admin, row, ctx);
+        const kept = await db.syncBackup.findUnique({ where: { id: row.id }, select: { data: true } });
+        if (!kept) throw new Error("its backup is no longer kept");
+        const r = await restoreOne(admin, { ...row, data: kept.data }, ctx);
         if (r.ok) {
           restored++;
           await db.syncBackup.update({ where: { id: row.id }, data: { restoredAt: new Date() } });

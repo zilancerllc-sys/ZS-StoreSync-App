@@ -60,9 +60,6 @@ export const action = async ({ request }) => {
     return { ok: false, error: "Source not authorized. Connect it on the Migrate page." };
   }
 
-  const { admin: source } = await unauthenticated.admin(sourceShop);
-  const { admin: target } = await unauthenticated.admin(shop);
-
   if (form.get("intent") === "dryrun") {
     const dryTypes = types.filter((t) => DRY_RUN_TYPES.includes(t));
     if (dryTypes.length === 0) {
@@ -86,8 +83,18 @@ export const action = async ({ request }) => {
     return jobId ? { ok: true, started: true, jobId, notChecked } : { ok: false, error: busy };
   }
 
-  const counts = await previewCounts({ source, target, types });
-  return { ok: true, counts, sourceShop };
+  try {
+    const { admin: source } = await unauthenticated.admin(sourceShop);
+    const { admin: target } = await unauthenticated.admin(shop);
+    const counts = await previewCounts({ source, target, types });
+    return { ok: true, counts, sourceShop };
+  } catch (err) {
+    console.error(`[preview] ${shop}:`, err?.message || "no answer");
+    return {
+      ok: false,
+      error: "Couldn't read both stores just now. Try again in a few minutes. If it happens again, open ZS Store Sync & Backup on the other store once.",
+    };
+  }
 };
 
 const pageStyles = `

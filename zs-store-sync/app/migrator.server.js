@@ -324,7 +324,8 @@ class RunStopped extends Error {
   }
 }
 
-async function fetchAll(admin, query, rootKey, variables = {}, onPage) {
+// keep: what to hold on to of each item (a long list in little memory)
+async function fetchAll(admin, query, rootKey, variables = {}, onPage, keep = (node) => node) {
   let cursor = null;
   const all = [];
   do {
@@ -334,7 +335,7 @@ async function fetchAll(admin, query, rootKey, variables = {}, onPage) {
     const data = await gql(admin, query, { ...variables, cursor });
     const conn = data?.[rootKey];
     const edges = conn?.edges ?? [];
-    for (const e of edges) all.push(e.node);
+    for (const e of edges) all.push(keep(e.node));
     if (onPage) await onPage(all.length);
     cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
     if (cursor) await sleep(250); // gentle pacing
@@ -1098,6 +1099,10 @@ async function variantInputsFor(ctx, sourceVariants, withOptionValues) {
   return out;
 }
 
+// Shopify lets a store that already has very many variants add only so many new
+// ones a day. Once it says so, every further new product would fail too.
+const DAILY_VARIANT_LIMIT = /daily variant creation limit|VARIANT_THROTTLE_EXCEEDED/i;
+
 // productVariantsBulkCreate in batches: the first replaces the placeholder
 // variant (REMOVE_STANDALONE_VARIANT), the rest add to it. → userErrors[]
 const VARIANT_BATCH = 250;
@@ -1701,6 +1706,7 @@ async function migrateProducts(ctx) {
 
   const failedBefore = counters.failed;
   let limited = false;
+  let variantLimit = null; // { left }: new products not tried once Shopify said no more today
   const products = eachItem(source, Q_PRODUCTS, "products", { query: ctx.productQuery }, (n) =>
     onLog(`Read ${n} products from the source store…`),
   );
@@ -1933,6 +1939,12 @@ async function migrateProducts(ctx) {
       continue;
     }
 
+    if (variantLimit) {
+      variantLimit.left++;
+      counters.failed++;
+      continue;
+    }
+
     // Created as a draft and made live at the end: productCreate leaves a
     // $0.00 placeholder variant, which must never be on sale, not even when
     // this server stops before the real variants are in.
@@ -1949,6 +1961,7 @@ async function migrateProducts(ctx) {
       if (errs && errs.length) {
         counters.failed++;
         onLog(`✕ Failed: ${p.title} — ${errText(errs)}`);
+        if (DAILY_VARIANT_LIMIT.test(errText(errs))) variantLimit = { left: 0 };
         await sleep(200);
         continue;
       }
@@ -2035,6 +2048,7 @@ async function migrateProducts(ctx) {
         // it stays the draft it was created as, and is counted as failed. A
         // sync run fixes its variants and gives it the source's status.
         counters.failed++;
+        if (DAILY_VARIANT_LIMIT.test(variantProblem)) variantLimit = { left: 0 };
         onLog(
           `✕ Failed: ${p.title} — its variants couldn't be copied (${variantProblem}). Left as a draft; run this again to finish it.`,
         );
@@ -2091,6 +2105,10 @@ async function migrateProducts(ctx) {
     }
 
     await sleep(200); // pace writes
+  }
+
+  if (variantLimit) {
+    onLog(`⚠ Shopify's daily limit for new variants is reached on this store${variantLimit.left ? `, so ${variantLimit.left} more new product(s) were not copied` : ""}. Run this again tomorrow: products already copied are skipped.`);
   }
 
   if (ctx._productImages && !ctx.dryRun && (limited || counters.failed > failedBefore || !hasQuota())) {
@@ -4348,6 +4366,13 @@ async function migrateCustomers(ctx) {
         const byMail = await gql(target, Q_TARGET_CUSTOMER_STATE_BY_EMAIL, { identifier: { emailAddress: String(c.email).trim() } });
         existing = byMail?.customerByIdentifier || null;
       }
+      // Without an email or phone Shopify refuses no second copy, and the tag
+      // search can be minutes behind a run that has only just ended.
+      if (!existing && !c.email && !c.phone && !ctx.dryRun && (await recentCreatedTags(ctx, "Customer")).has(tag)) {
+        counters.skipped++;
+        onLog(`↪︎ Skipped (exists): ${customerRef(c)}`);
+        continue;
+      }
     } catch (err) {
       // unknown whether this customer is here: a create could duplicate one
       // (no email/phone), and a sync would skip one it should update
@@ -4568,6 +4593,7 @@ const Q_CREATED_TAGS = `#graphql
     nodes(ids: $ids) {
       ... on Order { id tags }
       ... on DraftOrder { id tags }
+      ... on Customer { id tags }
     }
   }`;
 // Kept for the run only once every read worked (lib/paging.js loadOnce): a
@@ -8170,6 +8196,32 @@ const Q_FILTERED_PRODUCT_HANDLES = `#graphql
     }
   }`;
 
+// Every stock item of the source store is held until its product is matched:
+// 100,000 of them as Shopify sends them fill the server's memory. Kept here:
+// the same facts, with each product and location once and levels as pairs.
+function stockItemKeeper() {
+  const products = new Map();
+  const names = new Map();
+  const once = (map, key, value) => {
+    if (!map.has(key)) map.set(key, value);
+    return map.get(key);
+  };
+  return (item) => {
+    const v = item.variants?.nodes?.[0];
+    const levels = [];
+    for (const { node } of item.inventoryLevels?.edges || []) {
+      levels.push(once(names, node.location?.name, node.location?.name), node.quantities?.[0]?.quantity ?? null);
+    }
+    return {
+      id: item.id,
+      tracked: !!item.tracked,
+      variant: v ? { title: v.title, sku: v.sku, product: v.product && once(products, v.product.handle, v.product) } : null,
+      levels,
+      more: item.inventoryLevels?.pageInfo?.hasNextPage ? item.inventoryLevels.pageInfo.endCursor : null,
+    };
+  };
+}
+
 async function migrateInventory(ctx) {
   const { source, target, onLog, counters, consume } = ctx;
 
@@ -8186,6 +8238,7 @@ async function migrateInventory(ctx) {
     targetLocations = await fetchAll(target, Q_LOCATIONS, "locations");
     items = await fetchAll(source, Q_SOURCE_INVENTORY, "inventoryItems", {}, (n) =>
       onLog(`Fetched ${n} stock items…`),
+      stockItemKeeper(),
     );
   } catch (err) {
     if (NEEDS_PERMISSION.test(err.message)) {
@@ -8222,8 +8275,7 @@ async function migrateInventory(ctx) {
 
   // all source variants of a product: needed to tell whether a SKU is shared
   const sourceVariantsOf = new Map();
-  for (const item of items) {
-    const v = item.variants?.nodes?.[0];
+  for (const { variant: v } of items) {
     const h = v?.product?.handle;
     if (!h) continue;
     if (!sourceVariantsOf.has(h)) sourceVariantsOf.set(h, []);
@@ -8231,8 +8283,19 @@ async function migrateInventory(ctx) {
   }
   const matches = new Map(); // handle → stockTargets
   const toldSku = new Set();
+  // a product whose items are all done is let go of
+  const left = new Map([...sourceVariantsOf].map(([h, list]) => [h, list.length]));
+  let doneHandle = null;
+  const release = () => {
+    if (!doneHandle) return;
+    const n = left.get(doneHandle) - 1;
+    left.set(doneHandle, n);
+    if (n <= 0) for (const m of [matches, targetVariants, sourceVariantsOf]) m.delete(doneHandle);
+    doneHandle = null;
+  };
 
   for (const item of items) {
+    release();
     // migrate: each stock write is billed, so quota is checked; sync: stock
     // updates are free like other sync updates (lib/sync-billing.js)
     if (ctx.stopOnQuota()) {
@@ -8240,8 +8303,9 @@ async function migrateInventory(ctx) {
       break;
     }
     // InventoryItem.variant is deprecated (2026-10); an item has one variant
-    const variant = item.variants?.nodes?.[0] || null;
+    const { variant } = item;
     const name = `${variant?.product?.title} / ${variant?.title}`;
+    doneHandle = variant?.product?.handle || null;
     if (variant && !stockItemAllowed(allowed, variant.product?.handle)) continue; // outside the filter
     if (!variant || !item.tracked) {
       counters.skipped++;
@@ -8268,23 +8332,26 @@ async function migrateInventory(ctx) {
         continue;
       }
       // more than 20 locations: read the rest of this item's levels
-      if (item.inventoryLevels?.pageInfo?.hasNextPage) {
-        await pageRest(item.inventoryLevels, async (cursor) => {
+      const levels = [];
+      for (let i = 0; i < item.levels.length; i += 2) levels.push({ name: item.levels[i], quantity: item.levels[i + 1] });
+      if (item.more) {
+        const rest = { edges: [], pageInfo: { hasNextPage: true, endCursor: item.more } };
+        await pageRest(rest, async (cursor) => {
           const d = await gql(source, Q_SOURCE_MORE_LEVELS, { id: item.id, cursor });
           return d?.inventoryItem?.inventoryLevels;
         });
+        for (const { node } of rest.edges) levels.push({ name: node.location?.name, quantity: node.quantities?.[0]?.quantity ?? null });
       }
 
       const quantities = [];
       const unmatched = [];
       let unread = false;
-      for (const { node: level } of item.inventoryLevels?.edges || []) {
-        const location = locationFor(level.location?.name);
+      for (const { name: locationName, quantity } of levels) {
+        const location = locationFor(locationName);
         if (!location) {
-          unmatched.push(level.location?.name);
+          unmatched.push(locationName);
           continue;
         }
-        const quantity = level.quantities?.[0]?.quantity;
         if (quantity == null) {
           unread = true; // never taken for 0
           continue;

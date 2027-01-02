@@ -36,8 +36,11 @@ const HEARTBEAT_MS = 30 * 1000;
 // ─── Log serialization that can never produce invalid JSON ────────────────────
 // The old code sliced the JSON string, which could cut mid-token and make the
 // History page crash on JSON.parse. Trim the ARRAY until the JSON fits instead.
+// Only the last lines can fit, so only those are turned into JSON: a run with
+// 100,000 lines would otherwise build 10 MB of text every two seconds.
+const LOG_TAIL_LINES = 5000;
 export function safeLogsJson(logs) {
-  let arr = logs;
+  let arr = logs.length > LOG_TAIL_LINES ? [LOG_TRIMMED, ...logs.slice(-LOG_TAIL_LINES)] : logs;
   let json = JSON.stringify(arr);
   while (json.length > 100000 && arr.length > 1) {
     arr = arr.slice(Math.ceil(arr.length / 4)); // drop the oldest quarter
@@ -79,16 +82,17 @@ export async function readFullJobLog(job) {
 // the same way their logJson is scrubbed. Returns how many chunks changed.
 export async function redactCustomerFromLogChunks(jobIds, { tag, email }) {
   if (!jobIds?.length || (!tag && !email)) return 0;
-  const chunks = await db.jobLogChunk.findMany({
-    where: { jobId: { in: jobIds } },
-    select: { id: true, linesJson: true },
-  });
   let changed = 0;
-  for (const c of chunks) {
-    const next = redactCustomerFromLogs(parseLogsJson(c.linesJson), { tag, email });
-    if (!next) continue;
-    await db.jobLogChunk.update({ where: { id: c.id }, data: { linesJson: JSON.stringify(next) } });
-    changed++;
+  // one chunk in memory at a time
+  for (const jobId of jobIds) {
+    const ids = await db.jobLogChunk.findMany({ where: { jobId }, select: { id: true } });
+    for (const { id } of ids) {
+      const c = await db.jobLogChunk.findUnique({ where: { id }, select: { linesJson: true } });
+      const next = c && redactCustomerFromLogs(parseLogsJson(c.linesJson), { tag, email });
+      if (!next) continue;
+      await db.jobLogChunk.update({ where: { id }, data: { linesJson: JSON.stringify(next) } });
+      changed++;
+    }
   }
   return changed;
 }

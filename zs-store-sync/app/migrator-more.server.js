@@ -567,7 +567,15 @@ async function migrateShippingLegacy(ctx) {
     const label = p.default ? `General profile` : `profile "${p.name}"`;
     const tp = p.default ? targetList.find((x) => x.default) : targetList.find((x) => !x.default && lc(x.name) === lc(p.name));
     let tDetail = null;
-    if (tp) tDetail = await readProfileDetail(target, tp.id);
+    if (tp) {
+      try {
+        tDetail = await readProfileDetail(target, tp.id);
+      } catch (err) {
+        counters.failed++;
+        onLog(`✕ ${label} — couldn't read it on this store: ${short(err)}`);
+        continue;
+      }
+    }
 
     // build each source location group's zones
     const groups = [];

@@ -1,0 +1,185 @@
+// QA 2027-01-02: readable access errors, memory on large stores, daily variant
+// limit, customers without contact details, customer deletion requests.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { client, conn, load, product, runEngine, sourceStore, stub, targetStore, variant } from "./helpers/engine-harness.mjs";
+import { memoryDb } from "./helpers/memory-db.mjs";
+
+const SHOP = "own.myshopify.com";
+const SRC = "src.myshopify.com";
+const bare500 = () => new Response(undefined, { status: 500, statusText: "Internal Server Error" });
+
+// ── a store that can't be opened ─────────────────────────────────────────────
+test("a thrown Response becomes a reason a merchant can read, and is tried again", async () => {
+  const { readableAccess } = await load("lib/store-access.js");
+  const { classifyGqlError } = await load("lib/gql-errors.js");
+  const err = await readableAccess(async () => { throw bare500(); })(SRC).catch((e) => e);
+  assert.ok(err instanceof Error);
+  assert.match(String(err?.message || err), /no access to src\.myshopify\.com/);
+  assert.doesNotMatch(err.message, /object Response|undefined/);
+  assert.equal(classifyGqlError(err), "transient");
+});
+test("a refused token keeps the library's error class, which the uninstall check reads", async () => {
+  const { storeAccessError } = await load("lib/store-access.js");
+  class InvalidJwtError extends Error {}
+  class SessionNotFoundError extends Error {}
+  for (const E of [InvalidJwtError, SessionNotFoundError]) {
+    const e = storeAccessError(new E("Could not find a session"), SRC);
+    assert.ok(e instanceof E);
+    assert.match(e.message, /Open the app on src\.myshopify\.com once/);
+  }
+  const other = new Error("socket hang up");
+  assert.equal(storeAccessError(other, SRC).message, "socket hang up");
+});
+test("every admin client of the app goes through it", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../app/shopify.server.js", import.meta.url), "utf8");
+  assert.match(src, /admin: readableAccess\(/);
+  assert.doesNotMatch(src, /export const unauthenticated = shopify\.unauthenticated;/);
+});
+test("preview: a store that can't be opened is an answer on the page, not an error page", async () => {
+  const { action } = await load("routes/app.preview.jsx");
+  stub.db = memoryDb({
+    session: { rows: [{ id: "s", shop: SRC, isOnline: false, accessToken: "x" }] },
+    storeConnection: { rows: [{ id: "c", ownerShop: SHOP, sourceShop: SRC, codeVerified: true, authorized: true }] },
+    subscription: {}, migrationJob: {},
+  });
+  stub.authAdmin = async () => ({ session: { shop: SHOP }, admin: client({}) });
+  stub.admin = async () => { throw bare500(); };
+  const body = new URLSearchParams({ sourceShop: SRC, types: "products" });
+  const r = await action({ request: new Request("https://x/app/preview", { method: "POST", body }) });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /Couldn't read both stores/);
+});
+
+// ── memory ───────────────────────────────────────────────────────────────────
+test("restoring a run reads one backup at a time, never all of them together", async () => {
+  const { encodeSnapshot } = await load("lib/backup-core.js");
+  const B = await load("backup.server.js");
+  const snap = { title: "Old", handle: "a", body: "old", isPublished: true, templateSuffix: null, metafields: [] };
+  const db = memoryDb({
+    migrationJob: { rows: [{ id: "run", shop: SHOP, sourceShop: SRC, status: "completed" }] },
+    syncBackup: { rows: ["a", "b"].map((h, i) => ({ id: h, jobId: "run", shop: SHOP, kind: "page", gid: `gid://shopify/Page/${i + 1}`, label: h, createdAt: new Date(i), restoredAt: null, data: encodeSnapshot({ ...snap, handle: h }) })) },
+    productLink: {},
+  });
+  const asked = [];
+  const many = db.syncBackup.findMany;
+  db.syncBackup.findMany = async (a) => { asked.push(a); return many(a); };
+  const page = { pageUpdate: { page: { id: "x" }, userErrors: [] } };
+  const sent = [];
+  stub.db = db;
+  stub.admin = async () => ({ admin: { graphql: async (q, o) => { if (/pageUpdate/.test(q)) sent.push(o.variables); return { json: async () => ({ data: page }) }; } } });
+  const { jobId } = await B.startRestoreJob(SHOP, "run");
+  const job = () => db.tables.migrationJob.find((j) => j.id === jobId);
+  for (const end = Date.now() + 10000; job().status === "running" && Date.now() < end; ) await new Promise((f) => setTimeout(f, 0));
+  assert.equal(job().status, "completed", job().logJson);
+  assert.equal(sent.length, 2);
+  for (const a of asked) assert.ok(a.select && !a.select.data, "a list of backups was read with its snapshots");
+});
+test("a log of 200,000 lines is not turned into JSON as a whole", async () => {
+  const { safeLogsJson } = await load("jobs.server.js");
+  let turned = 0;
+  const lines = Array.from({ length: 200000 }, (_, i) => ({ toJSON() { turned++; return `line ${i}`; } }));
+  const out = JSON.parse(safeLogsJson(lines));
+  assert.ok(turned < 50000, `${turned} lines were written`);
+  assert.equal(out.at(-1), "line 199999");
+  assert.match(String(out[0]), /trimmed|earlier|…/i);
+});
+test("stock of a very large store: what is kept of each item is small", async () => {
+  // 20,000 items read as Shopify sends them, each with unique filler text
+  const N = 20000;
+  const filler = "x".repeat(2000);
+  let served = 0;
+  const source = client({
+    Locations: { locations: conn([{ id: "L1", name: "Shop" }]) },
+    SourceInventory: () => {
+      const edges = Array.from({ length: 1000 }, () => {
+        const i = served++;
+        return { node: { id: `I${i}`, tracked: false, filler: filler + i + Math.random(), variants: { nodes: [{ title: "T", sku: `S${i}`, product: { handle: `h${i % 50}`, title: "P" } }] }, inventoryLevels: { pageInfo: { hasNextPage: false }, edges: [] } } };
+      });
+      return { inventoryItems: { edges, pageInfo: { hasNextPage: served < N, endCursor: String(served) } } };
+    },
+  });
+  const held = [];
+  const push = Array.prototype.push;
+  Array.prototype.push = function (...a) { for (const x of a) if (x && typeof x === "object" && "tracked" in x) held.push("filler" in x); return push.apply(this, a); };
+  try {
+    await runEngine({ source, target: client({ Locations: { locations: conn([{ id: "T1", name: "Shop" }]) } }), types: ["inventory"], mode: "sync" });
+  } finally {
+    Array.prototype.push = push;
+  }
+  assert.equal(held.length, N);
+  assert.ok(held.every((h) => !h), "whole items were kept");
+});
+test("stock: more than 20 locations, and a product whose items are far apart", async () => {
+  const item = (id, sku, qty, more) => ({
+    id, tracked: true, variants: { nodes: [{ title: sku, sku, product: { handle: sku === "C" ? "two" : "one", title: "One" } }] },
+    inventoryLevels: { pageInfo: { hasNextPage: !!more, endCursor: "x" }, edges: [{ node: { location: { name: "Shop" }, quantities: [{ name: "available", quantity: qty }] } }] },
+  });
+  const source = client({
+    Locations: { locations: conn([{ id: "L1", name: "Shop" }, { id: "L2", name: "Depot" }]) },
+    SourceInventory: { inventoryItems: conn([item("I1", "A", 3, true), item("I3", "C", 7), item("I2", "B", 5)]) },
+    SourceMoreLevels: { inventoryItem: { inventoryLevels: conn([{ location: { name: "Depot" }, quantities: [{ name: "available", quantity: 9 }] }]) } },
+  });
+  const target = client({
+    Locations: { locations: conn([{ id: "T1", name: "Shop" }, { id: "T2", name: "Depot" }]) },
+    TargetVariantStock: ({ handle }) => ({ productByHandle: { variants: conn((handle === "one" ? ["A", "B"] : ["C"]).map((s) => ({ title: s, sku: s, inventoryItem: { id: `t${s}`, tracked: true } }))) } }),
+    SetStock: { inventorySetQuantities: { userErrors: [] } },
+  });
+  const r = await runEngine({ source, target, types: ["inventory"], mode: "sync" });
+  const set = target.sent("SetStock").flatMap((v) => v.input.quantities).map((q) => `${q.inventoryItemId}@${q.locationId}=${q.quantity}`);
+  assert.deepEqual(set.sort(), ["tA@T1=3", "tA@T2=9", "tB@T1=5", "tC@T1=7"], r.logs.join("\n"));
+  assert.equal(target.sent("TargetVariantStock").length, 2);
+});
+
+// ── Shopify's daily limit for new variants ───────────────────────────────────
+test("the daily variant limit ends the new products with one clear line", async () => {
+  const list = [1, 2, 3, 4].map((i) => product({ id: `gid://shopify/Product/${i}`, handle: `p${i}`, title: `P${i}`, variants: [variant({ id: `v${i}`, sku: `S${i}` })] }));
+  const target = targetStore([], {
+    CreateProduct: () => ({ productCreate: { userErrors: [{ field: null, message: "Daily variant creation limit reached. Please try again later." }] } }),
+  });
+  const r = await runEngine({ source: sourceStore(list), target, mode: "migrate" });
+  assert.equal(target.sent("CreateProduct").length, 1);
+  assert.equal(r.failed, 4);
+  assert.ok(r.logs.some((l) => /daily limit for new variants.*3 more new product.*tomorrow/.test(l)), r.logs.join("\n"));
+});
+
+// ── customers ────────────────────────────────────────────────────────────────
+test("a customer without email and phone isn't made twice by two runs in a row", async () => {
+  const c = { id: "gid://shopify/Customer/7", firstName: "Jo", tags: [], metafields: conn([]), addressesV2: conn([]), addresses: [] };
+  const target = client({
+    CreatedTags: { nodes: [{ id: "gid://shopify/Customer/70", tags: ["zss-customer-7"] }] },
+  });
+  const src = { graphql: async (q) => ({ json: async () => ({ data: /\bcustomers\(/.test(q) ? { customers: conn([c]) } : {} }) }) };
+  const r = await runEngine({
+    source: src, target, types: ["customers"], mode: "migrate",
+    recentCreatedItems: async (type) => (type === "Customer" ? ["gid://shopify/Customer/70"] : []),
+  });
+  assert.equal(r.skipped, 1, r.logs.join("\n"));
+  assert.ok(!target.log.some(([op]) => /Create/.test(op || "") && op !== "CreatedTags"));
+});
+test("a deletion request for customer 12 leaves the lines of customer 123", async () => {
+  const { redactCustomerFromLogs } = await load("redact.server.js");
+  const out = redactCustomerFromLogs(["✓ Customer: a*** (c#12)", "✓ Customer: b*** (c#123)", "c#12"], { tag: "c#12" });
+  assert.match(out[0], /removed/);
+  assert.equal(out[1], "✓ Customer: b*** (c#123)");
+  assert.match(out[2], /removed/);
+});
+test("a deletion request reads a store's logs one at a time", async () => {
+  const { action } = await load("routes/webhooks.customers.redact.jsx");
+  const db = memoryDb({
+    migrationJob: { rows: [1, 2].map((i) => ({ id: `j${i}`, shop: SHOP, sourceShop: SRC, logJson: JSON.stringify([`c#${i}`]) })) },
+    jobLogChunk: { rows: [1, 2].map((i) => ({ id: `k${i}`, jobId: `j${i}`, seq: 0, linesJson: JSON.stringify([`c#${i}`]) })) },
+    jobCreatedItem: {},
+  });
+  for (const [m, f] of [["migrationJob", "logJson"], ["jobLogChunk", "linesJson"]]) {
+    const many = db[m].findMany;
+    db[m].findMany = async (a) => { assert.ok(a.select && !a.select[f], `${m}.${f} read for all rows`); return many(a); };
+  }
+  stub.db = db;
+  stub.webhook = async () => ({ shop: SHOP, topic: "CUSTOMERS_REDACT", payload: { customer: { id: 2 } } });
+  await action({ request: new Request("https://x/", { method: "POST" }) });
+  assert.match(db.tables.migrationJob[1].logJson, /removed/);
+  assert.match(db.tables.jobLogChunk[1].linesJson, /removed/);
+  assert.equal(db.tables.migrationJob[0].logJson, '["c#1"]');
+});

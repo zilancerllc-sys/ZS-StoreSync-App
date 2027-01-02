@@ -9,6 +9,7 @@ import { PrismaSessionStorage } from "@shopify/shopify-app-session-storage-prism
 import prisma from "./db.server";
 import { onAppInstalled } from "./lifecycle.server";
 import { BillingInterval } from "@shopify/shopify-app-react-router/server";
+import { readableAccess } from "./lib/store-access.js";
 
 const shopify = shopifyApp({
   apiKey: process.env.SHOPIFY_API_KEY,
@@ -119,7 +120,11 @@ export default shopify;
 export const apiVersion = ApiVersion.October26;
 export const addDocumentResponseHeaders = shopify.addDocumentResponseHeaders;
 export const authenticate = shopify.authenticate;
-export const unauthenticated = shopify.unauthenticated;
+// a store that can't be opened throws a readable Error, not a bare Response
+export const unauthenticated = {
+  ...shopify.unauthenticated,
+  admin: readableAccess((shop) => shopify.unauthenticated.admin(shop)),
+};
 export const login = shopify.login;
 export const registerWebhooks = shopify.registerWebhooks;
 export const sessionStorage = shopify.sessionStorage;
