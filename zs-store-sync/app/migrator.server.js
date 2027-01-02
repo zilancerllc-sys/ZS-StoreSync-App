@@ -57,7 +57,7 @@ import {
   subscriptionRetryInputs,
   segmentFate,
 } from "./lib/discount-context.js";
-import { productsWithSku, decideSkuMatch, matchVariants } from "./lib/product-match.js";
+import { productsWithSku, decideSkuMatch, sameContents, matchVariants } from "./lib/product-match.js";
 import { segmentStillUsed } from "./undo.server.js";
 import { giftCardNote, giftCardMarks } from "./lib/gift-card-note.js";
 import { pickUploadSource, mediaName, mediaToAdd, variantMediaLinks, pairAddedMedia } from "./lib/media-plan.js";
@@ -703,7 +703,15 @@ async function readWholeProduct(ctx, p) {
 
 const Q_TARGET_PRODUCT_BY_HANDLE = `#graphql
   query ByHandle($handle: String!) {
-    productByHandle: productByIdentifier(identifier: { handle: $handle }) { id handle title status }
+    productByHandle: productByIdentifier(identifier: { handle: $handle }) {
+      id handle title status
+      variants(first: 20) { nodes { sku } }
+    }
+  }`;
+
+const Q_PRODUCT_BY_ID = `#graphql
+  query ProductById($id: ID!) {
+    product(id: $id) { id handle title status }
   }`;
 
 const Q_TARGET_BY_SKU = `#graphql
@@ -718,7 +726,7 @@ const Q_SOURCE_BY_SKU = `#graphql
   query SourceBySku($q: String!, $cursor: String) {
     productVariants(first: 50, after: $cursor, query: $q) {
       pageInfo { hasNextPage endCursor }
-      nodes { sku product { id } }
+      nodes { sku product { id handle title } }
     }
   }`;
 
@@ -737,38 +745,113 @@ async function productsBySku(admin, query, sku) {
   throw new Error(`too many variants resemble SKU ${sku} to check it`);
 }
 
-// This store's copy of a source product (lib/product-match.js): the same
-// handle, else a product whose handle changed and that is clearly the same.
-// → { existing } | { unsure: reason } | {}
+const skusOf = (variants) =>
+  (variants?.nodes || (variants?.edges || []).map((e) => e.node)).map((v) => String(v?.sku ?? "").trim()).filter(Boolean);
+
+// The other source product this item here is noted as the copy of (ProductLink),
+// while that one is still on the source; else null.
+async function linkedElsewhere(ctx, targetId, p) {
+  const from = await ctx.productLinks?.sourceOf(targetId);
+  if (!from || from === p.id) return null;
+  return (await gql(ctx.source, Q_PRODUCT_BY_ID, { id: from }))?.product || null;
+}
+
+// `hit` has p's handle on this store. Is it clearly the copy of another source
+// product (whose handle p took over)? → that product, or null.
+async function otherOwner(ctx, hit, p) {
+  const noted = await linkedElsewhere(ctx, hit.id, p);
+  if (noted) return noted;
+  const here = skusOf(hit.variants);
+  const own = new Set(skusOf(p.variants));
+  if (!here.length || here.some((s) => own.has(s))) return null;
+  let other = null;
+  for (const sku of [...new Set(here)].slice(0, 3)) {
+    const owners = await productsBySku(ctx.source, Q_SOURCE_BY_SKU, sku);
+    if (owners.length !== 1 || owners[0].id === p.id || (other && other.id !== owners[0].id)) return null;
+    other = owners[0];
+  }
+  if (sameTitle(hit, p) && !sameTitle(hit, other)) return null;
+  // that product has its own copy here: this one isn't it
+  const its = other.handle ? (await gql(ctx.target, Q_TARGET_PRODUCT_BY_HANDLE, { handle: other.handle }))?.productByHandle : null;
+  return its && its.id !== hit.id ? null : other;
+}
+const sameTitle = (a, b) => {
+  const t = (x) => String(x?.title ?? "").trim().toLowerCase();
+  return t(a) !== "" && t(a) === t(b);
+};
+
+// This store's copy of a source product (lib/product-match.js), most certain
+// first: the one the app noted as its copy (ProductLink), the one with the same
+// handle (unless it is clearly another source product's copy), else one with
+// its SKU whose handle changed and that is clearly the same.
+// → { existing, unfinished? } | { unsure: reason, later? } | {}
+// later: its handle is still on another product's copy, which a sync may
+// rename further on in this run.
 async function findTargetProduct(ctx, p) {
   const claimed = (ctx._claimedProducts ??= new Map());
+  const links = ctx.productLinks;
+  const taken = (hit) => ({ unsure: `"${hit.title || hit.handle}" on this store was already matched to ${claimed.get(hit.id)}` });
+  // A sync notes the pair, so a later rename on either store can't mix it up.
+  const use = async (hit) => {
+    claimed.set(hit.id, p.title);
+    if (ctx.mode === "sync") await links?.save(p.id, hit.id);
+    return { existing: hit };
+  };
+
+  const link = (await links?.get(p.id)) || null;
+  const linked = link && (await gql(ctx.target, Q_PRODUCT_BY_ID, { id: link.targetGid }))?.product;
+  if (linked) {
+    if (claimed.has(linked.id)) return taken(linked);
+    claimed.set(linked.id, p.title);
+    return { existing: linked, unfinished: !!link.unfinished };
+  }
+
+  let inTheWay = null; // a product here with p's handle that isn't p's copy
   if (p.handle) {
     const hit = (await gql(ctx.target, Q_TARGET_PRODUCT_BY_HANDLE, { handle: p.handle }))?.productByHandle;
     if (hit) {
-      if (claimed.has(hit.id)) {
-        return { unsure: `"${hit.title || hit.handle}" on this store was already matched to ${claimed.get(hit.id)}` };
-      }
-      claimed.set(hit.id, p.title);
-      return { existing: hit };
+      if (claimed.has(hit.id)) return taken(hit);
+      const owner = await otherOwner(ctx, hit, p);
+      if (!owner) return use(hit);
+      inTheWay = {
+        unsure: `"${hit.title || hit.handle}" on this store has the handle ${p.handle}, but it is the copy of "${owner.title || owner.handle || "another product"}" on the source store`,
+        later: true,
+      };
     }
   }
-  const sku = p.variants?.edges?.[0]?.node?.sku?.trim();
-  if (!sku) return {};
+  const sku = skusOf(p.variants)[0];
+  if (!sku) return inTheWay || {};
   const found = await productsBySku(ctx.target, Q_TARGET_BY_SKU, sku);
-  // a product here whose handle another source product has is that one's copy
+  // a product here whose handle and SKU another source product has is that
+  // one's copy; with only its handle, just the same title can show it is p's
   const candidates = [];
+  const handleElsewhere = new Set();
   for (const c of found) {
     if (candidates.length > 1) break; // already unclear
-    const r = c.handle ? await gql(ctx.source, Q_TARGET_PRODUCT_BY_HANDLE, { handle: c.handle }) : null;
-    const owner = r?.productByHandle?.id;
-    if (!owner || owner === p.id) candidates.push(c);
+    const owner = c.handle ? (await gql(ctx.source, Q_TARGET_PRODUCT_BY_HANDLE, { handle: c.handle }))?.productByHandle : null;
+    if (owner && owner.id !== p.id) {
+      if (skusOf(owner.variants).includes(sku)) continue;
+      handleElsewhere.add(c.id);
+    }
+    candidates.push(c);
   }
-  if (!candidates.length) return {};
+  if (!candidates.length) return inTheWay || {};
+  const only = candidates.length === 1 ? candidates[0] : null;
+  if (only && (await linkedElsewhere(ctx, only.id, p))) {
+    return inTheWay || { unsure: `SKU ${sku} is on "${only.title || only.handle}" on this store, which is the copy of another product` };
+  }
   const sourceCount = (await productsBySku(ctx.source, Q_SOURCE_BY_SKU, sku)).length;
-  const ours = candidates.length === 1 && ctx.isCreatedItem ? await ctx.isCreatedItem(candidates[0].id) : false;
+  const ours = only && !handleElsewhere.has(only.id) && ctx.isCreatedItem ? await ctx.isCreatedItem(only.id) : false;
   const d = decideSkuMatch({ title: p.title, sku, candidates, sourceCount, copiedByUs: () => ours, claimed });
-  if (d.product) claimed.set(d.product.id, p.title);
-  return d.product ? { existing: d.product } : d;
+  if (d.product) return use(d.product);
+  if (d.renamed && !handleElsewhere.has(only.id)) {
+    const here = await readTargetVariants(ctx, only.id);
+    const list = (v) => (v?.edges || []).map((e) => e.node);
+    if (here && sameContents({ ...p, variants: list(p.variants) }, { ...here, variants: list(here.variants) }, found.length === 1 && sourceCount === 1)) {
+      return use(only);
+    }
+  }
+  return d;
 }
 
 const M_PRODUCT_CREATE = `#graphql
@@ -803,11 +886,12 @@ const Q_TARGET_PRODUCT_VARIANTS = `#graphql
     product(id: $id) {
       id
       hasOnlyDefaultVariant
+      vendor productType
       options { id name position values }
       variants(first: 250, after: $cursor) {
         pageInfo { hasNextPage endCursor }
         edges { node {
-          id sku title price
+          id sku title price barcode
           selectedOptions { name value }
         } }
       }
@@ -1011,7 +1095,10 @@ async function variantsWithoutBadMetafields(ctx, batch, send) {
 // → { sent, problem }: how many variants (and options) were sent to this store
 // (a partly refused batch still counts: some of it may have been written), and
 // what didn't work, or null. A product with a problem counts as failed.
-async function syncVariants(ctx, targetProductId, sourceProduct) {
+// copy: "unfinished" when this is our copy whose variants may not be in yet:
+// Shopify's $0.00 placeholder is then priced as the new variant it is;
+// "finish" (Migrate) writes nothing but that placeholder and what is missing.
+async function syncVariants(ctx, targetProductId, sourceProduct, copy = null) {
   const { target, onLog } = ctx;
   let sent = 0;
   let firstProblem = null;
@@ -1104,10 +1191,12 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
     const match = singleton
       ? { updates: [{ source: sourceVariants[0], target: targetVariants[0] }], creates: [], unsure: [] }
       : matchVariants(sourceVariants, targetVariants, variantSignature);
-    const updates = match.updates.map(({ source: sv, target: tv }) => ({
-      id: tv.id,
-      ...variantBulkInput(sv, false, mfFor.get(sv), ctx, true),
-    }));
+    const updates = match.updates
+      .filter(({ target: tv }) => copy !== "finish" || isPlaceholder(tv))
+      .map(({ source: sv, target: tv }) => ({
+        id: tv.id,
+        ...variantBulkInput(sv, false, mfFor.get(sv), ctx, !(copy && isPlaceholder(tv))),
+      }));
     // only meaningful with real options — otherwise there's nothing to
     // distinguish a second variant by
     const creates = sourceRealOptions ? match.creates.map((sv) => variantBulkInput(sv, true, mfFor.get(sv), ctx)) : [];
@@ -1467,18 +1556,56 @@ async function setProductStatus(ctx, id, status) {
   }
 }
 
-// A copy this pairing started and never finished (the server stopped between
-// productCreate and its variants): still a draft with Shopify's $0.00
-// placeholder. Migrate finishes it instead of skipping it as "exists".
-async function isUnfinishedCopy(ctx, existing, p) {
-  if (existing.status !== "DRAFT" || p.status === "DRAFT" || !ctx.isCreatedItem) return false;
+// productCreate's own variant: no SKU and $0.00
+const isPlaceholder = (v) => !String(v?.sku ?? "").trim() && v?.price != null && Number(v.price) === 0;
+
+// Copies made before unfinished ones were noted: a draft of ours that is
+// nothing but the placeholder. Only used by a sync that keeps this store's
+// prices, to know that this $0.00 is no price of the merchant's.
+async function looksUnfinished(ctx, existing) {
+  if (existing.status !== "DRAFT" || !(await ctx.isCreatedItem?.(existing.id))) return false;
+  const vs = (await readTargetVariants(ctx, existing.id))?.variants?.edges || [];
+  return vs.length === 1 && isPlaceholder(vs[0].node);
+}
+
+// Why this product must not go live yet: a variant costs 0.00 here and not on
+// the source. null when it may.
+async function freeByMistake(ctx, targetId, p) {
+  let here;
   try {
-    if (!(await ctx.isCreatedItem(existing.id))) return false;
-    const vs = (await readTargetVariants(ctx, existing.id))?.variants?.edges || [];
-    return vs.length === 1 && !vs[0].node.sku && Number(vs[0].node.price) === 0;
-  } catch {
-    return false;
+    here = ((await readTargetVariants(ctx, targetId))?.variants?.edges || []).map((e) => e.node);
+  } catch (err) {
+    return `its prices couldn't be checked (${String(err.message).slice(0, 80)})`;
   }
+  const zero = here.filter((v) => v.price != null && Number(v.price) === 0);
+  if (!zero.length) return null;
+  const from = (p.variants?.edges || []).map((e) => e.node);
+  const pairs = hasRealOptions(p) || here.length > 1
+    ? matchVariants(from, here, variantSignature).updates
+    : [{ source: from[0], target: here[0] }];
+  const free = new Set(pairs.filter((x) => Number(x.source?.price) === 0).map((x) => x.target.id));
+  const bad = zero.filter((v) => !free.has(v.id));
+  if (!bad.length) return null;
+  const kept = ctx.priceRule?.keepTargetPrices ? "; your price rule keeps this store's prices, so set the price here" : "";
+  return `${bad.length} variant(s) cost 0.00 here but not on the source${kept}`;
+}
+
+// A copy an earlier run began and was stopped on (ProductLink.unfinished).
+// Migrate completes it: what is missing, never what the merchant may have
+// changed since. → what is still wrong, or null
+async function finishCopy(ctx, existing, p, status) {
+  const { problem } = await syncVariants(ctx, existing.id, p, "finish");
+  await addMissingMedia(ctx, existing.id, p);
+  await linkVariantMedia(ctx, existing.id, p);
+  if (problem) return problem;
+  await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
+  if (status === existing.status) return null;
+  if (!OFF_SALE.has(status)) {
+    const free = await freeByMistake(ctx, existing.id, p);
+    if (free) return free;
+  }
+  const refused = await setProductStatus(ctx, existing.id, status);
+  return refused ? `it couldn't be set to ${status} (${refused})` : null;
 }
 
 async function migrateProducts(ctx) {
@@ -1490,7 +1617,15 @@ async function migrateProducts(ctx) {
     onLog(`Read ${n} products from the source store…`),
   );
 
-  for await (const p of products) {
+  // products whose handle another copy here still has get a second try once the
+  // run has been through the others (a sync renames that copy)
+  const later = new Map();
+  const queue = (async function* () {
+    yield* products;
+    for (const [p] of later) yield p;
+  })();
+
+  for await (const p of queue) {
     if (ctx.stopOnQuota()) {
       limited = true;
       onLog("Quota reached — stopping product import.");
@@ -1498,7 +1633,7 @@ async function migrateProducts(ctx) {
     }
 
     try {
-      await readWholeProduct(ctx, p);
+      if (!later.has(p)) await readWholeProduct(ctx, p);
     } catch (err) {
       // Never copy half a product silently: say so and move on.
       counters.failed++;
@@ -1510,15 +1645,27 @@ async function migrateProducts(ctx) {
     // A failed lookup fails this product only — thrown, it ended the whole
     // products step and left every later product unprocessed and uncounted.
     let existing = null;
+    let unfinished = false;
     let productMf;
     try {
       const match = await findTargetProduct(ctx, p);
+      if (match.unsure && match.later && ctx.mode === "sync" && !later.has(p) && later.size < 100) {
+        later.set(p, true);
+        continue;
+      }
       if (match.unsure) {
         counters.failed++;
-        onLog(`✕ Not copied: ${p.title} — ${match.unsure}. Nothing was changed. If it is the same product, give both the same handle; if not, give them different SKUs.`);
+        const advice = match.later
+          ? "Give that product another handle here"
+          : "If it is the same product (renamed or translated), give it the same handle here or the same barcode on both stores; if not, give them different SKUs";
+        onLog(`✕ Not copied: ${p.title} — ${match.unsure}. Nothing was changed. ${advice}.`);
         continue;
       }
       existing = match.existing || null;
+      unfinished = !!existing && !!match.unfinished;
+      if (existing && !unfinished && ctx.mode === "sync" && ctx.priceRule?.keepTargetPrices) {
+        unfinished = await looksUnfinished(ctx, existing);
+      }
       productMf = await metafieldsInput(ctx, p, { excludeSeo: true });
     } catch (err) {
       counters.failed++;
@@ -1561,12 +1708,26 @@ async function migrateProducts(ctx) {
     // EXISTING item: sync mode updates it (overwrite), migrate mode skips it.
     if (existing) {
       if (ctx.mode !== "sync") {
-        if (ctx.dryRun || !(await isUnfinishedCopy(ctx, existing, p))) {
+        // no draft any more: the status is the very last thing this app sets,
+        // so either the copy was done or the merchant has decided about it
+        if (ctx.dryRun || !unfinished || existing.status !== "DRAFT") {
+          if (unfinished && !ctx.dryRun) await ctx.productLinks.save(p.id, existing.id, { unfinished: false });
           counters.skipped++;
           onLog(`↪︎ Skipped (exists): ${p.title}${ctx.dryRun ? pricePreview(ctx, p, true) : ""}`);
           continue;
         }
         onLog(`  … finishing ${p.title}, which an earlier run was stopped on`);
+        const wrong = await finishCopy(ctx, existing, p, product.status).catch((err) => String(err.message).slice(0, 120));
+        if (wrong) {
+          counters.failed++;
+          onLog(`✕ Not finished: ${p.title} — ${wrong}. It stays off sale; run this again to finish it.`);
+        } else {
+          await ctx.productLinks.save(p.id, existing.id, { unfinished: false });
+          counters.updated++;
+          onLog(`↻ Finished: ${p.title}`);
+        }
+        await sleep(200);
+        continue;
       }
       const input = productUpdateInput(product, existing.id);
       // Keep what this store has before overwriting it (paid plans): taken
@@ -1577,7 +1738,7 @@ async function migrateProducts(ctx) {
           p.title,
           input,
           (p.variants?.edges || []).map((e) => ({
-            ...priceFieldsFor(e.node, ctx.priceRule, { existing: true, decimals: ctx.priceDecimals }).fields,
+            ...priceFieldsFor(e.node, ctx.priceRule, { existing: !unfinished, decimals: ctx.priceDecimals }).fields,
             sku: e.node.sku,
             barcode: e.node.barcode,
             ...backupSellingFields(e.node),
@@ -1626,13 +1787,14 @@ async function migrateProducts(ctx) {
 
       // Variants are synced independently of the product update: a metafield or
       // core-field problem above must not silently skip them.
-      const variants = await syncVariants(ctx, existing.id, p);
+      const variants = await syncVariants(ctx, existing.id, p, unfinished ? "unfinished" : null);
       const variantsSent = variants.sent;
       let variantProblem = variants.problem;
       // media the source has and this product lacks, then variant images
       const mediaAdded = await addMissingMedia(ctx, existing.id, p);
       const imagesLinked = await linkVariantMedia(ctx, existing.id, p);
       if (goLive && !detailsFailed) {
+        variantProblem ||= await freeByMistake(ctx, existing.id, p);
         if (!variantProblem) {
           const notLive = await setProductStatus(ctx, existing.id, product.status);
           if (notLive) variantProblem = `it couldn't be set to ${product.status} (${notLive})`;
@@ -1640,6 +1802,9 @@ async function migrateProducts(ctx) {
         } else {
           onLog(`  ⚠ ${p.title} stays off sale until its variants are right`);
         }
+      }
+      if (unfinished && !detailsFailed && !variantProblem) {
+        await ctx.productLinks?.save(p.id, existing.id, { unfinished: false });
       }
       if (detailsFailed) {
         /* counted above */
@@ -1703,6 +1868,7 @@ async function migrateProducts(ctx) {
       createdId = newProduct.id;
       ctx.record(createdId);
       await ctx.saveCreated();
+      await ctx.productLinks?.save(p.id, createdId, { unfinished: true });
       const sourceVariants = (p.variants?.edges || []).map((e) => e.node);
 
       // which target media copies which source media (MediaLink), so a later
@@ -1779,7 +1945,7 @@ async function migrateProducts(ctx) {
         // sync run fixes its variants and gives it the source's status.
         counters.failed++;
         onLog(
-          `✕ Failed: ${p.title} — its variants couldn't be copied (${variantProblem}). Left as a draft; run a sync to finish it.`,
+          `✕ Failed: ${p.title} — its variants couldn't be copied (${variantProblem}). Left as a draft; run this again to finish it.`,
         );
         await sleep(200);
         continue;
@@ -1788,20 +1954,22 @@ async function migrateProducts(ctx) {
       // each variant gets its image, as on the source
       if (newProduct?.id) await linkVariantMedia(ctx, newProduct.id, p, mediaPairs);
 
+      // mirror the source: the same sales channels, nothing more. Before the
+      // status, so that a product on sale is always a finished one.
+      if (newProduct?.id) {
+        await mirrorChannels(ctx, p.id, newProduct.id, p.title, !!p.publishedAt);
+      }
+
       if (product.status !== "DRAFT") {
         const notLive = await setProductStatus(ctx, newProduct.id, product.status);
         if (notLive) {
           counters.failed++;
-          onLog(`✕ Failed: ${p.title} — copied, but it couldn't be set to ${product.status} (${notLive}). Left as a draft; run a sync to finish it.`);
+          onLog(`✕ Failed: ${p.title} — copied, but it couldn't be set to ${product.status} (${notLive}). Left as a draft; run this again to finish it.`);
           await sleep(200);
           continue;
         }
       }
-
-      // mirror the source: the same sales channels, nothing more
-      if (newProduct?.id) {
-        await mirrorChannels(ctx, p.id, newProduct.id, p.title, !!p.publishedAt);
-      }
+      await ctx.productLinks?.save(p.id, newProduct.id, { unfinished: false });
 
       counters.created++;
       consume(); // already recorded for Undo above
@@ -1825,6 +1993,7 @@ async function migrateProducts(ctx) {
           createdId = made.id;
           ctx.record(createdId);
           await ctx.saveCreated();
+          await ctx.productLinks?.save(p.id, createdId, { unfinished: true }).catch(() => {});
         }
       }
       if (createdId) onLog(`  ⚠ ${p.title} was left as an unfinished draft — run this again to finish it, or Undo to remove it`);
@@ -8525,6 +8694,10 @@ export async function runMigration({
   // per-pairing memory of which source media a sync added as which product
   // media here: { load(sourceIds) → Promise<Map>, save([{ sourceId, targetId }]) }
   mediaLinks = null,
+  // which product here is the copy of which source product (ProductLink):
+  // { get(sourceGid) → { targetGid, unfinished } | null, sourceOf(targetGid) →
+  //   sourceGid | null, save(sourceGid, targetGid, { unfinished }?) }
+  productLinks = null,
   // (type, withinMs) => Promise<[gid]>: items of that kind ("Order",
   // "DraftOrder") StoreSync created on this store lately (JobCreatedItem)
   recentCreatedItems = null,
@@ -8643,6 +8816,7 @@ export async function runMigration({
     pairingKey,
     isCreatedItem,
     mediaLinks,
+    productLinks,
     recentCreatedItems,
     options: options || {},
     priceRule: ruleIsActive(priceRule) ? priceRule : null,

@@ -25,7 +25,9 @@ export function productsWithSku(nodes, sku) {
 //   sourceCount    how many source products carry the SKU
 //   copiedByUs     (id) → true when this pairing created it here
 //   claimed        Map(id → title) already used by another product of this run
-// → { product } | { unsure: reason } | {} (nothing here: it can be created)
+// → { product } | { unsure: reason, renamed? } | {} (nothing here: it can be
+// created). renamed: the one candidate has another handle and title; only what
+// is inside both products (sameContents) can still show they are the same.
 export function decideSkuMatch({ title, sku, candidates, sourceCount = 1, copiedByUs = () => false, claimed = new Map() }) {
   if (!candidates.length) return {};
   const names = candidates.slice(0, 3).map((c) => `"${c.title || c.handle}"`).join(", ");
@@ -36,7 +38,27 @@ export function decideSkuMatch({ title, sku, candidates, sourceCount = 1, copied
   }
   if (claimed.has(c.id)) return { unsure: `${names} on this store was already matched to ${claimed.get(c.id)}` };
   if (copiedByUs(c.id) || (text(title) && text(c.title) === text(title))) return { product: c };
-  return { unsure: `SKU ${sku} is on ${names} on this store, which has another handle and title` };
+  return { unsure: `SKU ${sku} is on ${names} on this store, which has another handle and title`, renamed: c };
+}
+
+// Are a source product and a renamed or translated one here the same product?
+//   source, target   { vendor, productType, variants: [{ sku, barcode }] }
+//   onlyOne          the SKU is on one product in each whole store
+// Yes when both have the same SKUs, one to one, at least two of them; for a
+// single variant the SKU must be on one product in each store, and the barcode
+// (when both have one) or else the vendor or product type must agree.
+export function sameContents(source, target, onlyOne) {
+  const skus = (p) => p.variants.map((v) => String(v.sku ?? "").trim()).sort();
+  const a = skus(source);
+  const b = skus(target);
+  if (a.length !== b.length || a.some((s, i) => !s || s !== b[i])) return false;
+  if (new Set(a).size !== a.length) return false;
+  if (a.length >= 2) return true;
+  if (!onlyOne) return false;
+  const codeA = text(source.variants[0].barcode);
+  const codeB = text(target.variants[0].barcode);
+  if (codeA && codeB) return codeA === codeB;
+  return ["vendor", "productType"].some((k) => text(source[k]) && text(source[k]) === text(target[k]));
 }
 
 // Pair each source variant with the variant of this store it updates: by its

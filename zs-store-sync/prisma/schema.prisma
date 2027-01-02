@@ -63,6 +63,32 @@ model JobCreatedItem {
   @@index([shop, gid])
 }
 
+// Which product on this store is the copy of which source product, per store
+// pairing (lib/product-links.server.js). unfinished: a run is making the copy,
+// or was stopped while making it. Ids only; rows go on shop/redact.
+model ProductLink {
+  id         String   @id @default(cuid())
+  shop       String
+  sourceShop String
+  sourceGid  String
+  targetGid  String
+  unfinished Boolean  @default(false)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([shop, sourceShop, sourceGid])
+  @@index([shop, targetGid])
+  @@index([sourceShop])
+}
+
+// A shop/redact (GDPR) that couldn't be decided yet: Shopify gave no clear
+// answer whether the store has the app installed again. Asked again every hour
+// (lib/redact-shop.server.js); after a day the data is deleted.
+model PendingRedact {
+  shop           String   @id
+  firstUnclearAt DateTime @default(now())
+}
+
 // Which source product media a sync added as which product media on this
 // store (per store pairing), so a copy whose file name changed on upload
 // isn't added again on the next sync. Ids only; rows go on shop/redact.
@@ -396,6 +422,13 @@ model LiveInventorySync {
   maxUnitChange   Int       @default(1000)
   pausedAt        DateTime?
   pauseReason     String?
+  // the merchant said the changes queued up to now are right (one time)
+  approvedAt      DateTime?
+  // since when the source store can't be reached, and when that was mailed
+  sourceDownSince  DateTime?
+  sourceDownMailAt DateTime?
+  // when the merchant was mailed about SKUs that are used twice
+  sharedSkuMailAt  DateTime?
   lastRunAt       DateTime?
   lastSummary     String?
   // last 50 changes, newest first: [{at, label, from, to, location}]

@@ -85,15 +85,30 @@ export const sourceStore = (list, over = {}) =>
       ),
     }),
     ByHandle: ({ handle }) => ({ productByHandle: list.find((p) => p.handle === handle) || null }),
+    ProductById: ({ id }) => ({ product: list.find((p) => p.id === id) || null }),
     ...over,
   });
+
+// The app's notes of which product is whose copy (ProductLink), in memory.
+export function productLinks(rows = []) {
+  return {
+    rows,
+    get: async (sourceGid) => rows.find((r) => r.sourceGid === sourceGid) || null,
+    sourceOf: async (targetGid) => rows.findLast((r) => r.targetGid === targetGid)?.sourceGid || null,
+    save: async (sourceGid, targetGid, o = {}) => {
+      const r = rows.find((x) => x.sourceGid === sourceGid);
+      if (r) Object.assign(r, { targetGid, ...o });
+      else rows.push({ sourceGid, targetGid, unfinished: false, ...o });
+    },
+  };
+}
 
 // A small target store that really keeps what it is told. products:
 // [{ id, handle, title, status, options?, vs: [{ id, sku, price, title, selectedOptions }] }]
 export function targetStore(products, over = {}) {
   let n = 900;
   const byId = (id) => products.find((p) => p.id === id);
-  const brief = (p) => p && { id: p.id, handle: p.handle, title: p.title, status: p.status };
+  const brief = (p) => p && { id: p.id, handle: p.handle, title: p.title, status: p.status, variants: conn(p.vs) };
   const c = client({
     BySku: ({ q }) => ({
       productVariants: conn(
@@ -101,11 +116,12 @@ export function targetStore(products, over = {}) {
       ),
     }),
     ByHandle: ({ handle }) => ({ productByHandle: brief(products.find((p) => p.handle === handle)) || null }),
+    ProductById: ({ id }) => ({ product: brief(byId(id)) || null }),
     TargetVariants: ({ id }) => {
       const p = byId(id);
       return {
         product: p && {
-          id,
+          id, vendor: p.vendor, productType: p.productType,
           hasOnlyDefaultVariant: p.vs.length === 1 && !p.options,
           options: p.options || [{ name: "Title", values: ["Default Title"] }],
           variants: conn(p.vs),
@@ -113,6 +129,9 @@ export function targetStore(products, over = {}) {
       };
     },
     CreateProduct: ({ product: p }) => {
+      if (products.some((x) => x.handle === p.handle)) {
+        return { productCreate: { userErrors: [{ field: ["handle"], message: `Handle '${p.handle}' already in use.` }] } };
+      }
       const x = {
         id: `gid://shopify/Product/${++n}`, handle: p.handle, title: p.title, status: p.status,
         vs: [{ id: `V${n}`, price: "0.00", sku: "", title: "Default Title", selectedOptions: [] }],

@@ -1,7 +1,7 @@
 // M5: a product is never left on sale half made.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { product, variant, sourceStore, targetStore, runEngine } from "./helpers/engine-harness.mjs";
+import { product, productLinks, variant, sourceStore, targetStore, runEngine } from "./helpers/engine-harness.mjs";
 
 const mug = product({ id: "S1", handle: "red-mug", title: "Red Mug", variants: [variant({ sku: "MUG", price: "10.00" })] });
 const source = () => sourceStore([mug]);
@@ -28,14 +28,15 @@ test("a product goes live only after its variants are in", async () => {
 test("the process dies after productCreate: a recorded draft, which the next Migrate finishes", async () => {
   const t = targetStore([], { VariantsBulkUpdate: () => new Promise(() => {}) });
   const made = [];
+  const links = productLinks();
   let saved = 0;
-  void runEngine({ source: source(), target: t, mode: "migrate", onCreated: (g) => made.push(g), saveCreated: async () => saved++ });
+  void runEngine({ source: source(), target: t, mode: "migrate", productLinks: links, onCreated: (g) => made.push(g), saveCreated: async () => saved++ });
   await ticks();
   assert.equal(t.products[0].status, "DRAFT");
   assert.deepEqual(made, [t.products[0].id]);
   assert.equal(saved, 1);
   const again = targetStore(t.products);
-  const r = await runEngine({ source: source(), target: again, mode: "migrate", isCreatedItem: async (g) => made.includes(g) });
+  const r = await runEngine({ source: source(), target: again, mode: "migrate", productLinks: links, isCreatedItem: async (g) => made.includes(g) });
   assert.deepEqual(again.show(), ["red-mug|Red Mug|MUG=10.00"]);
   assert.equal(again.products[0].status, "ACTIVE");
   assert.equal(r.updated, 1);

@@ -19,6 +19,7 @@ import { productSearchQuery } from "./lib/product-filter";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { logChunksToWrite, mergeLogTail, LOG_TRIMMED } from "./lib/log-chunks.js";
 import { createdStamp, isCreatedForPairing } from "./lib/undo-gids.js";
+import { productLinks } from "./lib/product-links.server.js";
 import { instantSyncRequeueRows, REQUEUE_WINDOW_MS } from "./lib/instant-sync-requeue.js";
 
 // A "running" job whose row hasn't been touched in this long is considered
@@ -514,6 +515,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
             take: 2500,
           })
         ).map((r) => r.gid.split("?")[0]),
+      productLinks: productLinks(db, { shop, sourceShop }),
       mediaLinks: {
         load: async (sourceIds) => {
           const rows = await db.mediaLink.findMany({
