@@ -6,7 +6,8 @@ import db from "../db.server";
 import { unauthenticated } from "../shopify.server";
 import { Q_CURRENT_INSTALLATION, isStillInstalled } from "./uninstall-guard.js";
 
-// → "installed" | "gone" (no session left, or Shopify refuses its token)
+// → "installed" | "gone" (no session left, or Shopify refuses its token or its
+//   refresh token)
 //   | "unknown" (there is a session, but Shopify gave no clear answer)
 export async function installState(shop) {
   let timer;
@@ -24,7 +25,11 @@ export async function installState(shop) {
     return await Promise.race([check, timeout]);
   } catch (err) {
     const code = Number(err?.response?.code ?? err?.response?.status ?? err?.status ?? 0);
-    return [401, 403, 404].includes(code) ? "gone" : "unknown";
+    // The library throws a refused refresh as InvalidJwtError or a 400. Other
+    // refusals and a store that didn't answer both become its bare 500: that
+    // stays unknown (see redact-shop.server.js).
+    if (err?.name === "InvalidJwtError" || err?.constructor?.name === "InvalidJwtError") return "gone";
+    return [400, 401, 403, 404].includes(code) ? "gone" : "unknown";
   } finally {
     clearTimeout(timer);
   }

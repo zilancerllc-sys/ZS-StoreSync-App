@@ -26,6 +26,7 @@ import { runDueLifecycleEmails } from "./lifecycle.server";
 import { runDueInstantSyncs } from "./instant-sync.server";
 import { runDueLiveInventory } from "./live-inventory.server";
 import { purgeAllOldBackups } from "./backup.server";
+import { runPendingRedacts } from "./lib/redact-shop.server.js";
 import { runDueBackups, resumeRestores } from "./store-backup.server";
 
 const BUSY_RETRY_MS = 15 * 60 * 1000;
@@ -244,6 +245,7 @@ export function startScheduleTicker() {
     // Mark runs whose machine died as failed (requeue / email) for every shop.
     failAllStaleJobs().catch((err) => console.error("[jobs] stale sweep failed:", err));
     purgeAllOldBackups().catch((err) => console.error("[backups] purge failed:", err));
+    runPendingRedacts().catch((err) => console.error("[shop/redact] retry failed:", err));
     runDueBackups().then(
       (r) => {
         if (r.length) console.log("[store-backup]", JSON.stringify(r));
