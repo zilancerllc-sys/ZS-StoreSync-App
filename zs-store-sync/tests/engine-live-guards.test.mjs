@@ -18,7 +18,7 @@ function setup(S, T, { maxZero = 20, similar = () => [] } = {}) {
   const count = (k, f) => (a) => { w.calls[k] = (w.calls[k] || 0) + 1; return f(a); };
   const find = (list, store) => ({ q, cursor }, query) => {
     const size = Number(/productVariants\(first: (\d+)/.exec(query)[1]);
-    const all = [...similar(q, store), ...list.filter((v) => q.includes(`"${v.sku}"`)).map((v) => ({ id: `${store}v${v.n}`, sku: v.sku, title: "x", selectedOptions: [{ name: "Title", value: "Default Title" }], product: { handle: v.handle, status: v.status } }))];
+    const all = [...similar(q, store), ...list.filter((v) => q.includes(`"${v.sku}"`)).map((v) => ({ id: `${store}v${v.n}`, sku: v.sku, title: "x", selectedOptions: [{ name: "Title", value: "Default Title" }], product: { handle: v.handle, status: v.status }, ...(store === "t" ? stockOf([`tv${v.n}`]).nodes[0] : {}) }))];
     const a = Number(cursor || 0);
     w.calls[store + "Find"] = (w.calls[store + "Find"] || 0) + 1;
     return { productVariants: { nodes: all.slice(a, a + size), pageInfo: { hasNextPage: a + size < all.length, endCursor: String(a + size) } } };
