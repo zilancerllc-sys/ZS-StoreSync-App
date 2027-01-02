@@ -17,10 +17,15 @@ export function isThrottledClientError(err) {
 //   "transient"  HTTP 5xx, timeouts, dropped connections — retry with backoff
 //   "fatal"      anything else (bad query, access denied, 4xx) — surface it
 export function classifyGqlError(err) {
-  if (isThrottledClientError(err)) return "throttled";
+  if (isThrottledClientError(err) || /^GraphQL throttled/.test(String(err?.message || ""))) return "throttled";
   const code = Number(err?.response?.code ?? err?.response?.status ?? err?.status ?? 0);
   // A 200 that carried GraphQL errors is a real answer, never a network blip.
-  if (code >= 200 && code < 300) return "fatal";
+  // The exception: Shopify saying that it broke, which passes by itself.
+  if (code >= 200 && code < 300) {
+    const list = err?.body?.errors?.graphQLErrors || err?.body?.errors;
+    const broke = Array.isArray(list) && list.some((e) => /^(INTERNAL_SERVER_ERROR|TIMEOUT)$/.test(e?.extensions?.code || ""));
+    return broke ? "transient" : "fatal";
+  }
   if (code === 401) return "auth";
   if (code === 429) return "throttled";
   if (code >= 500 && code <= 599) return "transient";

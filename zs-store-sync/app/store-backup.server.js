@@ -19,6 +19,7 @@ import { Readable } from "node:stream";
 import db from "./db.server";
 import { unauthenticated } from "./shopify.server";
 import { gql, sleep } from "./migrator.server";
+import { classifyGqlError } from "./lib/gql-errors.js";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { backupStore } from "./lib/backup-store.server.js";
 import { forEachGrouped } from "./lib/bulk-jsonl-join.js";
@@ -60,7 +61,8 @@ import {
   changedFields,
   productSetInput,
   matchLiveVariants,
-  RESTORE_FALLBACKS,
+  leaveOut,
+  withoutFields,
   fallbackNote,
   shouldAlert,
   purgeAfterFor,
@@ -342,6 +344,101 @@ async function failStaleRuns(shop) {
   });
 }
 const IMAGE_MAX_BYTES = 25 * 1024 * 1024;
+// an image server that stops answering must not hold up a backup or a restore
+const IMAGE_TIMEOUT_MS = 90 * 1000;
+
+// Copies product images to storage, each file once. bySrc / bySha: what is
+// there already (source key / content hash → storage key). → (src) => key
+function imageCopier(shop, store, { bySrc, bySha, onStored = () => {} }) {
+  return async (src) => {
+    const sk = srcKeyOf(src);
+    if (bySrc.has(sk)) return bySrc.get(sk);
+    const res = await fetch(src.startsWith("http") ? src : `https:${src}`, { signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS) });
+    if (!res.ok) throw new Error(`image ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > IMAGE_MAX_BYTES) throw new Error("image over 25 MB");
+    const sha = createHash("sha256").update(buf).digest("hex");
+    let key = bySha.get(sha);
+    if (!key) {
+      key = imageKey(shop, sha, cleanFileName(fileNameOf(src)));
+      await store.put(key, buf, res.headers.get("content-type") || "application/octet-stream");
+      bySha.set(sha, key);
+      onStored(buf.length);
+    }
+    try {
+      await db.backupImage.upsert({
+        where: { shop_srcKey: { shop, srcKey: sk } },
+        update: {},
+        create: { shop, srcKey: sk, sha256: sha, r2Key: key, bytes: buf.length },
+      });
+    } catch (err) {
+      // Two products sharing this image copied it at the same time (4 run in
+      // parallel) and the other one's row won the insert race: Prisma's upsert
+      // isn't atomic. Same bytes, same row — fine, keep going.
+      if (err?.code !== "P2002") throw err;
+    }
+    bySrc.set(sk, key);
+    return key;
+  };
+}
+
+// Keeps what a product has right now as a version of its own, before a restore
+// overwrites it: "restore" can then be undone like any other change. Throws
+// when it can't be saved. An image that can't be copied doesn't stop it (its
+// link is kept, like in a normal backup). → a note, or ""
+async function keepLiveVersion(shop, snap) {
+  const gid = snap.id;
+  const hash = snapshotHash(snap);
+  const latest = await db.productVersion.findFirst({
+    where: { shop, productGid: gid },
+    orderBy: { capturedAt: "desc" },
+    select: { hash: true },
+  });
+  if (latest?.hash === hash) return "";
+  const store = backupStore();
+  const srcs = snap.media.filter((m) => m.type === "IMAGE" && m.src);
+  let missed = 0;
+  if (srcs.length) {
+    const rows = await db.backupImage.findMany({
+      where: { shop, srcKey: { in: srcs.map((m) => srcKeyOf(m.src)) } },
+      select: { srcKey: true, r2Key: true },
+    });
+    const copy = imageCopier(shop, store, { bySrc: new Map(rows.map((r) => [r.srcKey, r.r2Key])), bySha: new Map() });
+    for (const m of srcs) {
+      try {
+        m.key = await copy(m.src);
+      } catch {
+        missed++;
+      }
+    }
+  }
+  const body = packJson(snap);
+  const key = versionKey(shop, gid, hash);
+  await store.put(key, body, "application/gzip");
+  const now = new Date();
+  await db.productVersion.create({ data: { shop, productGid: gid, hash, r2Key: key, bytes: body.length, capturedAt: now } });
+  const fields = { latestHash: hash, lastChangedAt: now };
+  const known = await db.backupProduct.updateMany({
+    where: { shop, productGid: gid },
+    data: { ...fields, versionCount: { increment: 1 } },
+  });
+  if (!known.count) {
+    await db.backupProduct.create({
+      data: {
+        shop,
+        productGid: gid,
+        handle: snap.handle,
+        title: snap.title.slice(0, 255),
+        skus: skusOf(snap) || null,
+        status: snap.status,
+        lastSeenAt: now,
+        imageCount: srcs.length,
+        ...fields,
+      },
+    });
+  }
+  return missed ? `${missed} image(s) it had before couldn't be copied` : "";
+}
 
 async function pool(limit) {
   const running = new Set();
@@ -422,37 +519,14 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     await beat();
 
     // 2) products
-    const copyImage = async (src) => {
-      const sk = srcKeyOf(src);
-      if (bySrc.has(sk)) return bySrc.get(sk);
-      const res = await fetch(src.startsWith("http") ? src : `https:${src}`);
-      if (!res.ok) throw new Error(`image ${res.status}`);
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > IMAGE_MAX_BYTES) throw new Error("image over 25 MB");
-      const sha = createHash("sha256").update(buf).digest("hex");
-      let key = bySha.get(sha);
-      if (!key) {
-        key = imageKey(shop, sha, cleanFileName(fileNameOf(src)));
-        await store.put(key, buf, res.headers.get("content-type") || "application/octet-stream");
-        bySha.set(sha, key);
+    const copyImage = imageCopier(shop, store, {
+      bySrc,
+      bySha,
+      onStored: (bytes) => {
         stats.imagesStored++;
-        stats.bytesStored += buf.length;
-      }
-      try {
-        await db.backupImage.upsert({
-          where: { shop_srcKey: { shop, srcKey: sk } },
-          update: {},
-          create: { shop, srcKey: sk, sha256: sha, r2Key: key, bytes: buf.length },
-        });
-      } catch (err) {
-        // Two products sharing this image copied it at the same time (4 run in
-        // parallel) and the other one's row won the insert race: Prisma's upsert
-        // isn't atomic. Same bytes, same row — fine, keep going.
-        if (err?.code !== "P2002") throw err;
-      }
-      bySrc.set(sk, key);
-      return key;
-    };
+        stats.bytesStored += bytes;
+      },
+    });
 
     const seen = new Set();
     const unchanged = [];
@@ -579,7 +653,8 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       problems.push(`stock levels not saved (${short(err)})`);
     }
 
-    const status = stats.failed ? "partial" : "ok";
+    // nothing at all could be saved: not a good backup
+    const status = !stats.failed ? "ok" : stats.failed === kept ? "failed" : "partial";
     const summary =
       `${stats.productsSeen} products checked, ${stats.newVersions} new version(s), ${stats.imagesStored} new image(s)` +
       (stats.deletedFound ? `, ${stats.deletedFound} deleted since last backup` : "") +
@@ -604,7 +679,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       where: { shop },
       data: {
         lastRunAt: startedAt,
-        lastOkAt: new Date(),
+        ...(status === "failed" ? {} : { lastOkAt: new Date(), lastFailAlertAt: null }),
         lastStatus: status,
         lastSummary: summary,
         lastError: problems[0] || null,
@@ -746,7 +821,7 @@ async function sendPurgeWarning(shop, to, when) {
   if (!to) return;
   const date = when.toISOString().slice(0, 10);
   const html = `<p>Your store is no longer on a paid ${APP_NAME} plan, so product backups have stopped.</p>
-    <p>Your saved backups will be <b>deleted on ${date}</b>. Choose any paid plan before then to keep them, or restore what you need now.</p>
+    <p>Your saved backups will be <b>deleted on ${date}</b>. Choose any paid plan before then to keep them.</p>
     <p><a href="${esc(appUrl(shop))}">Open Backups</a></p>`;
   await sendEmail({ type: "alert", shop, to, subject: `Your product backups will be deleted on ${date}`, html, text: html.replace(/<[^>]+>/g, "") });
 }
@@ -821,11 +896,52 @@ export async function reconcilePlans(now = new Date()) {
   return out;
 }
 
+// A store whose scheduled backups keep failing would only notice when it needs
+// one. Mailed once no backup has worked for ALERT_AFTER (a daily backup that
+// failed twice), and every three days while that lasts.
+const FAIL_ALERT_AFTER_MS = 40 * 3600 * 1000;
+const FAIL_ALERT_EVERY_MS = 72 * 3600 * 1000;
+export async function alertFailingBackups(now = new Date()) {
+  const silentSince = new Date(now.getTime() - FAIL_ALERT_AFTER_MS);
+  const quiet = { OR: [{ lastFailAlertAt: null }, { lastFailAlertAt: { lt: new Date(now.getTime() - FAIL_ALERT_EVERY_MS) } }] };
+  const rows = await db.storeBackup.findMany({
+    where: {
+      enabled: true, purgeAfter: null, lastStatus: "failed",
+      AND: [quiet, { OR: [{ lastOkAt: { lte: silentSince } }, { lastOkAt: null, createdAt: { lte: silentSince } }] }],
+    },
+    orderBy: { shop: "asc" },
+    take: 50,
+  });
+  const out = [];
+  for (const row of rows) {
+    const plan = backupPlan(await planOf(row.shop));
+    const contact = row.alertEmail ? null : await db.merchantContact.findUnique({ where: { shop: row.shop } });
+    const to = row.alertEmail || (contact?.uninstalledAt ? null : contact?.email);
+    // Claimed first: both machines run this, one sends. One nobody can be told
+    // about is claimed too: looked at again in three days, it doesn't keep the
+    // stores after it out of this batch.
+    const claimed = await db.storeBackup.updateMany({ where: { shop: row.shop, ...quiet }, data: { lastFailAlertAt: now } });
+    if (claimed.count !== 1 || !to || !plan) continue;
+    const last = row.lastOkAt ? `The last one that worked is from ${new Date(row.lastOkAt).toISOString().slice(0, 10)}.` : "None has worked yet.";
+    const html = `<p>The automatic product backup of <b>${esc(row.shop)}</b> has not been working. ${last}</p>
+    <p>Reason: ${esc(row.lastError || "no further detail was recorded")}</p>
+    <p>Older backups are safe and it keeps trying. To try now, open Backups and press Back up now; if it fails again, reply to this email and we will look into it.</p>
+    <p><a href="${esc(appUrl(row.shop))}">Open Backups</a></p>`;
+    await sendEmail({
+      type: "alert", shop: row.shop, to, replyTo: "contact@zilancer.com",
+      subject: `Product backups are not working for ${row.shop}`, html, text: html.replace(/<[^>]+>/g, ""),
+    });
+    out.push(`${row.shop}: backups failing, owner told`);
+  }
+  return out;
+}
+
 // ─── Scheduler ───────────────────────────────────────────────────────────────
 const g = global;
 export async function runDueBackups(now = new Date()) {
   if (!backupStore()) return [];
   const notes = await reconcilePlans(now).catch((err) => [`plans: ${short(err)}`]);
+  notes.push(...(await alertFailingBackups(now).catch((err) => [`failure alerts: ${short(err)}`])));
   // a restore whose machine stopped is taken over here
   await resumeRestores().catch((err) => notes.push(`resume: ${short(err)}`));
   if (g.zsBackupBusy) return notes;
@@ -1041,7 +1157,11 @@ async function restoreOne(admin, shop, item, ctx) {
   if (!bp) return { status: "failed", error: "not in the backup" };
   const version = item.versionId
     ? await db.productVersion.findFirst({ where: { id: item.versionId, shop, productGid: item.productGid } })
-    : await db.productVersion.findFirst({ where: { shop, productGid: item.productGid }, orderBy: { capturedAt: "desc" } });
+    : // the newest from before this restore: the one below saves the live state
+      await db.productVersion.findFirst({
+        where: { shop, productGid: item.productGid, ...(ctx.startedAt ? { capturedAt: { lte: ctx.startedAt } } : {}) },
+        orderBy: { capturedAt: "desc" },
+      });
   if (!version) return { status: "failed", error: "no saved version" };
   const buf = await store.get(version.r2Key);
   if (!buf) return { status: "failed", error: "saved copy is missing from storage" };
@@ -1058,6 +1178,7 @@ async function restoreOne(admin, shop, item, ctx) {
   // only, so that product's variants are replaced, not taken over.
   const idsOf = (x, inPlace = false) =>
     x ? { variantIds: x.variantIds, mediaIds: x.mediaIds, ...(inPlace ? { variants: x.variants } : {}) } : null;
+  let overwritten = live;
   if (live) {
     existing = idsOf(live, true);
     targetId = item.productGid;
@@ -1068,8 +1189,17 @@ async function restoreOne(admin, shop, item, ctx) {
       if (ctx.onHandleTaken !== "overwrite") {
         return { status: "skipped", error: `another product already uses the handle "${snap.handle}"` };
       }
-      existing = idsOf(await liveSnapshot(admin, other));
+      overwritten = await liveSnapshot(admin, other);
+      existing = idsOf(overwritten);
       targetId = other;
+    }
+  }
+  let keptNote = "";
+  if (overwritten) {
+    try {
+      keptNote = await keepLiveVersion(shop, overwritten.snap);
+    } catch (err) {
+      return { status: "failed", error: `what the product has now couldn't be saved first (${short(err)}). Nothing was changed; try again` };
     }
   }
 
@@ -1104,8 +1234,10 @@ async function restoreOne(admin, shop, item, ctx) {
   const stock = ctx.restoreStock && needsStock ? await ctx.stockFor(bp, item.productGid, snap) : null;
 
   let lastErr = "";
-  for (const skip of RESTORE_FALLBACKS) {
-    const { input, notes, stock: stockCount } = productSetInput(snap, {
+  let skip = {};
+  let hiccups = 0;
+  for (let round = 0; round < 12; round++) {
+    const { input: full, notes, stock: stockCount } = productSetInput(snap, {
       imageUrl: (m) => urls.get(m.id) || null,
       existing,
       collections: ctx.collections,
@@ -1113,12 +1245,12 @@ async function restoreOne(admin, shop, item, ctx) {
       stock,
       skip,
     });
+    const input = withoutFields(full, skip);
+    let refused = null;
     let d;
     try {
       d = await gql(admin, M_PRODUCT_SET, { input, identifier: targetId ? { id: targetId } : null });
     } catch (err) {
-      // Shopify can refuse a big product with an error (cost, throttling,
-      // timeout) instead of userErrors: try the next, smaller fallback.
       lastErr = short(err);
       // The failed call may still have run. When it was creating the product,
       // look for it by handle (nothing had it before) and update that one
@@ -1139,14 +1271,30 @@ async function restoreOne(admin, shop, item, ctx) {
       } catch (checkErr) {
         return { status: "failed", error: `${lastErr} (then: ${short(checkErr)})` };
       }
-      continue;
+      // No answer, or Shopify busy: says nothing about what was sent, so the
+      // same is sent again. An error about the request itself (a product too
+      // big for one call, say) is a refusal: less is sent.
+      if (classifyGqlError(err) !== "fatal") {
+        if (++hiccups >= 3) break;
+        await sleep(3000 * hiccups);
+        continue;
+      }
+      if (/access denied|access scope/i.test(lastErr)) break;
+      refused = [{ message: lastErr }];
     }
-    const ue = d?.productSet?.userErrors || [];
+    const ue = refused || d?.productSet?.userErrors || [];
     const newId = d?.productSet?.product?.id;
     if (!ue.length && newId) {
       const pubs = (snap.publications || []).filter((p) => ctx.publications.has(p));
+      let pubNote = "";
       if (pubs.length) {
-        await gql(admin, M_PUBLISH, { id: newId, input: pubs.map((publicationId) => ({ publicationId })) }).catch(() => {});
+        try {
+          const pd = await gql(admin, M_PUBLISH, { id: newId, input: pubs.map((publicationId) => ({ publicationId })) });
+          pubNote = errs(pd?.publishablePublish?.userErrors);
+        } catch (err) {
+          pubNote = short(err);
+        }
+        if (pubNote) pubNote = `its sales channels were not all set (${pubNote})`;
       }
       if (newId !== item.productGid) {
         // Keep the history on the product as it now exists. When another
@@ -1175,10 +1323,13 @@ async function restoreOne(admin, shop, item, ctx) {
       }
       const stockNote =
         ctx.restoreStock && stockCount.wanted && !stockCount.found ? "no stock levels saved for this product, stock left at 0" : "";
-      const note = [fallbackNote(skip), ...notes, stockNote].filter(Boolean).join("; ");
-      return { status: "restored", note, newId, title: snap.title };
+      const lost = [fallbackNote(skip), pubNote].filter(Boolean);
+      const note = [...lost, ...notes, stockNote, keptNote].filter(Boolean).join("; ");
+      return { status: "restored", note, newId, title: snap.title, partial: lost.length > 0 };
     }
     lastErr = errs(ue) || "Shopify returned no product";
+    skip = ue.length ? leaveOut(input, ue, skip) : null;
+    if (!skip) break;
   }
   return { status: "failed", error: lastErr };
 }
@@ -1187,6 +1338,7 @@ async function restoreOne(admin, shop, item, ctx) {
 // machine takes it over only once that is RESTORE_STALE_MS old, so a restart or
 // deploy never runs the same restore twice (which would create duplicates).
 const RESTORE_STALE_MS = 10 * 60 * 1000;
+const RESTORE_HEARTBEAT_MS = 60 * 1000;
 async function claimRestore(id) {
   const r = await db.backupRestore.updateMany({
     where: {
@@ -1201,6 +1353,20 @@ async function claimRestore(id) {
 
 export async function runRestore(id, { claimed = false } = {}) {
   if (!claimed && !(await claimRestore(id))) return;
+  // one product can take longer than RESTORE_STALE_MS: everything it has now is
+  // saved first, images included
+  const beat = setInterval(() => {
+    db.backupRestore.updateMany({ where: { id, status: "running" }, data: { heartbeatAt: new Date() } }).catch(() => {});
+  }, RESTORE_HEARTBEAT_MS);
+  beat.unref?.();
+  try {
+    await runClaimedRestore(id);
+  } finally {
+    clearInterval(beat);
+  }
+}
+
+async function runClaimedRestore(id) {
   const job = await db.backupRestore.findUnique({ where: { id } });
   if (!job || job.status !== "running") return;
   const shop = job.shop;
@@ -1239,6 +1405,8 @@ export async function runRestore(id, { claimed = false } = {}) {
     return;
   }
   const counts = { done: job.done, restored: job.restored, failed: job.failed, skipped: job.skipped };
+  // something of a product was left out; kept in the log for a takeover
+  let incomplete = log.some((l) => l.part);
   for (let i = job.done; i < items.length; i++) {
     // before every item: Stop takes effect at once (and right after a takeover)
     const fresh = await db.backupRestore.findUnique({ where: { id }, select: { cancelRequested: true } });
@@ -1261,13 +1429,14 @@ export async function runRestore(id, { claimed = false } = {}) {
       where: { shop, productGid: { in: [items[i].productGid, r.newId].filter(Boolean) } },
       select: { title: true },
     });
-    log.push({ t: r.title || bp?.title || items[i].productGid, s: r.status, m: r.error || r.note || "" });
+    if (r.partial) incomplete = true;
+    log.push({ t: r.title || bp?.title || items[i].productGid, s: r.status, m: r.error || r.note || "", ...(r.partial ? { part: true } : {}) });
     // After every item: a machine that takes the restore over starts at
     // `done`, so anything finished but not saved would run twice (a product
     // created twice, or failing as "not in the backup" once it moved).
     await db.backupRestore.update({ where: { id }, data: { ...counts, logJson: JSON.stringify(log.slice(-500)) } });
   }
-  const status = counts.failed ? (counts.restored ? "partial" : "failed") : "completed";
+  const status = counts.failed && !counts.restored ? "failed" : counts.failed || incomplete ? "partial" : "completed";
   await finish(status, counts);
 }
 
@@ -1279,6 +1448,7 @@ async function restoreContext(admin, shop, job) {
   const sheetCache = new Map();
   return {
     onHandleTaken: job.onHandleTaken,
+    startedAt: job.createdAt,
     restoreStock: job.restoreStock,
     collections: await pagedIds(admin, Q_CUSTOM_COLLECTIONS, "collections"),
     locations: await pagedIds(admin, Q_LOCATIONS, "locations"),

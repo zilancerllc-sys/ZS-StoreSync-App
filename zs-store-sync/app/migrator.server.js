@@ -24,7 +24,7 @@ import {
 } from "./lib/collection-sources";
 import { completeProduct, mediaInputs, chunk, MAX_VARIANTS } from "./lib/product-paging.js";
 import { variantSellingFields } from "./lib/variant-selling.js";
-import { exactSkuHit } from "./lib/sku-match.js";
+import { sameSku } from "./lib/sku-match.js";
 import { pageRest, loadOnce } from "./lib/paging.js";
 import { classifyGqlError, TRANSIENT_RETRIES, transientDelayMs, isMutation, isSafeToResendMutation } from "./lib/gql-errors.js";
 import { orderCreateInput, orderFallbackInput, draftOrderInput, refundedQuantities, needsRefundRead } from "./lib/order-input.js";
@@ -57,6 +57,7 @@ import {
   subscriptionRetryInputs,
   segmentFate,
 } from "./lib/discount-context.js";
+import { productsWithSku, decideSkuMatch, sameContents, matchVariants } from "./lib/product-match.js";
 import { segmentStillUsed } from "./undo.server.js";
 import { giftCardNote, giftCardMarks } from "./lib/gift-card-note.js";
 import { pickUploadSource, mediaName, mediaToAdd, variantMediaLinks, pairAddedMedia } from "./lib/media-plan.js";
@@ -313,12 +314,23 @@ async function metafieldsSetDroppingBad(ctx, mutation, list, shape = (m) => m) {
 }
 
 // ── Generic paginated fetch over a connection ────────────────────────────────
-export { gql, sleep, fetchAll, errText, qv, metafieldsInput, mapGid, findOnTarget, isReservedNamespace };
+export { gql, sleep, fetchAll, errText, qv, metafieldsInput, mapGid, findOnTarget, isReservedNamespace, targetCustomerIdByEmail, variantSignature };
+
+// Thrown between two pages when the merchant pressed Stop; not a failure.
+class RunStopped extends Error {
+  constructor() {
+    super("stopped");
+    this.stopped = true;
+  }
+}
 
 async function fetchAll(admin, query, rootKey, variables = {}, onPage) {
   let cursor = null;
   const all = [];
   do {
+    // admin.shouldStop: only the run's source store has it. A list that
+    // belongs to one item (read by id) is finished, so the item is too.
+    if (cursor && admin.shouldStop?.() && variables.id == null) throw new RunStopped();
     const data = await gql(admin, query, { ...variables, cursor });
     const conn = data?.[rootKey];
     const edges = conn?.edges ?? [];
@@ -491,25 +503,66 @@ async function targetPublishedIds(ctx, targetId) {
 // store won't tell us its channels, fall back to the Online Store rule.
 // → how many channel changes were sent (the fallback's publish isn't counted:
 // it changes nothing when the item is already on the Online Store)
-async function mirrorChannels(ctx, sourceId, targetId, label, publishedFallback) {
-  let names = null;
+// What mirrorChannels will change on an item already here, for the backup taken
+// before it: { published: [ids], unpublished: [ids] }, or null for nothing.
+// What was read is kept for mirrorChannels, so it isn't read twice and only
+// what is in the backup is changed.
+async function plannedChannelChanges(ctx, sourceId, targetId, publishedFallback) {
+  const read = (ctx._channelsRead = { targetId, names: null, on: null });
   try {
-    const d = await gql(ctx.source, Q_SOURCE_CHANNELS, { id: sourceId });
-    const nodes = d?.node?.resourcePublications?.nodes;
-    if (Array.isArray(nodes)) names = nodes.map((n) => n.publication?.name).filter(Boolean);
+    const nodes = (await gql(ctx.source, Q_SOURCE_CHANNELS, { id: sourceId }))?.node?.resourcePublications?.nodes;
+    if (Array.isArray(nodes)) read.names = nodes.map((n) => n.publication?.name).filter(Boolean);
   } catch {
     /* source can't read publications */
   }
+  const pubs = read.names ? await targetPublications(ctx) : null;
+  if (!pubs?.length) {
+    // mirrorChannels then only puts it on the Online Store
+    const shop = publishedFallback ? await getOnlineStorePublicationId(ctx) : null;
+    if (!shop) return null;
+    read.on = await targetPublishedIds(ctx, targetId);
+    return read.on && !read.on.has(shop) ? { published: [shop], unpublished: [] } : null;
+  }
+  read.on = await targetPublishedIds(ctx, targetId);
+  if (!read.on) return null;
+  const plan = channelPlan(read.names, pubs);
+  const published = plan.publish.filter((id) => !read.on.has(id));
+  const unpublished = plan.unpublish.filter((id) => read.on.has(id));
+  return published.length || unpublished.length ? { published, unpublished } : null;
+}
+
+async function mirrorChannels(ctx, sourceId, targetId, label, publishedFallback) {
+  const read = ctx._channelsRead?.targetId === targetId ? ctx._channelsRead : null;
+  let names = read?.names || null;
+  if (!read) {
+    try {
+      const d = await gql(ctx.source, Q_SOURCE_CHANNELS, { id: sourceId });
+      const nodes = d?.node?.resourcePublications?.nodes;
+      if (Array.isArray(nodes)) names = nodes.map((n) => n.publication?.name).filter(Boolean);
+    } catch {
+      /* source can't read publications */
+    }
+  }
   const pubs = names ? await targetPublications(ctx) : null;
   if (!names || !pubs?.length) {
-    if (publishedFallback) await publishToOnlineStore(ctx, targetId, label);
+    if (!publishedFallback) return 0;
+    if (read && !read.on) {
+      ctx.onLog(`  ⚠ Sales channels left as they are: ${label} — they couldn't be read, so they can't be backed up`);
+      return 0;
+    }
+    if (read?.on.has(await getOnlineStorePublicationId(ctx))) return 0; // there already
+    await publishToOnlineStore(ctx, targetId, label);
     return 0;
   }
   const plan = channelPlan(names, pubs);
   // channels the item is already on here (by publication id) are not
   // published again, nor ones it is already off unpublished; if that can't
   // be read, the whole plan is sent
-  const on = await targetPublishedIds(ctx, targetId);
+  const on = read ? read.on : await targetPublishedIds(ctx, targetId);
+  if (read && !on) {
+    ctx.onLog(`  ⚠ Sales channels left as they are: ${label} — the ones it is on now couldn't be read, so they can't be backed up`);
+    return 0;
+  }
   if (on) {
     plan.publish = plan.publish.filter((id) => !on.has(id));
     plan.unpublish = plan.unpublish.filter((id) => on.has(id));
@@ -662,15 +715,156 @@ async function readWholeProduct(ctx, p) {
 
 const Q_TARGET_PRODUCT_BY_HANDLE = `#graphql
   query ByHandle($handle: String!) {
-    productByHandle: productByIdentifier(identifier: { handle: $handle }) { id handle }
+    productByHandle: productByIdentifier(identifier: { handle: $handle }) {
+      id handle title status
+      variants(first: 20) { nodes { sku } }
+    }
   }`;
 
-// look up a target product by the SKU of its first variant; the search is
-// fuzzy, so candidates are filtered to an exact SKU match (exactSkuHit)
-const Q_TARGET_BY_SKU = `#graphql
-  query BySku($q: String!) {
-    productVariants(first: 10, query: $q) { nodes { sku product { id handle } } }
+const Q_PRODUCT_BY_ID = `#graphql
+  query ProductById($id: ID!) {
+    product(id: $id) { id handle title status }
   }`;
+
+const Q_TARGET_BY_SKU = `#graphql
+  query BySku($q: String!, $cursor: String) {
+    productVariants(first: 50, after: $cursor, query: $q) {
+      pageInfo { hasNextPage endCursor }
+      nodes { sku product { id handle title status } }
+    }
+  }`;
+
+const Q_SOURCE_BY_SKU = `#graphql
+  query SourceBySku($q: String!, $cursor: String) {
+    productVariants(first: 50, after: $cursor, query: $q) {
+      pageInfo { hasNextPage endCursor }
+      nodes { sku product { id handle title } }
+    }
+  }`;
+
+// Every product carrying exactly this SKU. The search is tokenised ("AB-1"
+// also returns "AB-10"), so it is paged; when even 20 pages don't end it, the
+// answer isn't known and that is an error, never "not here".
+async function productsBySku(admin, query, sku) {
+  const found = new Map();
+  let cursor = null;
+  for (let page = 0; page < 20; page++) {
+    const conn = (await gql(admin, query, { q: `sku:${qv(sku)}`, cursor }))?.productVariants;
+    for (const p of productsWithSku(conn?.nodes, sku)) found.set(p.id, p);
+    cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+    if (!cursor) return [...found.values()];
+  }
+  throw new Error(`too many variants resemble SKU ${sku} to check it`);
+}
+
+const skusOf = (variants) =>
+  (variants?.nodes || (variants?.edges || []).map((e) => e.node)).map((v) => String(v?.sku ?? "").trim()).filter(Boolean);
+
+// The other source product this item here is noted as the copy of (ProductLink),
+// while that one is still on the source; else null.
+async function linkedElsewhere(ctx, targetId, p) {
+  const from = await ctx.productLinks?.sourceOf(targetId);
+  if (!from || from === p.id) return null;
+  return (await gql(ctx.source, Q_PRODUCT_BY_ID, { id: from }))?.product || null;
+}
+
+// `hit` has p's handle on this store. Is it clearly the copy of another source
+// product (whose handle p took over)? → that product, or null.
+async function otherOwner(ctx, hit, p) {
+  const noted = await linkedElsewhere(ctx, hit.id, p);
+  if (noted) return noted;
+  const here = skusOf(hit.variants);
+  const own = new Set(skusOf(p.variants));
+  if (!here.length || here.some((s) => own.has(s))) return null;
+  let other = null;
+  for (const sku of [...new Set(here)].slice(0, 3)) {
+    const owners = await productsBySku(ctx.source, Q_SOURCE_BY_SKU, sku);
+    if (owners.length !== 1 || owners[0].id === p.id || (other && other.id !== owners[0].id)) return null;
+    other = owners[0];
+  }
+  if (sameTitle(hit, p) && !sameTitle(hit, other)) return null;
+  // that product has its own copy here: this one isn't it
+  const its = other.handle ? (await gql(ctx.target, Q_TARGET_PRODUCT_BY_HANDLE, { handle: other.handle }))?.productByHandle : null;
+  return its && its.id !== hit.id ? null : other;
+}
+const sameTitle = (a, b) => {
+  const t = (x) => String(x?.title ?? "").trim().toLowerCase();
+  return t(a) !== "" && t(a) === t(b);
+};
+
+// This store's copy of a source product (lib/product-match.js), most certain
+// first: the one the app noted as its copy (ProductLink), the one with the same
+// handle (unless it is clearly another source product's copy), else one with
+// its SKU whose handle changed and that is clearly the same.
+// → { existing, unfinished? } | { unsure: reason, later? } | {}
+// later: its handle is still on another product's copy, which a sync may
+// rename further on in this run.
+async function findTargetProduct(ctx, p) {
+  const claimed = (ctx._claimedProducts ??= new Map());
+  const links = ctx.productLinks;
+  const taken = (hit) => ({ unsure: `"${hit.title || hit.handle}" on this store was already matched to ${claimed.get(hit.id)}` });
+  // A sync notes the pair, so a later rename on either store can't mix it up.
+  const use = async (hit) => {
+    claimed.set(hit.id, p.title);
+    if (ctx.mode === "sync") await links?.save(p.id, hit.id);
+    return { existing: hit };
+  };
+
+  const link = (await links?.get(p.id)) || null;
+  const linked = link && (await gql(ctx.target, Q_PRODUCT_BY_ID, { id: link.targetGid }))?.product;
+  if (linked) {
+    if (claimed.has(linked.id)) return taken(linked);
+    claimed.set(linked.id, p.title);
+    return { existing: linked, unfinished: !!link.unfinished };
+  }
+
+  let inTheWay = null; // a product here with p's handle that isn't p's copy
+  if (p.handle) {
+    const hit = (await gql(ctx.target, Q_TARGET_PRODUCT_BY_HANDLE, { handle: p.handle }))?.productByHandle;
+    if (hit) {
+      if (claimed.has(hit.id)) return taken(hit);
+      const owner = await otherOwner(ctx, hit, p);
+      if (!owner) return use(hit);
+      inTheWay = {
+        unsure: `"${hit.title || hit.handle}" on this store has the handle ${p.handle}, but it is the copy of "${owner.title || owner.handle || "another product"}" on the source store`,
+        later: true,
+      };
+    }
+  }
+  const sku = skusOf(p.variants)[0];
+  if (!sku) return inTheWay || {};
+  const found = await productsBySku(ctx.target, Q_TARGET_BY_SKU, sku);
+  // a product here whose handle and SKU another source product has is that
+  // one's copy; with only its handle, just the same title can show it is p's
+  const candidates = [];
+  const handleElsewhere = new Set();
+  for (const c of found) {
+    if (candidates.length > 1) break; // already unclear
+    const owner = c.handle ? (await gql(ctx.source, Q_TARGET_PRODUCT_BY_HANDLE, { handle: c.handle }))?.productByHandle : null;
+    if (owner && owner.id !== p.id) {
+      if (skusOf(owner.variants).includes(sku)) continue;
+      handleElsewhere.add(c.id);
+    }
+    candidates.push(c);
+  }
+  if (!candidates.length) return inTheWay || {};
+  const only = candidates.length === 1 ? candidates[0] : null;
+  if (only && (await linkedElsewhere(ctx, only.id, p))) {
+    return inTheWay || { unsure: `SKU ${sku} is on "${only.title || only.handle}" on this store, which is the copy of another product` };
+  }
+  const sourceCount = (await productsBySku(ctx.source, Q_SOURCE_BY_SKU, sku)).length;
+  const ours = only && !handleElsewhere.has(only.id) && ctx.isCreatedItem ? await ctx.isCreatedItem(only.id) : false;
+  const d = decideSkuMatch({ title: p.title, sku, candidates, sourceCount, copiedByUs: () => ours, claimed });
+  if (d.product) return use(d.product);
+  if (d.renamed && !handleElsewhere.has(only.id)) {
+    const here = await readTargetVariants(ctx, only.id);
+    const list = (v) => (v?.edges || []).map((e) => e.node);
+    if (here && sameContents({ ...p, variants: list(p.variants) }, { ...here, variants: list(here.variants) }, found.length === 1 && sourceCount === 1)) {
+      return use(only);
+    }
+  }
+  return d;
+}
 
 const M_PRODUCT_CREATE = `#graphql
   mutation CreateProduct($product: ProductCreateInput!, $media: [CreateMediaInput!]) {
@@ -704,11 +898,12 @@ const Q_TARGET_PRODUCT_VARIANTS = `#graphql
     product(id: $id) {
       id
       hasOnlyDefaultVariant
+      vendor productType
       options { id name position values }
       variants(first: 250, after: $cursor) {
         pageInfo { hasNextPage endCursor }
         edges { node {
-          id sku title
+          id sku title price barcode
           selectedOptions { name value }
         } }
       }
@@ -905,21 +1100,31 @@ async function variantsWithoutBadMetafields(ctx, batch, send) {
 //   1. add any option the source has and the target lacks;
 //   2. if the target still only has the implicit default variant, rebuild the
 //      variants from the source and drop that placeholder;
-//   3. otherwise update matching variants (by SKU, else option signature) and
-//      create the ones the target is missing.
+//   3. otherwise update matching variants (by options, else by a SKU only one
+//      variant on each side has) and create the ones the target is missing.
 // Variants that exist only on the target are left alone — a sync never deletes
 // merchant data beyond the implicit default placeholder in step 2.
-// → how many variants (and options) were sent to this store (a partly
-// refused batch still counts: some of it may have been written)
-async function syncVariants(ctx, targetProductId, sourceProduct) {
+// → { sent, problem }: how many variants (and options) were sent to this store
+// (a partly refused batch still counts: some of it may have been written), and
+// what didn't work, or null. A product with a problem counts as failed.
+// copy: "unfinished" when this is our copy whose variants may not be in yet:
+// Shopify's $0.00 placeholder is then priced as the new variant it is;
+// "finish" (Migrate) writes nothing but that placeholder and what is missing.
+async function syncVariants(ctx, targetProductId, sourceProduct, copy = null) {
   const { target, onLog } = ctx;
   let sent = 0;
+  let firstProblem = null;
+  const result = () => ({ sent, problem: firstProblem });
   const sourceVariants = (sourceProduct.variants?.edges || []).map(
     (e) => e.node,
   );
-  if (!sourceVariants.length) return 0;
+  if (!sourceVariants.length) return result();
 
   const label = sourceProduct.title;
+  const problem = (why) => {
+    firstProblem ??= why;
+    onLog(`  ⚠ ${label}: ${why}`);
+  };
   const sourceRealOptions = hasRealOptions(sourceProduct);
 
   // metafields are async to build, so precompute one input per source variant
@@ -930,7 +1135,10 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
 
   try {
     let tp = await readTargetVariants(ctx, targetProductId);
-    if (!tp) return 0;
+    if (!tp) {
+      problem("its variants couldn't be read on this store");
+      return result();
+    }
 
     // ── 1. create options the target is missing ──────────────────────────────
     if (sourceRealOptions) {
@@ -955,7 +1163,7 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
         const oerrs = odata?.productOptionsCreate?.userErrors;
         sent += missing.length;
         if (oerrs?.length) {
-          onLog(`  ⚠ Options not added for ${label} — ${errText(oerrs)}`);
+          problem(`options not added — ${errText(oerrs)}`);
         } else {
           onLog(
             `  + ${missing.length} option(s) added to ${label}: ${missing.map((o) => o.name).join(", ")}`,
@@ -977,54 +1185,42 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
       );
       sent += sourceVariants.length;
       if (verrs?.length) {
-        onLog(`  ⚠ Variant rebuild partial for ${label} — ${errText(verrs)}`);
+        problem(`variants not all created — ${errText(verrs)}`);
       } else {
         onLog(`  + ${sourceVariants.length} variant(s) created for ${label}`);
       }
       await sleep(200);
-      return sent;
+      return result();
     }
 
     // ── 3. match, update, and create what's missing ───────────────────────────
-    const tBySku = new Map();
-    const tBySig = new Map();
-    for (const tv of targetVariants) {
-      const sku = tv.sku?.trim();
-      if (sku) tBySku.set(sku, tv);
-      const sig = variantSignature(tv);
-      if (sig && !tBySig.has(sig)) tBySig.set(sig, tv);
-    }
     // with one variant on each side and no real options, they correspond
     const singleton =
       !sourceRealOptions &&
       targetVariants.length === 1 &&
       sourceVariants.length === 1;
 
-    const updates = [];
-    const creates = [];
-    for (const sv of sourceVariants) {
-      const sku = sv.sku?.trim();
-      let tv = sku ? tBySku.get(sku) : null;
-      if (!tv) {
-        const sig = variantSignature(sv);
-        if (sig) tv = tBySig.get(sig);
-      }
-      if (!tv && singleton) tv = targetVariants[0];
-
-      if (tv) {
-        updates.push({ id: tv.id, ...variantBulkInput(sv, false, mfFor.get(sv), ctx, true) });
-      } else if (sourceRealOptions) {
-        // only meaningful with real options — otherwise there's nothing to
-        // distinguish a second variant by
-        creates.push(variantBulkInput(sv, true, mfFor.get(sv), ctx));
-      }
+    const match = singleton
+      ? { updates: [{ source: sourceVariants[0], target: targetVariants[0] }], creates: [], unsure: [] }
+      : matchVariants(sourceVariants, targetVariants, variantSignature);
+    const updates = match.updates
+      .filter(({ target: tv }) => copy !== "finish" || isPlaceholder(tv))
+      .map(({ source: sv, target: tv }) => ({
+        id: tv.id,
+        ...variantBulkInput(sv, false, mfFor.get(sv), ctx, !(copy && isPlaceholder(tv))),
+      }));
+    // only meaningful with real options — otherwise there's nothing to
+    // distinguish a second variant by
+    const creates = sourceRealOptions ? match.creates.map((sv) => variantBulkInput(sv, true, mfFor.get(sv), ctx)) : [];
+    if (match.unsure.length) {
+      problem(`${match.unsure.length} variant(s) not synced: SKU ${match.unsure[0].sku} is on several variants whose options don't match (nothing was changed on them)`);
     }
 
     if (updates.length) {
       const verrs = await bulkUpdateVariants(ctx, targetProductId, updates);
       sent += updates.length;
       if (verrs?.length) {
-        onLog(`  ⚠ Variant sync partial for ${label} — ${errText(verrs)}`);
+        problem(`variants not all updated — ${errText(verrs)}`);
       } else {
         onLog(`  ↻ ${updates.length} variant(s) synced`);
       }
@@ -1034,18 +1230,16 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
       const cerrs = await bulkCreateVariants(ctx, targetProductId, creates, "DEFAULT");
       sent += creates.length;
       if (cerrs?.length) {
-        onLog(`  ⚠ New variants partial for ${label} — ${errText(cerrs)}`);
+        problem(`new variants not all added — ${errText(cerrs)}`);
       } else {
         onLog(`  + ${creates.length} new variant(s) added to ${label}`);
       }
     }
   } catch (err) {
-    onLog(
-      `  ⚠ Variant sync failed for ${label} — ${String(err.message).slice(0, 120)}`,
-    );
+    problem(`variants not synced — ${String(err.message).slice(0, 120)}`);
   }
   await sleep(200);
-  return sent;
+  return result();
 }
 
 // Media past the first batch go through productUpdate(media:) in batches.
@@ -1355,26 +1549,103 @@ function pricePreview(ctx, p, existing) {
   return ` — price ${v.price} → ${fields.price}${more > 0 ? ` (+${more} more variant${more === 1 ? "" : "s"})` : ""}`;
 }
 
+// Statuses a shopper can't buy from. A product goes from one of these to a
+// live one only after its variants are right (an empty copy has a $0.00 one).
+const OFF_SALE = new Set(["DRAFT", "ARCHIVED"]);
+
+// → what went wrong, or null. Setting a status twice is harmless, so a call
+// that got no answer is simply sent again.
+async function setProductStatus(ctx, id, status) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const d = await gql(ctx.target, M_PRODUCT_UPDATE, { product: { id, status } });
+      const errs = d?.productUpdate?.userErrors;
+      return errs?.length ? errText(errs) : null;
+    } catch (err) {
+      if (attempt >= 3) return String(err.message).slice(0, 100);
+      await sleep(2000 * attempt);
+    }
+  }
+}
+
+// productCreate's own variant: no SKU and $0.00
+const isPlaceholder = (v) => !String(v?.sku ?? "").trim() && v?.price != null && Number(v.price) === 0;
+
+// Copies made before unfinished ones were noted: a draft of ours that is
+// nothing but the placeholder. Only used by a sync that keeps this store's
+// prices, to know that this $0.00 is no price of the merchant's.
+async function looksUnfinished(ctx, existing) {
+  if (existing.status !== "DRAFT" || !(await ctx.isCreatedItem?.(existing.id))) return false;
+  const vs = (await readTargetVariants(ctx, existing.id))?.variants?.edges || [];
+  return vs.length === 1 && isPlaceholder(vs[0].node);
+}
+
+// Why this product must not go live yet: a variant costs 0.00 here and not on
+// the source. null when it may.
+async function freeByMistake(ctx, targetId, p) {
+  let here;
+  try {
+    here = ((await readTargetVariants(ctx, targetId))?.variants?.edges || []).map((e) => e.node);
+  } catch (err) {
+    return `its prices couldn't be checked (${String(err.message).slice(0, 80)})`;
+  }
+  const zero = here.filter((v) => v.price != null && Number(v.price) === 0);
+  if (!zero.length) return null;
+  const from = (p.variants?.edges || []).map((e) => e.node);
+  const pairs = hasRealOptions(p) || here.length > 1
+    ? matchVariants(from, here, variantSignature).updates
+    : [{ source: from[0], target: here[0] }];
+  const free = new Set(pairs.filter((x) => Number(x.source?.price) === 0).map((x) => x.target.id));
+  const bad = zero.filter((v) => !free.has(v.id));
+  if (!bad.length) return null;
+  const kept = ctx.priceRule?.keepTargetPrices ? "; your price rule keeps this store's prices, so set the price here" : "";
+  return `${bad.length} variant(s) cost 0.00 here but not on the source${kept}`;
+}
+
+// A copy an earlier run began and was stopped on (ProductLink.unfinished).
+// Migrate completes it: what is missing, never what the merchant may have
+// changed since. → what is still wrong, or null
+async function finishCopy(ctx, existing, p, status) {
+  const { problem } = await syncVariants(ctx, existing.id, p, "finish");
+  await addMissingMedia(ctx, existing.id, p);
+  await linkVariantMedia(ctx, existing.id, p);
+  if (problem) return problem;
+  await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
+  if (status === existing.status) return null;
+  if (!OFF_SALE.has(status)) {
+    const free = await freeByMistake(ctx, existing.id, p);
+    if (free) return free;
+  }
+  const refused = await setProductStatus(ctx, existing.id, status);
+  return refused ? `it couldn't be set to ${status} (${refused})` : null;
+}
+
 async function migrateProducts(ctx) {
-  const { source, target, onLog, counters, consume } = ctx;
+  const { source, target, onLog, counters, consume, hasQuota } = ctx;
 
-  const products = await fetchAll(
-    source,
-    Q_PRODUCTS,
-    "products",
-    { query: ctx.productQuery },
-    async (n) => onLog(`Fetched ${n} products from source…`),
+  const failedBefore = counters.failed;
+  let limited = false;
+  const products = eachItem(source, Q_PRODUCTS, "products", { query: ctx.productQuery }, (n) =>
+    onLog(`Read ${n} products from the source store…`),
   );
-  onLog(`Total ${products.length} products found. Importing…`);
 
-  for (const p of products) {
+  // products whose handle another copy here still has get a second try once the
+  // run has been through the others (a sync renames that copy)
+  const later = new Map();
+  const queue = (async function* () {
+    yield* products;
+    for (const [p] of later) yield p;
+  })();
+
+  for await (const p of queue) {
     if (ctx.stopOnQuota()) {
+      limited = true;
       onLog("Quota reached — stopping product import.");
       break;
     }
 
     try {
-      await readWholeProduct(ctx, p);
+      if (!later.has(p)) await readWholeProduct(ctx, p);
     } catch (err) {
       // Never copy half a product silently: say so and move on.
       counters.failed++;
@@ -1382,25 +1653,30 @@ async function migrateProducts(ctx) {
       continue;
     }
 
-    const firstSku = p.variants?.edges?.[0]?.node?.sku?.trim();
-
-    // duplicate detection: by SKU first, then handle
+    // duplicate detection: by handle, then by SKU when that is clear
     // A failed lookup fails this product only — thrown, it ended the whole
     // products step and left every later product unprocessed and uncounted.
     let existing = null;
+    let unfinished = false;
     let productMf;
     try {
-      if (firstSku) {
-        const r = await gql(target, Q_TARGET_BY_SKU, {
-          q: `sku:${qv(firstSku)}`,
-        });
-        existing = exactSkuHit(r?.productVariants?.nodes, firstSku)?.product ?? null;
+      const match = await findTargetProduct(ctx, p);
+      if (match.unsure && match.later && ctx.mode === "sync" && !later.has(p) && later.size < 100) {
+        later.set(p, true);
+        continue;
       }
-      if (!existing && p.handle) {
-        const r = await gql(target, Q_TARGET_PRODUCT_BY_HANDLE, {
-          handle: p.handle,
-        });
-        existing = r?.productByHandle ?? null;
+      if (match.unsure) {
+        counters.failed++;
+        const advice = match.later
+          ? "Give that product another handle here"
+          : "If it is the same product (renamed or translated), give it the same handle here or the same barcode on both stores; if not, give them different SKUs";
+        onLog(`✕ Not copied: ${p.title} — ${match.unsure}. Nothing was changed. ${advice}.`);
+        continue;
+      }
+      existing = match.existing || null;
+      unfinished = !!existing && !!match.unfinished;
+      if (existing && !unfinished && ctx.mode === "sync" && ctx.priceRule?.keepTargetPrices) {
+        unfinished = await looksUnfinished(ctx, existing);
       }
       productMf = await metafieldsInput(ctx, p, { excludeSeo: true });
     } catch (err) {
@@ -1444,30 +1720,55 @@ async function migrateProducts(ctx) {
     // EXISTING item: sync mode updates it (overwrite), migrate mode skips it.
     if (existing) {
       if (ctx.mode !== "sync") {
-        counters.skipped++;
-        onLog(`↪︎ Skipped (exists): ${p.title}${ctx.dryRun ? pricePreview(ctx, p, true) : ""}`);
+        // no draft any more: the status is the very last thing this app sets,
+        // so either the copy was done or the merchant has decided about it
+        if (ctx.dryRun || !unfinished || existing.status !== "DRAFT") {
+          if (unfinished && !ctx.dryRun) await ctx.productLinks.save(p.id, existing.id, { unfinished: false });
+          counters.skipped++;
+          onLog(`↪︎ Skipped (exists): ${p.title}${ctx.dryRun ? pricePreview(ctx, p, true) : ""}`);
+          continue;
+        }
+        onLog(`  … finishing ${p.title}, which an earlier run was stopped on`);
+        const wrong = await finishCopy(ctx, existing, p, product.status).catch((err) => String(err.message).slice(0, 120));
+        if (wrong) {
+          counters.failed++;
+          onLog(`✕ Not finished: ${p.title} — ${wrong}. It stays off sale; run this again to finish it.`);
+        } else {
+          await ctx.productLinks.save(p.id, existing.id, { unfinished: false });
+          counters.updated++;
+          onLog(`↻ Finished: ${p.title}`);
+        }
+        await sleep(200);
         continue;
       }
       const input = productUpdateInput(product, existing.id);
       // Keep what this store has before overwriting it (paid plans): taken
       // only when the product or its variants would change (productWouldChange).
       if (ctx.backup) {
-        await ctx.backup.product(
+        const kept = await ctx.backup.product(
           existing.id,
           p.title,
           input,
           (p.variants?.edges || []).map((e) => ({
-            ...priceFieldsFor(e.node, ctx.priceRule, { existing: true, decimals: ctx.priceDecimals }).fields,
+            ...priceFieldsFor(e.node, ctx.priceRule, { existing: !unfinished, decimals: ctx.priceDecimals }).fields,
             sku: e.node.sku,
             barcode: e.node.barcode,
             ...backupSellingFields(e.node),
           })),
         );
+        if (!kept || !(await ctx.backup.placement(existing.id, p.title, { channels: await plannedChannelChanges(ctx, p.id, existing.id, !!p.publishedAt) }))) {
+          await sleep(200);
+          continue; // no backup, no overwrite (logged and counted)
+        }
       }
       // product fields the same here already: not sent; the product is
       // counted below, once its variants, media and channels are done
       const detailsUnchanged = await syncUnchanged(ctx, "product", existing.id, input);
+      // off sale here, live on the source: goes live after its variants
+      const goLive = OFF_SALE.has(existing.status) && !OFF_SALE.has(product.status);
+      if (goLive) delete input.status;
       let channelChanges = 0;
+      let detailsFailed = false; // already logged and counted
       if (detailsUnchanged) {
         channelChanges = await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
       } else {
@@ -1481,14 +1782,14 @@ async function migrateProducts(ctx) {
           });
 
           if (uerrs?.length) {
+            detailsFailed = true;
             counters.failed++;
             onLog(`✕ Update failed: ${p.title} — ${errText(uerrs)}`);
-          } else {
-            counters.updated++;
-            onLog(`↻ Updated: ${p.title}`);
+          } else if (!goLive) {
             await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
           }
         } catch (err) {
+          detailsFailed = true;
           counters.failed++;
           onLog(
             `✕ Update error: ${p.title} — ${String(err.message).slice(0, 160)}`,
@@ -1498,11 +1799,35 @@ async function migrateProducts(ctx) {
 
       // Variants are synced independently of the product update: a metafield or
       // core-field problem above must not silently skip them.
-      const variantsSent = await syncVariants(ctx, existing.id, p);
+      const variants = await syncVariants(ctx, existing.id, p, unfinished ? "unfinished" : null);
+      const variantsSent = variants.sent;
+      let variantProblem = variants.problem;
       // media the source has and this product lacks, then variant images
       const mediaAdded = await addMissingMedia(ctx, existing.id, p);
       const imagesLinked = await linkVariantMedia(ctx, existing.id, p);
-      if (detailsUnchanged) {
+      if (goLive && !detailsFailed) {
+        variantProblem ||= await freeByMistake(ctx, existing.id, p);
+        if (!variantProblem) {
+          const notLive = await setProductStatus(ctx, existing.id, product.status);
+          if (notLive) variantProblem = `it couldn't be set to ${product.status} (${notLive})`;
+          else await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
+        } else {
+          onLog(`  ⚠ ${p.title} stays off sale until its variants are right`);
+        }
+      }
+      if (unfinished && !detailsFailed && !variantProblem) {
+        await ctx.productLinks?.save(p.id, existing.id, { unfinished: false });
+      }
+      if (detailsFailed) {
+        /* counted above */
+      } else if (variantProblem) {
+        // prices or stock settings didn't land: never reported as updated
+        counters.failed++;
+        onLog(`✕ Not fully synced: ${p.title} — ${variantProblem}`);
+      } else if (!detailsUnchanged) {
+        counters.updated++;
+        onLog(`↻ Updated: ${p.title}`);
+      } else {
         // unchanged only when nothing at all was sent for it
         if (variantsSent || mediaAdded || imagesLinked || channelChanges) {
           counters.updated++;
@@ -1529,11 +1854,15 @@ async function migrateProducts(ctx) {
       continue;
     }
 
+    // Created as a draft and made live at the end: productCreate leaves a
+    // $0.00 placeholder variant, which must never be on sale, not even when
+    // this server stops before the real variants are in.
+    let createdId = null;
     try {
       const firstMedia = media.slice(0, MEDIA_BATCH);
       // same degradation as the update path: keep the product, drop the
       // metafields Shopify wouldn't accept
-      const { data, errs } = await sendDroppingBadMetafields(ctx, p.title, product, async (input) => {
+      const { data, errs } = await sendDroppingBadMetafields(ctx, p.title, { ...product, status: "DRAFT" }, async (input) => {
         const d = await gql(target, M_PRODUCT_CREATE, { product: input, media: firstMedia });
         return { data: d, errs: d?.productCreate?.userErrors };
       });
@@ -1546,6 +1875,12 @@ async function migrateProducts(ctx) {
       }
 
       const newProduct = data?.productCreate?.product;
+      if (!newProduct?.id) throw new Error("Shopify didn't return the new product");
+      // recorded before anything else is sent, so Undo and a later run know it
+      createdId = newProduct.id;
+      ctx.record(createdId);
+      await ctx.saveCreated();
+      await ctx.productLinks?.save(p.id, createdId, { unfinished: true });
       const sourceVariants = (p.variants?.edges || []).map((e) => e.node);
 
       // which target media copies which source media (MediaLink), so a later
@@ -1618,19 +1953,11 @@ async function migrateProducts(ctx) {
       }
       if (variantProblem) {
         // the product exists with a placeholder (or partial) set of variants:
-        // kept as a draft, off every channel, and counted as failed. A sync
-        // run fixes its variants and gives it the source's status again.
-        let drafted = false;
-        try {
-          const dr = await gql(target, M_PRODUCT_UPDATE, { product: { id: newProduct.id, status: "DRAFT" } });
-          drafted = !dr?.productUpdate?.userErrors?.length;
-        } catch {
-          drafted = false;
-        }
+        // it stays the draft it was created as, and is counted as failed. A
+        // sync run fixes its variants and gives it the source's status.
         counters.failed++;
-        ctx.record(newProduct.id); // for Undo (not counted against quota)
         onLog(
-          `✕ Failed: ${p.title} — its variants couldn't be copied (${variantProblem}). ${drafted ? "Left as a draft on no sales channel" : "Couldn't set it to draft — check it before selling"}; run a sync to finish it.`,
+          `✕ Failed: ${p.title} — its variants couldn't be copied (${variantProblem}). Left as a draft; run this again to finish it.`,
         );
         await sleep(200);
         continue;
@@ -1639,13 +1966,25 @@ async function migrateProducts(ctx) {
       // each variant gets its image, as on the source
       if (newProduct?.id) await linkVariantMedia(ctx, newProduct.id, p, mediaPairs);
 
-      // mirror the source: the same sales channels, nothing more
+      // mirror the source: the same sales channels, nothing more. Before the
+      // status, so that a product on sale is always a finished one.
       if (newProduct?.id) {
         await mirrorChannels(ctx, p.id, newProduct.id, p.title, !!p.publishedAt);
       }
 
+      if (product.status !== "DRAFT") {
+        const notLive = await setProductStatus(ctx, newProduct.id, product.status);
+        if (notLive) {
+          counters.failed++;
+          onLog(`✕ Failed: ${p.title} — copied, but it couldn't be set to ${product.status} (${notLive}). Left as a draft; run this again to finish it.`);
+          await sleep(200);
+          continue;
+        }
+      }
+      await ctx.productLinks?.save(p.id, newProduct.id, { unfinished: false });
+
       counters.created++;
-      consume(newProduct?.id);
+      consume(); // already recorded for Undo above
       onLog(
         `✓ Created: ${p.title} (${sourceVariants.length} variant${sourceVariants.length === 1 ? "" : "s"})`,
       );
@@ -1656,9 +1995,27 @@ async function migrateProducts(ctx) {
     } catch (err) {
       counters.failed++;
       onLog(`✕ Error: ${p.title} — ${String(err.message).slice(0, 120)}`);
+      // No answer, but it may have been made: nothing here had this handle a
+      // moment ago, so a draft that has it now is this run's. Record it.
+      if (!createdId && p.handle) {
+        const made = await gql(target, Q_TARGET_PRODUCT_BY_HANDLE, { handle: p.handle })
+          .then((d) => d?.productByHandle)
+          .catch(() => null);
+        if (made?.status === "DRAFT" && made.title === p.title) {
+          createdId = made.id;
+          ctx.record(createdId);
+          await ctx.saveCreated();
+          await ctx.productLinks?.save(p.id, createdId, { unfinished: true }).catch(() => {});
+        }
+      }
+      if (createdId) onLog(`  ⚠ ${p.title} was left as an unfinished draft — run this again to finish it, or Undo to remove it`);
     }
 
     await sleep(200); // pace writes
+  }
+
+  if (ctx._productImages && !ctx.dryRun && (limited || counters.failed > failedBefore || !hasQuota())) {
+    onLog("  ⚠ not every product was copied, so the images of the others aren't on this store. They come with their product once it is copied; to have them without the products, run a copy with only Files selected.");
   }
 }
 
@@ -1807,15 +2164,17 @@ async function ruleSourceIds(ctx, collectionId) {
 // Products of a manual collection, linked after the collection itself was
 // written (and counted): a failure here is a warning on that collection, never
 // a second count for it nor the end of the Collections step.
-async function linkCollectionProducts(ctx, collectionId, sourceCollection) {
+// backup: the collection was already here, so which products are added to it is
+// kept for Restore
+async function linkCollectionProducts(ctx, collectionId, sourceCollection, { backup = false } = {}) {
   try {
-    await linkCollectionProductsInner(ctx, collectionId, sourceCollection);
+    await linkCollectionProductsInner(ctx, collectionId, sourceCollection, backup);
   } catch (err) {
     ctx.onLog(`  ⚠ Products not linked to ${sourceCollection.title} — ${String(err?.message || err).slice(0, 100)}`);
   }
 }
 
-async function linkCollectionProductsInner(ctx, collectionId, sourceCollection) {
+async function linkCollectionProductsInner(ctx, collectionId, sourceCollection, backup) {
   const { source, target, onLog } = ctx;
 
   let cur = null;
@@ -1833,6 +2192,7 @@ async function linkCollectionProductsInner(ctx, collectionId, sourceCollection) 
 
   // products already in this store's collection are not added again
   const already = new Set();
+  let read = true;
   try {
     let tcur = null;
     do {
@@ -1844,7 +2204,9 @@ async function linkCollectionProductsInner(ctx, collectionId, sourceCollection) 
     } while (tcur);
   } catch {
     already.clear(); // unreadable: every product is sent (adding is harmless)
+    read = false;
   }
+  if (!read && backup) throw new Error("the products already in it couldn't be read, so they can't be backed up");
   const missing = handles.filter((h) => !already.has(h));
   if (handles.length && !missing.length) {
     onLog(`  → all ${handles.length} products already in ${sourceCollection.title}`);
@@ -1862,6 +2224,8 @@ async function linkCollectionProductsInner(ctx, collectionId, sourceCollection) 
       /* product not on target — skip */
     }
   }
+
+  if (backup && !(await ctx.backup.placement(`${collectionId}?products`, sourceCollection.title, { addedProducts: ids }))) return;
 
   let linked = 0;
   for (let i = 0; i < ids.length; i += 100) {
@@ -1966,16 +2330,24 @@ async function migrateCollections(ctx) {
       // the same file (and alt text) as here already: not sent again
       if (collection.image && !collectionImageNeeded(input.image, existingCol.image)) delete collection.image;
       // smart collections' rules are always sent again (not compared here)
+      if (ctx.backup && !(await ctx.backup.placement(existingCol.id, c.title, { channels: await plannedChannelChanges(ctx, c.id, existingCol.id, true) }))) {
+        await sleep(180);
+        continue;
+      }
       if (!sources && (await syncUnchanged(ctx, "collection", existingCol.id, collection))) {
         counters.skipped++;
         onLog(`↪︎ Skipped (unchanged): ${c.title}`);
         await mirrorChannels(ctx, c.id, existingCol.id, c.title, true);
-        await linkCollectionProducts(ctx, existingCol.id, c);
+        await linkCollectionProducts(ctx, existingCol.id, c, { backup: !!ctx.backup });
         await sleep(180);
         continue;
       }
-      if (ctx.backup) {
-        await ctx.backup.collection(existingCol.id, c.title, input, c.ruleSet || null, statusConditionsFromSources(c.sources));
+      if (
+        ctx.backup &&
+        !(await ctx.backup.collection(existingCol.id, c.title, input, c.ruleSet || null, statusConditionsFromSources(c.sources)))
+      ) {
+        await sleep(180);
+        continue;
       }
       try {
         if (sources) {
@@ -1995,7 +2367,7 @@ async function migrateCollections(ctx) {
           onLog(`↻ Updated: ${c.title}`);
           await mirrorChannels(ctx, c.id, existingCol.id, c.title, true);
           if (!c.ruleSet) {
-            await linkCollectionProducts(ctx, existingCol.id, c);
+            await linkCollectionProducts(ctx, existingCol.id, c, { backup: !!ctx.backup });
           }
         }
       } catch (err) {
@@ -2082,9 +2454,25 @@ const Q_TARGET_METAOBJECT_BY_HANDLE = `#graphql
   }`;
 
 const Q_TARGET_VARIANT_BY_SKU = `#graphql
-  query TVariantBySku($q: String!) {
-    productVariants(first: 10, query: $q) { edges { node { id sku } } }
+  query TVariantBySku($q: String!, $cursor: String) {
+    productVariants(first: 250, after: $cursor, query: $q) { pageInfo { hasNextPage endCursor } nodes { id sku } }
   }`;
+
+// The ids of this store's variants with exactly this SKU. The search also
+// finds similar ones ("AB-1" → "AB-10"), so it is read to its end, or until two
+// are found: then it isn't known which one is meant. A search without an end
+// is an error, never "not here".
+export async function targetVariantsWithSku(ctx, sku) {
+  const ids = new Set();
+  let cursor = null;
+  for (let page = 0; page < 20; page++) {
+    const conn = (await gql(ctx.target, Q_TARGET_VARIANT_BY_SKU, { q: `sku:${qv(sku)}`, cursor }))?.productVariants;
+    for (const v of conn?.nodes || []) if (sameSku(v.sku, sku)) ids.add(v.id);
+    cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+    if (!cursor || ids.size > 1) return [...ids];
+  }
+  throw new Error(`too many variants resemble SKU ${sku} to check it`);
+}
 
 // matches "file_reference" and "list.file_reference" alike
 const REFERENCE_TYPE_RE = /(^|\.)[a-z0-9_]+_reference$/;
@@ -2179,10 +2567,8 @@ async function findOnTarget(ctx, n) {
     }
     case "ProductVariant": {
       if (!n.sku) return null;
-      const d = await gql(target, Q_TARGET_VARIANT_BY_SKU, {
-        q: `sku:${qv(n.sku)}`,
-      });
-      return exactSkuHit(d?.productVariants?.edges, n.sku)?.id || null;
+      const ids = await targetVariantsWithSku(ctx, n.sku);
+      return ids.length === 1 ? ids[0] : null;
     }
     default:
       return null; // customer/company/order references etc. aren't mappable
@@ -2357,8 +2743,11 @@ const Q_PENDING_METAFIELDS_BEFORE = `#graphql
     }
   }`;
 
+// → the sets that may be written: one whose current value couldn't be kept is
+// left out (logged and counted by the backup recorder).
 async function backupPendingMetafields(ctx, sets) {
-  if (!ctx.backup || ctx.mode !== "sync") return;
+  if (!ctx.backup || ctx.mode !== "sync") return sets;
+  const unkept = new Set();
   const byOwner = new Map();
   for (const m of sets) {
     if (ctx._createdSet?.has(m.ownerId)) continue; // made by this run: nothing to put back
@@ -2380,13 +2769,16 @@ async function backupPendingMetafields(ctx, sets) {
       const cur = new Map(current.map((c) => [`${c.namespace}.${c.key}`, c.value]));
       const changing = list.filter((m) => cur.get(`${m.namespace}.${m.key}`) !== m.value);
       if (!changing.length) continue;
-      await ctx.backup.raw("referenceMetafields", ownerId, list[0].label || "references", {
+      const kept = await ctx.backup.raw("referenceMetafields", ownerId, list[0].label || "references", {
         metafields: metafieldBefore(changing, current),
       });
+      if (!kept) unkept.add(ownerId);
     } catch (err) {
-      ctx.onLog(`  ⚠ Backup of ${list[0].label || ownerId} not kept — ${String(err.message).slice(0, 100)}`);
+      unkept.add(ownerId);
+      ctx.backup.failed(`references of ${list[0].label || ownerId}`, err);
     }
   }
+  return sets.filter((m) => !unkept.has(m.ownerId));
 }
 
 // A metaobject entry the metaobjects step couldn't create because a
@@ -2450,7 +2842,7 @@ async function retryPendingReferences(ctx) {
   const state = { missing: 0 };
 
   // metafields, grouped into metafieldsSet batches of 25
-  const sets = [];
+  let sets = [];
   // store metafields this pass creates count against the "metafields" quota
   // (the step that runs last is not the one they belong to)
   let newShopKeys = 0;
@@ -2473,7 +2865,7 @@ async function retryPendingReferences(ctx) {
     if (createsShopKey) newShopKeys++;
     sets.push({ ownerId, namespace: r.namespace, key: r.key, type: r.type, value, label: r.label, shopRef, createsShopKey });
   }
-  await backupPendingMetafields(ctx, sets);
+  sets = await backupPendingMetafields(ctx, sets);
   // store metafields in their own batches, so a new one can be recorded for Undo
   const batches = [...chunk(sets.filter((m) => !m.shopRef), 25), ...chunk(sets.filter((m) => m.shopRef), 25)];
   for (const batch of batches) {
@@ -2646,7 +3038,10 @@ async function migratePages(ctx) {
         await sleep(160);
         continue;
       }
-      if (ctx.backup) await ctx.backup.page(existingPageId, pg.title, pageBody);
+      if (ctx.backup && !(await ctx.backup.page(existingPageId, pg.title, pageBody))) {
+        await sleep(160);
+        continue;
+      }
       try {
         const { errs: uerrs } = await sendDroppingBadMetafields(ctx, pg.title, pageBody, async (page) => {
           const d = await gql(target, M_PAGE_UPDATE, { id: existingPageId, page });
@@ -2815,7 +3210,8 @@ async function migrateFiles(ctx) {
       const n = before - files.length;
       if (n) {
         counters.skipped += n;
-        onLog(`↪︎ ${n} file(s) are product images — they are copied with their products, not into Files.`);
+        ctx._productImages = n; // migrateProducts says so when some are left out
+        onLog(`↪︎ ${n} file(s) are product images: each one comes with its product, not into Files.`);
       }
     } catch (err) {
       onLog(`  ⚠ Couldn't tell which files are product images — ${String(err.message).slice(0, 100)}`);
@@ -3216,7 +3612,8 @@ async function migrateMetaobjects(ctx) {
       let n = 0;
       try {
         n = (await fetchAll(source, Q_METAOBJECTS_BY_TYPE, "metaobjects", { type: def.type })).length;
-      } catch {
+      } catch (err) {
+        if (err.stopped) throw err;
         n = 0;
       }
       if (ctx.dryRun) {
@@ -3492,7 +3889,7 @@ async function migrateShopMetafields(ctx) {
     title: "Store metafields",
     metafields: { edges: src.edges.filter((e) => !isReservedNamespace(e.node.namespace)) },
   });
-  const todo = [];
+  let todo = [];
   let newKeys = 0;
   for (const m of all) {
     const k = `${m.namespace}.${m.key}`;
@@ -3516,12 +3913,13 @@ async function migrateShopMetafields(ctx) {
   // keep the values a sync overwrites (store metafields that were already set)
   const overwritten = todo.filter((m) => m.existed);
   if (ctx.backup && overwritten.length) {
-    await ctx.backup.raw(
+    const kept = await ctx.backup.raw(
       "shopMetafields",
       tgt.id,
       "store metafields",
       { metafields: metafieldBefore(overwritten, tgt.edges.map((e) => e.node)) },
     );
+    if (!kept) todo = todo.filter((m) => !m.existed); // new keys overwrite nothing
   }
   for (let i = 0; i < todo.length; i += 25) {
     const batch = todo.slice(i, i + 25);
@@ -3597,6 +3995,7 @@ async function migrateMetafields(ctx) {
         ownerType,
       });
     } catch (err) {
+      if (err.stopped) throw err;
       // one unreadable owner type (missing scope, etc.) must not kill the rest
       if (OPTIONAL_OWNER_TYPES.has(ownerType)) {
         onLog(`↪︎ ${ownerType} definitions not available on the source store — skipped`);
@@ -3850,12 +4249,11 @@ async function addCustomerAddresses(ctx, c, customerId, have) {
 
 async function migrateCustomers(ctx) {
   const { source, target, onLog, counters, consume } = ctx;
-  const customers = await fetchAll(source, Q_CUSTOMERS, "customers", {}, (n) =>
-    onLog(`Fetched ${n} customers…`),
+  const customers = eachItem(source, Q_CUSTOMERS, "customers", {}, (n) =>
+    onLog(`Read ${n} customers from the source store…`),
   );
-  onLog(`Total ${customers.length} customers found. Importing…`);
 
-  for (const c of customers) {
+  for await (const c of customers) {
     if (ctx.stopOnQuota()) {
       onLog("Quota reached — stopping customers.");
       break;
@@ -4110,7 +4508,36 @@ async function recentCreatedTags(ctx, type) {
   });
 }
 
+// Is this source order itself a StoreSync copy of one this store has? Copying
+// A → B and later B → A would otherwise bring A's own sales back as new ones,
+// one more each time. Its tags name the orders it was copied from; order ids
+// are unique across stores. → true | false; throws when it can't be known.
+const Q_ORIGINALS_HERE = `#graphql
+  query OriginalsHere($ids: [ID!]!) {
+    nodes(ids: $ids) { id }
+  }`;
+async function originalIsHere(ctx, o, tagPrefix) {
+  const re = new RegExp(`^${tagPrefix}-(\\d+)$`);
+  const type = tagPrefix === "zss-draft" ? "DraftOrder" : "Order";
+  const ids = (o.tags || []).map((t) => re.exec(t)?.[1]).filter(Boolean).map((n) => `gid://shopify/${type}/${n}`);
+  if (!ids.length) return false;
+  const d = await gql(ctx.target, Q_ORIGINALS_HERE, { ids });
+  if ((d?.nodes || []).some((n) => n?.id)) return true;
+  // Without read_all_orders Shopify hides this store's orders older than 60
+  // days, so "not found" proves nothing for an old one.
+  if (type === "Order" && o.processedAt && Date.now() - new Date(o.processedAt).getTime() > 55 * 864e5) {
+    ctx._targetAllOrders ??= ((await gql(ctx.target, Q_APP_SCOPES))?.currentAppInstallation?.accessScopes || []).some(
+      (x) => x.handle === "read_all_orders",
+    );
+    if (!ctx._targetAllOrders) {
+      throw new Error("it is a copy of an older order, and this store hasn't approved reading its full order history yet. Open ZS Store Sync & Backup here, approve, then run Orders again");
+    }
+  }
+  return false;
+}
+
 async function alreadyCopied(ctx, o, { tagPrefix, query, root }) {
+  if (await originalIsHere(ctx, o, tagPrefix)) return true;
   const tag = sourceTag(tagPrefix, o.id);
   // made by this run, or by a recent one the search doesn't show yet
   ctx._copiedTags ??= new Set();
@@ -4146,11 +4573,6 @@ const M_ORDER_CREATE = `#graphql
     }
   }`;
 
-const Q_TARGET_VARIANTS_BY_SKU = `#graphql
-  query OrderVariantBySku($q: String!) {
-    productVariants(first: 10, query: $q) { edges { node { id sku } } }
-  }`;
-
 const Q_TARGET_PRODUCT_VARIANT_TITLES = `#graphql
   query OrderProductVariants($identifier: ProductIdentifierInput!) {
     productByIdentifier(identifier: $identifier) {
@@ -4174,8 +4596,7 @@ async function targetVariantForLine(ctx, li) {
   let id = null;
   try {
     if (sku) {
-      const d = await gql(ctx.target, Q_TARGET_VARIANTS_BY_SKU, { q: `sku:${qv(sku)}` });
-      id = (d?.productVariants?.edges || []).find((e) => e.node.sku?.trim() === sku)?.node.id || null;
+      id = (await targetVariantsWithSku(ctx, sku))[0] || null;
     }
     if (!id && handle) {
       const d = await gql(ctx.target, Q_TARGET_PRODUCT_VARIANT_TITLES, { identifier: { handle } });
@@ -4303,6 +4724,17 @@ async function currencyDiffers(ctx) {
 // Pages through a connection lazily, so a store with years of orders isn't
 // loaded into memory before the first one is copied (and a run that reaches
 // its quota stops reading).
+// Every item of a connection, one page in memory at a time. The caller's loop
+// checks the plan limit and Stop, so nothing past them is read.
+async function* eachItem(admin, query, rootKey, variables, onPage) {
+  let n = 0;
+  for await (const page of pages(admin, query, rootKey, variables)) {
+    n += page.length;
+    onPage(n);
+    yield* page;
+  }
+}
+
 async function* pages(admin, query, rootKey, variables = {}) {
   let cursor = null;
   do {
@@ -4377,7 +4809,7 @@ async function migrateOrders(ctx) {
       // Never create when we couldn't check: a re-run would add a duplicate
       // order, and orders have no unique key that would stop it.
       counters.failed++;
-      onLog(`✕ Couldn't check whether ${o.name} was already copied — ${String(err.message).slice(0, 100)}`);
+      onLog(`✕ Couldn't check whether ${o.name} was already copied — ${String(err.message).slice(0, 240)}`);
       continue;
     }
 
@@ -4600,7 +5032,7 @@ async function migrateDraftOrders(ctx) {
       // Never create when we couldn't check: a re-run would add a duplicate
       // order, and orders have no unique key that would stop it.
       counters.failed++;
-      onLog(`✕ Couldn't check whether ${o.name} was already copied — ${String(err.message).slice(0, 100)}`);
+      onLog(`✕ Couldn't check whether ${o.name} was already copied — ${String(err.message).slice(0, 240)}`);
       continue;
     }
 
@@ -4738,8 +5170,11 @@ async function updateRedirect(ctx, existingRedirect, r) {
     onLog(`↪︎ Skipped (unchanged): ${r.path}`);
     return;
   }
-  if (ctx.backup) {
-    await ctx.backup.raw("redirect", existingRedirect.id, r.path, { path: existingRedirect.path, target: existingRedirect.target });
+  if (
+    ctx.backup &&
+    !(await ctx.backup.raw("redirect", existingRedirect.id, r.path, { path: existingRedirect.path, target: existingRedirect.target }))
+  ) {
+    return;
   }
   try {
     const upd = await gql(target, M_REDIRECT_UPDATE, {
@@ -5141,7 +5576,10 @@ async function migrateBlogPosts(ctx) {
             await sleep(160);
             continue;
           }
-          if (ctx.backup) await ctx.backup.article(existingArticleId, a.title, articleNoBlog);
+          if (ctx.backup && !(await ctx.backup.article(existingArticleId, a.title, articleNoBlog))) {
+            await sleep(160);
+            continue;
+          }
           const sent = await sendDroppingBadMetafields(
             ctx,
             a.title,
@@ -5456,7 +5894,10 @@ async function migrateMenus(ctx) {
         );
         continue;
       }
-      if (ctx.backup) await ctx.backup.menu(existingMenuId, m.title);
+      if (ctx.backup && !(await ctx.backup.menu(existingMenuId, m.title))) {
+        await sleep(180);
+        continue;
+      }
       try {
         // this store's own account links (Orders, Profile) in the menu being
         // replaced: kept, since the source's can't be sent here
@@ -5720,10 +6161,9 @@ async function discountItemsInput(ctx, items) {
     }
     for (const v of items.productVariants?.nodes || []) {
       if (!v.sku) return { error: "a variant without a SKU can't be matched" };
-      const d = await gql(ctx.target, Q_TARGET_VARIANT_BY_SKU, {
-        q: `sku:${qv(v.sku)}`,
-      });
-      const id = exactSkuHit(d?.productVariants?.edges, v.sku)?.id || ctx.placeholder?.("sku", v.sku.trim());
+      const ids = await targetVariantsWithSku(ctx, v.sku);
+      if (ids.length > 1) return { error: `SKU ${v.sku} is on several variants of this store` };
+      const id = ids[0] || ctx.placeholder?.("sku", v.sku.trim());
       if (!id) return { error: `variant SKU "${v.sku}" isn't on this store yet` };
       productVariantsToAdd.push(id);
     }
@@ -6642,6 +7082,7 @@ async function migrateGiftCards(ctx) {
   const { source, target, onLog, counters, consume } = ctx;
   let cards;
   let copied;
+  const cardsHere = new Set();
   try {
     cards = await fetchAll(source, Q_GIFT_CARDS, "giftCards", {}, (n) => onLog(`Fetched ${n} gift cards…`));
     copied = new Set();
@@ -6653,6 +7094,7 @@ async function migrateGiftCards(ctx) {
       // (undo.server.js, lib/gift-card-note.js undoneGiftCardNote), so its
       // source card is copied again.
       for (const m of giftCardMarks(g.note)) copied.add(m);
+      cardsHere.add(String(g.id).split("/").pop());
     }
   } catch (err) {
     if (NEEDS_PERMISSION.test(err.message)) {
@@ -6686,6 +7128,13 @@ async function migrateGiftCards(ctx) {
     if (g.expiresOn && g.expiresOn < today) {
       counters.skipped++;
       onLog(`↪︎ Skipped ${label} — expired on ${g.expiresOn}`);
+      continue;
+    }
+    // a card that is itself a copy of one of this store's cards: copying it
+    // back would hand out the same money a second time
+    if (giftCardMarks(g.note).some((m) => cardsHere.has(m))) {
+      counters.skipped++;
+      onLog(`↪︎ Skipped ${label} — it is a copy of a gift card this store already has`);
       continue;
     }
     if (copied.has(sid)) {
@@ -6808,8 +7257,11 @@ async function migratePolicies(ctx) {
       counters.skipped++;
       continue;
     }
-    if (ctx.backup && existing.trim() && tgtIds.get(p.type)) {
-      await ctx.backup.raw("policy", tgtIds.get(p.type), label, { type: p.type, body: existing });
+    if (
+      ctx.backup && existing.trim() && tgtIds.get(p.type) &&
+      !(await ctx.backup.raw("policy", tgtIds.get(p.type), label, { type: p.type, body: existing }))
+    ) {
+      continue;
     }
     try {
       const d = await gql(target, M_SHOP_POLICY_UPDATE, { shopPolicy: { type: p.type, body: p.body } });
@@ -7175,8 +7627,8 @@ async function migrateTheme(ctx) {
 //
 //  Reads what an existing target item looks like just before a sync writes to
 //  it, and hands a snapshot to onBackup when the write would change something.
-//  A failed read never blocks the sync, but it is logged, so the merchant knows
-//  that item has no backup.
+//  An item whose backup can't be read or saved (after two more tries) is left
+//  as it is: the sync promised it could be put back.
 // ═════════════════════════════════════════════════════════════════════════════
 const Q_BACKUP_PRODUCT = `#graphql
   query BackupProduct($id: ID!, $keys: [String!], $cursor: String, $vfirst: Int!, $vkeys: [String!], $vmfFirst: Int!) {
@@ -7275,89 +7727,86 @@ const Q_BACKUP_MENU = `#graphql
 const mfKeys = (mfs) => (mfs || []).map((m) => `${m.namespace}.${m.key}`).slice(0, 250);
 
 function makeBackupRecorder(ctx, onBackup) {
-  const failed = (label, err) =>
-    ctx.onLog(`  ⚠ No backup for ${label} — ${String(err?.message || err).slice(0, 100)}`);
+  // → false; the caller then doesn't write this item
+  const failed = (label, err) => {
+    ctx.counters.failed++;
+    ctx.onLog(`✕ Left as it was: ${label} — a backup of it couldn't be saved (${String(err?.message || err).slice(0, 100)})`);
+    return false;
+  };
+  // keep: reads and saves one backup. → true once it is done (or not needed)
+  const attempt = async (label, keep) => {
+    for (let n = 1; ; n++) {
+      try {
+        await keep();
+        return true;
+      } catch (err) {
+        if (n >= 3) return failed(label, err);
+        await sleep(1000 * n);
+      }
+    }
+  };
+  const save = onBackup;
   return {
-    async product(gid, label, input, variantFields) {
-      try {
-        let cursor = null;
-        let tp = null;
-        const edges = [];
-        // variant metafield keys the sync writes; fewer variants per page when
-        // there are any, to keep the query under Shopify's cost limit
-        const vkeys = [...new Set(variantFields.flatMap((f) => (f.metafields || []).map((m) => `${m.namespace}.${m.key}`)))].slice(0, 50);
-        const vfirst = vkeys.length ? Math.max(5, Math.floor(600 / (vkeys.length + 2))) : 250;
-        for (let page = 0; page < 500; page++) {
-          const d = await gql(ctx.target, Q_BACKUP_PRODUCT, {
-            id: gid,
-            keys: mfKeys(input.metafields),
-            cursor,
-            vfirst: Math.min(vfirst, 250),
-            vkeys,
-            vmfFirst: Math.max(1, vkeys.length),
-          });
-          if (!d?.product) return;
-          if (!tp) tp = d.product;
-          edges.push(...(d.product.variants?.edges || []));
-          cursor = d.product.variants?.pageInfo?.hasNextPage ? d.product.variants.pageInfo.endCursor : null;
-          if (!cursor) break;
-        }
-        const snap = productSnapshot({ ...tp, variants: { edges } }, input.metafields, vkeys);
-        if (productWouldChange(snap, input, variantFields)) await onBackup("product", gid, label, snap);
-      } catch (err) {
-        failed(label, err);
+    failed,
+    product: (gid, label, input, variantFields) => attempt(label, async () => {
+      let cursor = null;
+      let tp = null;
+      const edges = [];
+      // variant metafield keys the sync writes; fewer variants per page when
+      // there are any, to keep the query under Shopify's cost limit
+      const vkeys = [...new Set(variantFields.flatMap((f) => (f.metafields || []).map((m) => `${m.namespace}.${m.key}`)))].slice(0, 50);
+      const vfirst = vkeys.length ? Math.max(5, Math.floor(600 / (vkeys.length + 2))) : 250;
+      for (let page = 0; page < 500; page++) {
+        const d = await gql(ctx.target, Q_BACKUP_PRODUCT, {
+          id: gid,
+          keys: mfKeys(input.metafields),
+          cursor,
+          vfirst: Math.min(vfirst, 250),
+          vkeys,
+          vmfFirst: Math.max(1, vkeys.length),
+        });
+        if (!d?.product) return;
+        if (!tp) tp = d.product;
+        edges.push(...(d.product.variants?.edges || []));
+        cursor = d.product.variants?.pageInfo?.hasNextPage ? d.product.variants.pageInfo.endCursor : null;
+        if (!cursor) break;
       }
-    },
-    async collection(gid, label, input, newRuleSet, newStatusConditions) {
-      try {
-        const d = await gql(ctx.target, Q_BACKUP_COLLECTION, { id: gid, keys: mfKeys(input.metafields) });
-        if (!d?.collection) return;
-        const snap = collectionSnapshot(d.collection, input.metafields);
-        if (collectionWouldChange(snap, input, newRuleSet, newStatusConditions, { metaobjectIds: ctx._ruleMetaobjectIds })) {
-          await onBackup("collection", gid, label, snap);
-        }
-      } catch (err) {
-        failed(label, err);
+      const snap = productSnapshot({ ...tp, variants: { edges } }, input.metafields, vkeys);
+      if (productWouldChange(snap, input, variantFields)) await save("product", gid, label, snap);
+    }),
+    collection: (gid, label, input, newRuleSet, newStatusConditions) => attempt(label, async () => {
+      const d = await gql(ctx.target, Q_BACKUP_COLLECTION, { id: gid, keys: mfKeys(input.metafields) });
+      if (!d?.collection) return;
+      const snap = collectionSnapshot(d.collection, input.metafields);
+      if (collectionWouldChange(snap, input, newRuleSet, newStatusConditions, { metaobjectIds: ctx._ruleMetaobjectIds })) {
+        await save("collection", gid, label, snap);
       }
-    },
-    async page(gid, label, input) {
-      try {
-        const d = await gql(ctx.target, Q_BACKUP_PAGE, { id: gid, keys: mfKeys(input.metafields) });
-        if (!d?.page) return;
-        const snap = pageSnapshot(d.page, input.metafields);
-        if (pageWouldChange(snap, input)) await onBackup("page", gid, label, snap);
-      } catch (err) {
-        failed(label, err);
-      }
-    },
-    async article(gid, label, input) {
-      try {
-        const d = await gql(ctx.target, Q_BACKUP_ARTICLE, { id: gid, keys: mfKeys(input.metafields) });
-        if (!d?.article) return;
-        const snap = articleSnapshot(d.article, input.metafields);
-        if (articleWouldChange(snap, input)) await onBackup("article", gid, label, snap);
-      } catch (err) {
-        failed(label, err);
-      }
-    },
+    }),
+    page: (gid, label, input) => attempt(label, async () => {
+      const d = await gql(ctx.target, Q_BACKUP_PAGE, { id: gid, keys: mfKeys(input.metafields) });
+      if (!d?.page) return;
+      const snap = pageSnapshot(d.page, input.metafields);
+      if (pageWouldChange(snap, input)) await save("page", gid, label, snap);
+    }),
+    article: (gid, label, input) => attempt(label, async () => {
+      const d = await gql(ctx.target, Q_BACKUP_ARTICLE, { id: gid, keys: mfKeys(input.metafields) });
+      if (!d?.article) return;
+      const snap = articleSnapshot(d.article, input.metafields);
+      if (articleWouldChange(snap, input)) await save("article", gid, label, snap);
+    }),
     // menus are replaced whole, so the whole menu is kept
-    async menu(gid, label) {
-      try {
-        const d = await gql(ctx.target, Q_BACKUP_MENU, { id: gid });
-        if (!d?.menu) return;
-        await onBackup("menu", gid, label, menuSnapshot(d.menu));
-      } catch (err) {
-        failed(label, err);
-      }
-    },
+    menu: (gid, label) => attempt(label, async () => {
+      const d = await gql(ctx.target, Q_BACKUP_MENU, { id: gid });
+      if (d?.menu) await save("menu", gid, label, menuSnapshot(d.menu));
+    }),
+    // Sales channels switched and products added to a collection:
+    // { channels: { published, unpublished } | null } or { addedProducts: [ids] }
+    placement: async (gid, label, { channels = null, addedProducts = [] }) =>
+      !channels && !addedProducts.length
+        ? true
+        : attempt(label, () => save("placement", gid, label, { channels, addedProducts })),
     // what the caller already read from this store (policy text, a redirect)
-    async raw(kind, gid, label, snap) {
-      try {
-        await onBackup(kind, gid, label, snap);
-      } catch (err) {
-        failed(label, err);
-      }
-    },
+    raw: (kind, gid, label, snap) => attempt(label, () => save(kind, gid, label, snap)),
   };
 }
 
@@ -7545,6 +7994,18 @@ const Q_SOURCE_ITEM_LEVELS = `#graphql
     }
   }`;
 
+// Which variant of this store each source variant of one product gives its
+// stock to: by title, else by a SKU only one variant on each side has.
+// → { to: Map(source → target), unsure: [source] }
+function stockTargets(sources, targets) {
+  const { updates, unsure } = matchVariants(
+    sources,
+    targets.filter((v) => v.inventoryItem?.id).map((v) => ({ ...v, id: v.inventoryItem.id })),
+    (v) => v.title || null,
+  );
+  return { to: new Map(updates.map((u) => [u.source, u.target])), unsure };
+}
+
 async function copyStockForNewProduct(ctx, sourceProductId, targetHandle, title) {
   try {
     if (!ctx._stockLocations) {
@@ -7588,11 +8049,13 @@ async function copyStockForNewProduct(ctx, sourceProductId, targetHandle, title)
     } while (cursor);
 
     const quantities = [];
+    const { to, unsure } = stockTargets(sourceVariants, targetVariants);
+    if (unsure.length) {
+      ctx.onLog(`  ⚠ ${title}: stock of ${unsure.length} variant(s) not copied — SKU ${unsure[0].sku} is on several of its variants`);
+    }
     for (const sv of sourceVariants) {
       if (!sv.inventoryItem?.tracked) continue;
-      const match =
-        targetVariants.find((v) => v.title === sv.title) ||
-        (sv.sku && targetVariants.find((v) => v.sku === sv.sku));
+      const match = to.get(sv);
       if (!match?.inventoryItem?.id) continue;
       for (const level of sv.inventoryItem.inventoryLevels?.nodes || []) {
         const location = locationFor(level.location?.name);
@@ -7678,6 +8141,18 @@ async function migrateInventory(ctx) {
     return targetVariants.get(handle);
   };
 
+  // all source variants of a product: needed to tell whether a SKU is shared
+  const sourceVariantsOf = new Map();
+  for (const item of items) {
+    const v = item.variants?.nodes?.[0];
+    const h = v?.product?.handle;
+    if (!h) continue;
+    if (!sourceVariantsOf.has(h)) sourceVariantsOf.set(h, []);
+    sourceVariantsOf.get(h).push(v);
+  }
+  const matches = new Map(); // handle → stockTargets
+  const toldSku = new Set();
+
   for (const item of items) {
     // migrate: each stock write is billed, so quota is checked; sync: stock
     // updates are free like other sync updates (lib/sync-billing.js)
@@ -7695,10 +8170,19 @@ async function migrateInventory(ctx) {
     }
 
     try {
-      const candidates = await variantsOf(variant.product.handle);
-      const match =
-        candidates.find((v) => v.title === variant.title) ||
-        (variant.sku && candidates.find((v) => v.sku === variant.sku));
+      const { handle } = variant.product;
+      if (!matches.has(handle)) matches.set(handle, stockTargets(sourceVariantsOf.get(handle), await variantsOf(handle)));
+      const { to, unsure } = matches.get(handle);
+      if (unsure.includes(variant)) {
+        counters.failed++;
+        const key = `${handle}|${variant.sku}`;
+        if (!toldSku.has(key)) {
+          toldSku.add(key);
+          onLog(`✕ Stock not copied: ${variant.product.title} — SKU ${variant.sku} is on several of its variants, so it isn't clear which one is meant. Nothing was changed; give each variant its own SKU.`);
+        }
+        continue;
+      }
+      const match = to.get(variant);
       if (!match) {
         counters.skipped++;
         onLog(`↪︎ Skipped (not on this store): ${name}`);
@@ -7714,21 +8198,32 @@ async function migrateInventory(ctx) {
 
       const quantities = [];
       const unmatched = [];
+      let unread = false;
       for (const { node: level } of item.inventoryLevels?.edges || []) {
         const location = locationFor(level.location?.name);
         if (!location) {
           unmatched.push(level.location?.name);
           continue;
         }
+        const quantity = level.quantities?.[0]?.quantity;
+        if (quantity == null) {
+          unread = true; // never taken for 0
+          continue;
+        }
         quantities.push({
           inventoryItemId: match.inventoryItem.id,
           locationId: location.id,
-          quantity: level.quantities?.[0]?.quantity ?? 0,
+          quantity,
           changeFromQuantity: null,
         });
       }
       if (unmatched.length) {
         onLog(`  ⚠ No location named ${unmatched.join(", ")} on this store — ${name}`);
+      }
+      if (unread) {
+        counters.failed++;
+        onLog(`✕ Stock failed: ${name} — the source store didn't give its quantity; nothing was changed`);
+        continue;
       }
       if (!quantities.length) {
         counters.skipped++;
@@ -8018,6 +8513,7 @@ async function migrateTranslations(ctx) {
       try {
         resources = await fetchAll(source, Q_SOURCE_TRANSLATIONS, "translatableResources", { type, locale });
       } catch (err) {
+        if (err.stopped) throw err;
         onLog(`↪︎ ${type.toLowerCase()} translations not readable — ${String(err.message).slice(0, 100)}`);
         continue;
       }
@@ -8193,6 +8689,8 @@ export async function runMigration({
   // products(query:) string narrowing which source products are copied
   // Fired with the gid of every item created, for Undo.
   onCreated = () => {},
+  // writes the recorded ids down now rather than with the next batch
+  saveCreated = async () => {},
   productQuery = null,
   // true once the merchant pressed Stop. Every module already checks quota
   // before each item, so stopping goes through those same checks.
@@ -8212,11 +8710,22 @@ export async function runMigration({
   // per-pairing memory of which source media a sync added as which product
   // media here: { load(sourceIds) → Promise<Map>, save([{ sourceId, targetId }]) }
   mediaLinks = null,
+  // which product here is the copy of which source product (ProductLink):
+  // { get(sourceGid) → { targetGid, unfinished } | null, sourceOf(targetGid) →
+  //   sourceGid | null, save(sourceGid, targetGid, { unfinished }?) }
+  productLinks = null,
   // (type, withinMs) => Promise<[gid]>: items of that kind ("Order",
   // "DraftOrder") StoreSync created on this store lately (JobCreatedItem)
   recentCreatedItems = null,
 }) {
   const dryRun = mode === "dryrun";
+  // Stop also works while a long list of the source store is being read.
+  const realSource = source;
+  source = {
+    graphql: (query, options) => realSource.graphql(query, options),
+    refresh: realSource.refresh ? () => realSource.refresh() : undefined,
+    shouldStop,
+  };
   // A dry run must never write, whatever a module tries: mutations are refused
   // here rather than trusting every code path to check.
   if (dryRun) {
@@ -8293,6 +8802,7 @@ export async function runMigration({
         onLog(`↪︎ Skipped (quota reached, not created): ${name}`);
       }
     },
+    saveCreated,
     // record a created item for Undo without counting it against quota
     // (a market's catalog, a company's price list...)
     record: (gid) => {
@@ -8322,6 +8832,7 @@ export async function runMigration({
     pairingKey,
     isCreatedItem,
     mediaLinks,
+    productLinks,
     recentCreatedItems,
     options: options || {},
     priceRule: ruleIsActive(priceRule) ? priceRule : null,
@@ -8373,7 +8884,9 @@ export async function runMigration({
     try {
       await RUNNERS[t](ctx);
     } catch (err) {
-      if (countsAsModuleFailure(err, dryRun)) {
+      if (err?.stopped) {
+        /* the merchant pressed Stop: said once, below */
+      } else if (countsAsModuleFailure(err, dryRun)) {
         // a whole step that stopped is a failure: the run ends "partial"
         moduleFailed = true;
         counters.failed++;

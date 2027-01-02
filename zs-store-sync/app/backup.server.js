@@ -146,6 +146,19 @@ const M_REDIRECT_UPDATE = `#graphql
     urlRedirectUpdate(id: $id, urlRedirect: $redirect) { urlRedirect { id } userErrors { field message } }
   }`;
 
+const M_PUBLISH = `#graphql
+  mutation RestorePublish($id: ID!, $input: [PublicationInput!]!) {
+    publishablePublish(id: $id, input: $input) { userErrors { field message } }
+  }`;
+const M_UNPUBLISH = `#graphql
+  mutation RestoreUnpublish($id: ID!, $input: [PublicationInput!]!) {
+    publishableUnpublish(id: $id, input: $input) { userErrors { field message } }
+  }`;
+const M_COLLECTION_REMOVE_PRODUCTS = `#graphql
+  mutation RestoreColRemove($id: ID!, $productIds: [ID!]!) {
+    collectionRemoveProducts(id: $id, productIds: $productIds) { userErrors { field message } }
+  }`;
+
 const GONE = /not found|does not exist|doesn't exist|can't be found|invalid id/i;
 const errs = (list) =>
   (list || []).map((e) => (e.field ? `${[].concat(e.field).join(".")}: ${e.message}` : e.message)).join(" | ").slice(0, 300);
@@ -294,6 +307,28 @@ export async function restoreOne(admin, row, ctx = {}) {
     if (d?.urlRedirectUpdate?.userErrors?.length) return { ok: false, error: errs(d.urlRedirectUpdate.userErrors) };
     return { ok: true };
   }
+  // sales channels a sync switched, and products it added to a collection
+  // (this row's gid ends in "?products" then)
+  if (row.kind === "placement") {
+    const id = row.gid.split("?")[0];
+    const input = (ids) => ids.map((publicationId) => ({ publicationId }));
+    const problems = [];
+    const { published = [], unpublished = [] } = snap.channels || {};
+    if (published.length) {
+      const d = await gql(admin, M_UNPUBLISH, { id, input: input(published) });
+      if (d?.publishableUnpublish?.userErrors?.length) problems.push(errs(d.publishableUnpublish.userErrors));
+    }
+    if (unpublished.length) {
+      const d = await gql(admin, M_PUBLISH, { id, input: input(unpublished) });
+      if (d?.publishablePublish?.userErrors?.length) problems.push(errs(d.publishablePublish.userErrors));
+    }
+    const added = snap.addedProducts || [];
+    for (let i = 0; i < added.length; i += 250) {
+      const d = await gql(admin, M_COLLECTION_REMOVE_PRODUCTS, { id, productIds: added.slice(i, i + 250) });
+      if (d?.collectionRemoveProducts?.userErrors?.length) problems.push(errs(d.collectionRemoveProducts.userErrors));
+    }
+    return { ok: !problems.length, error: problems.join(" | ") || undefined };
+  }
   // store metafields, and metafields a sync's reference pass linked late
   if (row.kind === "shopMetafields" || row.kind === "referenceMetafields") {
     const problems = await restoreMetafields(admin, metafieldRestore(row.gid, snap.metafields));
@@ -372,7 +407,7 @@ async function runRestore(restoreJobId, targetJobId, shop) {
           data: { logJson: safeLogsJson(logs) },
         });
       }
-      const label = `${row.kind} ${row.label || row.gid.split("/").pop()}`;
+      const label = `${row.kind === "placement" ? "sales channels / collection products of" : row.kind} ${row.label || row.gid.split("/").pop()}`;
       try {
         const r = await restoreOne(admin, row, ctx);
         if (r.ok) {

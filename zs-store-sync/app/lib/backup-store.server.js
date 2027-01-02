@@ -23,6 +23,9 @@ function r2Config() {
   };
 }
 
+// storage that stops answering is an error, not an endless wait
+const CALL_TIMEOUT_MS = 5 * 60 * 1000;
+
 const encKey = (key) => key.split("/").map(encodeURIComponent).join("/");
 
 function r2Store(cfg) {
@@ -31,7 +34,7 @@ function r2Store(cfg) {
     for (let attempt = 1; ; attempt++) {
       let res;
       try {
-        res = await cfg.client.fetch(u, init);
+        res = await cfg.client.fetch(u, { ...init, signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
       } catch (err) {
         if (attempt < 4) {
           await new Promise((r) => setTimeout(r, 500 * attempt));

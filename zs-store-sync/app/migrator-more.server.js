@@ -16,12 +16,13 @@ import {
   sleep,
   fetchAll,
   errText,
-  qv,
   NEEDS_PERMISSION,
   metafieldsInput,
+  targetCustomerIdByEmail,
+  targetVariantsWithSku,
 } from "./migrator.server.js";
 import { locationSkipReason, findTargetLocation, locationAddInput, pickupInput } from "./lib/locations-core.js";
-import { exactSkuHit } from "./lib/sku-match.js";
+import { onlySkuHit } from "./lib/sku-match.js";
 import { zoneInput, mapLocationIds, carrierKey, variantKeys, newZoneId } from "./lib/shipping-core.js";
 import {
   optionCreateInput,
@@ -88,11 +89,6 @@ const Q_TARGET_MORE_VARIANTS = `#graphql
     product(id: $id) { variants(first: 250, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { id title sku } } }
   }`;
 
-const Q_TARGET_VARIANT_SKU = `#graphql
-  query MoreTVSku($q: String!) {
-    productVariants(first: 10, query: $q) { nodes { id sku } }
-  }`;
-
 async function targetProduct(ctx, handle) {
   ctx._tp = ctx._tp || new Map();
   if (!ctx._tp.has(handle)) {
@@ -116,12 +112,15 @@ async function targetVariantId(ctx, v) {
     const p = await targetProduct(ctx, h);
     const list = nodes(p?.variants);
     // SKU first: titles can repeat or differ between stores, a SKU is exact
-    const hit = (v.sku && exactSkuHit(list, v.sku)) || list.find((x) => x.title === v.title);
+    const hit = (v.sku && onlySkuHit(list, v.sku)) || list.find((x) => x.title === v.title);
     if (hit) return hit.id;
+    // the product is here without this variant: another product with the same
+    // SKU isn't it
+    if (p) return null;
   }
   if (v?.sku) {
-    const d = await gql(ctx.target, Q_TARGET_VARIANT_SKU, { q: `sku:${qv(v.sku)}` });
-    return exactSkuHit(nodes(d?.productVariants), v.sku)?.id || null;
+    const ids = await targetVariantsWithSku(ctx, v.sku);
+    return ids.length === 1 ? ids[0] : null;
   }
   return null;
 }
@@ -689,16 +688,20 @@ async function migrateShippingLegacy(ctx) {
         await sleep(200);
       }
     }
-    if (!added && !p.default) {
-      // keep product links of an existing custom profile current
+    if (!added && !p.default && ctx.mode === "sync" && !ctx.dryRun) {
+      // keep product links of an existing custom profile current (a sync only:
+      // Migrate leaves what is already on this store as it is)
+      let why = "";
       try {
         const { ids } = await profileVariantIds(ctx, p.id);
-        for (let i = 0; i < ids.length && !ctx.dryRun; i += 250) {
-          await mutate(ctx, M_PROFILE_UPDATE, { id: tDetail.id, profile: { variantsToAssociate: ids.slice(i, i + 250) } }, "deliveryProfileUpdate");
+        for (let i = 0; i < ids.length && !why; i += 250) {
+          const r = await mutate(ctx, M_PROFILE_UPDATE, { id: tDetail.id, profile: { variantsToAssociate: ids.slice(i, i + 250) } }, "deliveryProfileUpdate");
+          why = errText(r.errs);
         }
-      } catch {
-        /* products stay as they are */
+      } catch (err) {
+        why = short(err);
       }
+      if (why) onLog(`  ⚠ ${label}: its products weren't all linked to it — ${why}`);
     }
   }
   onLog("  Local delivery areas, packages and shipping label settings aren't open to apps — see Manual steps.");
@@ -1693,11 +1696,6 @@ async function reportExistingCompanyGaps(ctx, c, targetCompanyId) {
 const Q_PAYMENT_TERMS = `#graphql
   query MoreTerms { paymentTermsTemplates { id name } }`;
 
-const Q_CUSTOMER_BY_EMAIL = `#graphql
-  query MoreCustomerByEmail($q: String!) {
-    customers(first: 1, query: $q) { nodes { id } }
-  }`;
-
 const M_COMPANY_CREATE = `#graphql
   mutation MoreCompanyCreate($input: CompanyCreateInput!) {
     companyCreate(input: $input) {
@@ -1748,6 +1746,7 @@ export async function migrateB2B(ctx) {
   try {
     list = await fetchAll(source, Q_COMPANY_LIST, "companies");
   } catch (err) {
+    if (err.stopped) throw err;
     if (permissionStop(ctx, err, "B2B companies")) return;
     onLog(`⚠ The source store has no B2B companies to read (B2B needs Shopify Plus): ${short(err)}`);
     return;
@@ -1859,8 +1858,8 @@ export async function migrateB2B(ctx) {
       for (const ct of contacts) {
         const email = ct.customer?.defaultEmailAddress?.emailAddress;
         if (!email) continue;
-        const found = await gql(target, Q_CUSTOMER_BY_EMAIL, { q: `email:${qv(email)}` });
-        const customerId = nodes(found?.customers)[0]?.id;
+        // exactly this address: a search also finds similar ones
+        const customerId = await targetCustomerIdByEmail(target, email);
         if (!customerId) {
           missing++;
           continue;

@@ -41,20 +41,29 @@ export function guardsFormError(input = {}) {
 
 // Pick the target variant for a source item: SKU first, then barcode.
 // candidatesBySku / candidatesByBarcode: arrays of target variants found.
-// → { match } | { skip: reason }
-export function pickTargetVariant({ sku, barcode, candidatesBySku = [], candidatesByBarcode = [] }) {
+// sourceSkuCount / sourceBarcodeCount: variants of the source store carrying
+// it. When it isn't on exactly one variant on both sides, only isCounterpart
+// (same product handle, same options) can tell which one is meant: otherwise
+// two source variants would write their stock to one variant here in turn.
+// → { match } | { skip: reason, ambiguous?: true, code? }
+export function pickTargetVariant({
+  sku, barcode, candidatesBySku = [], candidatesByBarcode = [],
+  sourceSkuCount = 1, sourceBarcodeCount = 1, isCounterpart = () => false,
+}) {
   const s = String(sku || "").trim();
   const b = String(barcode || "").trim();
-  if (s) {
-    const exact = candidatesBySku.filter((v) => String(v.sku || "").trim() === s);
-    if (exact.length === 1) return { match: exact[0] };
-    if (exact.length > 1) return { skip: `SKU ${s} is on ${exact.length} variants on this store` };
-  }
-  if (b) {
-    const exact = candidatesByBarcode.filter((v) => String(v.barcode || "").trim() === b);
-    if (exact.length === 1) return { match: exact[0] };
-    if (exact.length > 1) return { skip: `barcode ${b} is on ${exact.length} variants on this store` };
-  }
+  const pick = (code, exact, onSource) => {
+    if (!exact.length) return null;
+    if (exact.length === 1 && onSource <= 1) return { match: exact[0] };
+    const own = exact.filter(isCounterpart);
+    if (own.length === 1) return { match: own[0] };
+    const where = exact.length > 1 ? `${exact.length} variants on this store` : `${onSource} variants on the source store`;
+    return { skip: `${code} is on ${where}`, ambiguous: true, code };
+  };
+  const hit =
+    (s && pick(`SKU ${s}`, candidatesBySku.filter((v) => String(v.sku || "").trim() === s), sourceSkuCount)) ||
+    (b && pick(`barcode ${b}`, candidatesByBarcode.filter((v) => String(v.barcode || "").trim() === b), sourceBarcodeCount));
+  if (hit) return hit;
   if (!s && !b) return { skip: "no SKU or barcode to match by" };
   return { skip: "no variant with this SKU or barcode on this store" };
 }
@@ -64,6 +73,7 @@ export function pickTargetVariant({ sku, barcode, candidatesBySku = [], candidat
 //   sourceLevels: [{ locationId, available }] | null   (null = source errored)
 //   target: { inventoryItemId, levels: { [locationId]: quantity } } | null
 //   skip?: reason                                      (already decided)
+//   approved?: true      the merchant said this change is right (one time)
 // }]
 // locationMap: { [sourceLocationId]: targetLocationId | "" }
 // → { writes: [{ inventoryItemId, locationId, quantity, from, label }],
@@ -121,10 +131,10 @@ export function planInventoryWrites(items, locationMap, guards = DEFAULT_GUARDS)
         continue;
       }
       const change = Math.abs(quantity - (from ?? 0));
-      if (change > g.maxUnitChange && !pause) {
+      if (change > g.maxUnitChange && !pause && !item.approved) {
         pause = `${label} would change by ${change} units (your limit is ${g.maxUnitChange})`;
       }
-      if ((from ?? 0) > 0 && quantity === 0) zeroing++;
+      if ((from ?? 0) > 0 && quantity === 0 && !item.approved) zeroing++;
       writes.push({ inventoryItemId: item.target.inventoryItemId, locationId, quantity, from, label });
     }
   }
@@ -159,9 +169,15 @@ export function cleanLocationMap(map, sourceLocations, targetLocations) {
   return out;
 }
 
+// How often a stock change is tried before it is given up (and shown in the
+// activity list). A store that doesn't answer gets more than a day; a write
+// Shopify refuses each time won't start to work by itself.
+export const MAX_TRIES = { temporary: 30, refused: 5 };
+
 // Claimed live-stock queue rows to put back (same item, same queue time) when
-// the tick can't go on — e.g. no admin token for one of the stores.
-export function requeueRows(rows) {
+// they can't be written now. With `now`, as one more failed try: it waits 2,
+// 4, 8 … minutes, at most an hour.
+export function requeueRows(rows, now = null) {
   return (rows || [])
     .filter((r) => r?.ownerShop && r.sourceShop && r.inventoryItemId != null)
     .map((r) => ({
@@ -169,5 +185,13 @@ export function requeueRows(rows) {
       sourceShop: r.sourceShop,
       inventoryItemId: String(r.inventoryItemId),
       ...(r.createdAt ? { createdAt: r.createdAt } : {}),
+      ...(now
+        ? {
+            attempts: (r.attempts || 0) + 1,
+            notBefore: new Date(now.getTime() + Math.min(2 ** ((r.attempts || 0) + 1), 60) * 60000),
+          }
+        : r.attempts
+          ? { attempts: r.attempts }
+          : {}),
     }));
 }

@@ -7,6 +7,13 @@ export function sameSku(a, b) {
   return x !== "" && x === String(b ?? "").trim();
 }
 
+// The node with exactly this SKU when there is only one; null when none has it
+// or several do (then it isn't known which one is meant).
+export function onlySkuHit(nodes, sku) {
+  const hits = (nodes || []).map((n) => n?.node ?? n).filter((v) => sameSku(v?.sku, sku));
+  return hits.length === 1 ? hits[0] : null;
+}
+
 // First node whose sku equals `sku`, or null. `nodes` may be plain nodes or
 // connection edges ({ node }).
 export function exactSkuHit(nodes, sku) {

@@ -14,11 +14,12 @@ import { backupWriter, purgeOldBackups } from "./backup.server";
 import { parsePriceRule, ruleIsActive, describePriceRule } from "./lib/price-rules.js";
 import { planHas } from "./lib/plan-features.js";
 import { redactPII, redactCustomerFromLogs } from "./redact.server";
-import { notifyScheduledRun, shouldNotifyForJob } from "./notify.server";
+import { notifyScheduledRun, shouldNotifyForJob, onlyProblems } from "./notify.server";
 import { productSearchQuery } from "./lib/product-filter";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { logChunksToWrite, mergeLogTail, LOG_TRIMMED } from "./lib/log-chunks.js";
 import { createdStamp, isCreatedForPairing } from "./lib/undo-gids.js";
+import { productLinks } from "./lib/product-links.server.js";
 import { instantSyncRequeueRows, REQUEUE_WINDOW_MS } from "./lib/instant-sync-requeue.js";
 
 // A "running" job whose row hasn't been touched in this long is considered
@@ -246,11 +247,14 @@ export async function startMigrationJob({
   return job.id;
 }
 
+// A run that only had items it could not copy is mailed about this rarely.
+const PROBLEM_MAIL_EVERY_MS = 3 * 24 * 60 * 60 * 1000;
+
 // ─── Tell the merchant, but only when there is something to tell ─────────────
 // Manual runs are never mailed about: the merchant is watching the screen. A
 // scheduled run is mailed only when it failed or actually created something,
 // so a nightly sync over an unchanged catalogue stays silent.
-async function notifyIfScheduled(scheduleId, jobId) {
+export async function notifyIfScheduled(scheduleId, jobId) {
   if (!scheduleId) return;
   try {
     const [schedule, job] = await Promise.all([
@@ -259,6 +263,16 @@ async function notifyIfScheduled(scheduleId, jobId) {
     ]);
     if (!schedule?.notify || !schedule.notifyEmail) return;
     if (!shouldNotifyForJob(job)) return;
+    if (onlyProblems(job)) {
+      const { count } = await db.syncSchedule.updateMany({
+        where: {
+          id: scheduleId,
+          OR: [{ lastProblemMailAt: null }, { lastProblemMailAt: { lt: new Date(Date.now() - PROBLEM_MAIL_EVERY_MS) } }],
+        },
+        data: { lastProblemMailAt: new Date() },
+      });
+      if (!count) return;
+    }
     await notifyScheduledRun({
       to: schedule.notifyEmail,
       shop: job.shop,
@@ -283,6 +297,8 @@ async function requeueInstantSync(job) {
         sourceShop: job.sourceShop,
         mode: "sync",
         scheduleId: null,
+        // instant syncs only: a manual sync that failed says nothing about them
+        instantSyncIds: { not: null },
         status: "failed",
         finishedAt: { gte: new Date(Date.now() - REQUEUE_WINDOW_MS) },
       },
@@ -470,7 +486,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
     const keepBackups = mode === "sync" && planHas(usage.plan, "backups");
     if (keepBackups) {
       await purgeOldBackups(shop).catch(() => {});
-      onLog("Backup on: anything this sync changes on existing products, collections, pages, blog posts, menus, redirects, store policies and store metafields can be restored from History for 30 days. Other data is overwritten without a backup.");
+      onLog("Backup on: anything this sync changes on existing products, collections, pages, blog posts, menus, redirects, store policies and store metafields, the sales channels it switches and the products it adds to collections can be restored from History for 30 days. An item whose backup can't be saved is left as it is. Images a sync adds are removed with Undo. Other data is overwritten without a backup.");
     }
 
     const result = await runMigration({
@@ -482,6 +498,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
       onLog,
       onConsume,
       onCreated: (gid) => createdGids.push({ gid, createdAt: stamp() }),
+      saveCreated: flushCreated,
       productQuery: productSearchQuery(productFilter),
       shouldStop: () => stopRequested,
       priceRule,
@@ -498,6 +515,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
             take: 2500,
           })
         ).map((r) => r.gid.split("?")[0]),
+      productLinks: productLinks(db, { shop, sourceShop }),
       mediaLinks: {
         load: async (sourceIds) => {
           const rows = await db.mediaLink.findMany({
