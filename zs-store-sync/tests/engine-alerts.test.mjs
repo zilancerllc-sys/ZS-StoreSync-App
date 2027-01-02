@@ -56,3 +56,12 @@ test("one failed backup after a good one isn't mailed", async () => {
   await SB.alertFailingBackups();
   assert.equal(mails.length, 0);
 });
+test("60 stores without an address don't keep the one after them from being told", async () => {
+  backup();
+  const rows = stub.db.tables.storeBackup;
+  for (let i = 0; i < 60; i++) rows.unshift({ ...rows.at(-1), id: `n${i}`, shop: `a${i}.myshopify.com`, alertEmail: null });
+  rows.at(-1).shop = "z.myshopify.com";
+  stub.db.tables.subscription.push({ id: "z", shop: "z.myshopify.com", plan: "starter", status: "active" });
+  for (let i = 0; i < 3; i++) await SB.alertFailingBackups();
+  assert.deepEqual(mails.map((m) => /z\.myshopify/.test(m.subject)), [true]);
+});

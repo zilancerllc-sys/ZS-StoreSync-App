@@ -136,3 +136,25 @@ test("an error about collections doesn't cost the metafields", async () => {
   assert.equal(w.sets.at(-1).input.metafields.length, 2);
   assert.equal(job.status, "partial");
 });
+
+test("while one product takes long, the restore keeps saying it is alive, so no other server starts it again", async () => {
+  const beats = [];
+  const real = globalThis.setInterval;
+  globalThis.setInterval = (fn, ms) => { beats.push({ fn, ms }); return real(() => {}, 1e9); };
+  try {
+    let w;
+    let seen;
+    w = await setup({ set: () => {
+      const job = w.db.tables.backupRestore.at(-1);
+      job.heartbeatAt = new Date(0);
+      beats[0]?.fn();
+      seen = job.heartbeatAt;
+      return null;
+    } });
+    await w.restore();
+    assert.ok(beats[0]?.ms <= 2 * 60000);
+    assert.ok(Date.now() - seen < 60000);
+  } finally {
+    globalThis.setInterval = real;
+  }
+});

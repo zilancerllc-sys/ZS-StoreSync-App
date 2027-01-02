@@ -344,6 +344,8 @@ async function failStaleRuns(shop) {
   });
 }
 const IMAGE_MAX_BYTES = 25 * 1024 * 1024;
+// an image server that stops answering must not hold up a backup or a restore
+const IMAGE_TIMEOUT_MS = 90 * 1000;
 
 // Copies product images to storage, each file once. bySrc / bySha: what is
 // there already (source key / content hash → storage key). → (src) => key
@@ -351,7 +353,7 @@ function imageCopier(shop, store, { bySrc, bySha, onStored = () => {} }) {
   return async (src) => {
     const sk = srcKeyOf(src);
     if (bySrc.has(sk)) return bySrc.get(sk);
-    const res = await fetch(src.startsWith("http") ? src : `https:${src}`);
+    const res = await fetch(src.startsWith("http") ? src : `https:${src}`, { signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS) });
     if (!res.ok) throw new Error(`image ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.length > IMAGE_MAX_BYTES) throw new Error("image over 25 MB");
@@ -900,22 +902,26 @@ export async function reconcilePlans(now = new Date()) {
 const FAIL_ALERT_AFTER_MS = 40 * 3600 * 1000;
 const FAIL_ALERT_EVERY_MS = 72 * 3600 * 1000;
 export async function alertFailingBackups(now = new Date()) {
+  const silentSince = new Date(now.getTime() - FAIL_ALERT_AFTER_MS);
   const quiet = { OR: [{ lastFailAlertAt: null }, { lastFailAlertAt: { lt: new Date(now.getTime() - FAIL_ALERT_EVERY_MS) } }] };
   const rows = await db.storeBackup.findMany({
-    where: { enabled: true, purgeAfter: null, lastStatus: "failed", ...quiet },
+    where: {
+      enabled: true, purgeAfter: null, lastStatus: "failed",
+      AND: [quiet, { OR: [{ lastOkAt: { lte: silentSince } }, { lastOkAt: null, createdAt: { lte: silentSince } }] }],
+    },
+    orderBy: { shop: "asc" },
     take: 50,
   });
   const out = [];
   for (const row of rows) {
-    const since = row.lastOkAt || row.createdAt;
-    if (now.getTime() - new Date(since).getTime() < FAIL_ALERT_AFTER_MS) continue;
-    if (!backupPlan(await planOf(row.shop))) continue;
+    const plan = backupPlan(await planOf(row.shop));
     const contact = row.alertEmail ? null : await db.merchantContact.findUnique({ where: { shop: row.shop } });
     const to = row.alertEmail || (contact?.uninstalledAt ? null : contact?.email);
-    if (!to) continue;
-    // claimed first: both machines run this, one sends
+    // Claimed first: both machines run this, one sends. One nobody can be told
+    // about is claimed too: looked at again in three days, it doesn't keep the
+    // stores after it out of this batch.
     const claimed = await db.storeBackup.updateMany({ where: { shop: row.shop, ...quiet }, data: { lastFailAlertAt: now } });
-    if (claimed.count !== 1) continue;
+    if (claimed.count !== 1 || !to || !plan) continue;
     const last = row.lastOkAt ? `The last one that worked is from ${new Date(row.lastOkAt).toISOString().slice(0, 10)}.` : "None has worked yet.";
     const html = `<p>The automatic product backup of <b>${esc(row.shop)}</b> has not been working. ${last}</p>
     <p>Reason: ${esc(row.lastError || "no further detail was recorded")}</p>
@@ -1332,6 +1338,7 @@ async function restoreOne(admin, shop, item, ctx) {
 // machine takes it over only once that is RESTORE_STALE_MS old, so a restart or
 // deploy never runs the same restore twice (which would create duplicates).
 const RESTORE_STALE_MS = 10 * 60 * 1000;
+const RESTORE_HEARTBEAT_MS = 60 * 1000;
 async function claimRestore(id) {
   const r = await db.backupRestore.updateMany({
     where: {
@@ -1346,6 +1353,20 @@ async function claimRestore(id) {
 
 export async function runRestore(id, { claimed = false } = {}) {
   if (!claimed && !(await claimRestore(id))) return;
+  // one product can take longer than RESTORE_STALE_MS: everything it has now is
+  // saved first, images included
+  const beat = setInterval(() => {
+    db.backupRestore.updateMany({ where: { id, status: "running" }, data: { heartbeatAt: new Date() } }).catch(() => {});
+  }, RESTORE_HEARTBEAT_MS);
+  beat.unref?.();
+  try {
+    await runClaimedRestore(id);
+  } finally {
+    clearInterval(beat);
+  }
+}
+
+async function runClaimedRestore(id) {
   const job = await db.backupRestore.findUnique({ where: { id } });
   if (!job || job.status !== "running") return;
   const shop = job.shop;
