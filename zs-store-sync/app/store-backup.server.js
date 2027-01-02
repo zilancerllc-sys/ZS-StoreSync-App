@@ -59,6 +59,7 @@ import {
   snapshotHash,
   skusOf,
   diffSnapshots,
+  isPartOf,
   changedFields,
   productSetInput,
   matchLiveVariants,
@@ -1451,7 +1452,7 @@ async function restoreOne(admin, shop, item, ctx, making = null) {
       const made = await liveSnapshot(admin, other);
       existing = idsOf(made, true);
       targetId = other;
-      byHand = !!made && diffSnapshots(made.snap, snap).some((r) => !/^(Images|Collections|Sales channels)$/.test(r.field));
+      byHand = !!made && !isPartOf(made.snap, snap);
       if (byHand) overwritten = made;
     } else if (other) {
       if (ctx.onHandleTaken !== "overwrite") {

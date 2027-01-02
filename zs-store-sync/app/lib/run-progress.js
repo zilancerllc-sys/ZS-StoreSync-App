@@ -6,6 +6,7 @@
 // Saved as small rows, oldest first (JobProgress):
 //   t type at work · b its counts at its start · c the counts so far
 //   k finished items · g the item whose first write is about to be sent
+//   m the item that wasn't on this store and is about to be created
 //   r references to link at the end · d entries to create at the end
 //   e { type: counts } finished types · l the plan's limit was reached
 //   x notes a step keeps for itself
@@ -17,17 +18,18 @@ export const itemKey = (key) => String(key).replace("gid://shopify/", "");
 // to hold them all.
 export function addRow(all, r) {
   for (const k of ["k", "r", "d"]) for (const x of r[k] || []) (all[k] ??= []).push(x);
-  for (const k of ["t", "b", "c", "g", "l"]) if (r[k]) all[k] = r[k];
+  for (const k of ["t", "b", "c", "g", "m", "l"]) if (r[k]) all[k] = r[k];
   for (const k of ["e", "x"]) if (r[k]) all[k] = { ...all[k], ...r[k] };
   return all;
 }
 
 export function runProgress({ rows = [], save = null, sleep }) {
-  const { t: type = null, b: base = null, c: counts = null, l, g, k = [], r = [], d = [], e: ended = {}, x: notes = {} } = rows.reduce(addRow, {});
+  const { t: type = null, b: base = null, c: counts = null, l, g, m, k = [], r = [], d = [], e: ended = {}, x: notes = {} } = rows.reduce(addRow, {});
   const done = new Set(k);
   const refs = new Map(r.map((x) => [JSON.stringify(x), x])); // the same one can have been noted twice
   const deferred = new Map(d.map((x) => [x.label, x]));
   const begun = done.has(g) ? null : g || null;
+  const making = done.has(m) ? null : m || null;
   const limit = !!l;
 
   let row = {};
@@ -65,6 +67,7 @@ export function runProgress({ rows = [], save = null, sleep }) {
     limit,
     at: type && !ended[type] ? { type, base, counts } : { counts },
     begun,
+    making,
     add,
     set: (o) => {
       if (save) Object.assign(row, o);

@@ -3,8 +3,9 @@
 //
 //  Every run records the gid of each item it created (JobCreatedItem). Undo
 //  deletes exactly those from the target store. Items a run updated or skipped
-//  were not recorded, so they can't be touched. Only ids are stored, in keeping
-//  with the app not holding store data.
+//  were not recorded, so they can't be touched. Before each delete Shopify is
+//  asked when the item was created: one that is older than the run is kept.
+//  Only ids are stored, in keeping with the app not holding store data.
 // ═══════════════════════════════════════
 import db from "./db.server";
 import { unauthenticated } from "./shopify.server";
@@ -12,7 +13,7 @@ import { gql, sleep } from "./migrator.server";
 import { redactPII } from "./redact.server";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { safeLogsJson, startJobHeartbeat } from "./jobs.server";
-import { zoneUndoVariables, metafieldUndoVariables, policyUndoVariables, undoOrder } from "./lib/undo-gids.js";
+import { zoneUndoVariables, metafieldUndoVariables, policyUndoVariables, undoOrder, madeSince } from "./lib/undo-gids.js";
 import { OPTION_GID_TYPES, optionUndoVariables } from "./lib/market-shipping-core.js";
 import { forgetPairsOf } from "./lib/product-links.server.js";
 import { undoneGiftCardNote } from "./lib/gift-card-note.js";
@@ -393,15 +394,52 @@ const MEDIA_GID_TYPES = new Set(["MediaImage", "Video", "Model3d", "ExternalVide
 
 export const gidType = (gid) => /^gid:\/\/shopify\/([^/]+)\//.exec(String(gid))?.[1] || "";
 
+// Kinds Shopify gives a creation date for. The others (shipping zones and
+// options, metafields and their definitions, policies) are recorded only from
+// Shopify's own answer to the create, so the record is the proof.
+const DATED = new Set(
+  "Product Collection Page Article Blog MetaobjectDefinition MediaImage GenericFile Video Model3d ExternalVideo Segment Metaobject Customer Order DraftOrder UrlRedirect Menu GiftCard OnlineStoreTheme DeliveryProfile Location Market MarketCatalog CompanyLocationCatalog PriceList MarketWebPresence Company SellingPlanGroup".split(" "),
+);
+const discountDates = (field, kind) =>
+  `${field} { ${["Basic", "Bxgy", "FreeShipping", "App"].map((x) => `... on ${kind}${x} { createdAt }`).join(" ")} }`;
+const DATE_FIELDS = {
+  DiscountCodeNode: discountDates("codeDiscount", "DiscountCode"),
+  DiscountAutomaticNode: discountDates("automaticDiscount", "DiscountAutomatic"),
+  // a copied order carries this app's own tag, whatever its date says
+  Order: "createdAt tags",
+};
+
+// Was the item created by a run that began at `since`? → null, or why it is kept.
+async function notFromRun(admin, gid, since) {
+  const type = gidType(gid);
+  const fields = DATE_FIELDS[type] || (DATED.has(type) ? "createdAt" : null);
+  if (!fields || !since) return null;
+  const id = gid.split("?")[0];
+  let node;
+  try {
+    node = (await gql(admin, `#graphql
+  query UndoCreatedAt($id: ID!) { node(id: $id) { ... on ${type} { ${fields} } } }`, { id }))?.node;
+  } catch (err) {
+    return { error: `Shopify didn't say when it was created (${String(err?.message || err).slice(0, 120)}), so it was kept. Undo again to try once more` };
+  }
+  if (!node) return null; // gone already: the delete finds the same
+  if ((node.tags || []).some((t) => /^zss-order-/.test(t))) return null;
+  const createdAt = node.createdAt || (node.codeDiscount || node.automaticDiscount)?.createdAt;
+  return madeSince(createdAt, since) ? null : { error: "it was on this store before this run began, so it was kept", older: true };
+}
+
 // The merchant or another app may already have removed the item, which is the
 // outcome undo wants, so it counts as done rather than as a failure.
 const GONE = /not found|does not exist|doesn't exist|can't be found|no longer exists|invalid id/i;
 
-// → { ok: true } or { ok: false, error }
-export async function deleteCreatedItem(admin, gid) {
+// since: when the run that recorded it began.
+// → { ok: true } or { ok: false, error, older? }
+export async function deleteCreatedItem(admin, gid, since) {
   const spec = DELETERS[gidType(gid)];
   if (!spec) return { ok: false, error: "this kind of item can't be undone" };
   const [mutation, root, variables, before] = spec;
+  const kept = await notFromRun(admin, gid, since);
+  if (kept) return { ok: false, ...kept };
   try {
     if (gidType(gid) === "MetaobjectDefinition") {
       const d = await gql(admin, Q_METAOBJECT_DEFINITION_ENTRIES, { id: gid });
@@ -508,13 +546,14 @@ export async function startUndoJob(shop, jobId) {
     throw err;
   }
 
-  runUndo(job.id, jobId, shop).catch((err) => {
+  runUndo(job.id, target, shop).catch((err) => {
     console.error(`Undo job ${job.id} crashed:`, err);
   });
   return { jobId: job.id };
 }
 
-async function runUndo(undoJobId, targetJobId, shop) {
+async function runUndo(undoJobId, target, shop) {
+  const targetJobId = target.id;
   const logs = [];
   const log = (msg) =>
     logs.push(`[${new Date().toISOString().slice(11, 19)}] ${redactPII(msg)}`);
@@ -549,7 +588,7 @@ async function runUndo(undoJobId, targetJobId, shop) {
         });
       }
       const label = `${gidType(item.gid)} ${item.gid.split("?")[0].split("/").pop()}`;
-      const result = await deleteCreatedItem(admin, item.gid);
+      const result = await deleteCreatedItem(admin, item.gid, target.createdAt);
       if (result.ok) {
         removed++;
         await db.jobCreatedItem.delete({ where: { id: item.id } }).catch(() => {});
@@ -566,6 +605,8 @@ async function runUndo(undoJobId, targetJobId, shop) {
         if (result.warning) log(`  ⚠ ${label}: ${result.warning}`);
       } else {
         failed++;
+        // not this run's: not offered again
+        if (result.older) await db.jobCreatedItem.delete({ where: { id: item.id } }).catch(() => {});
         log(`✕ Kept ${label} — ${result.error}`);
       }
       await sleep(150);

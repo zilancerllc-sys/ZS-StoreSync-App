@@ -473,6 +473,23 @@ export function diffSnapshots(from, to) {
   return rows;
 }
 
+// Is `made` what a restore of `snap` makes, finished or not? Its images,
+// collections and sales channels are added one after the other, so some may be
+// missing; anything more or different was put there by someone else.
+export function isPartOf(made, snap) {
+  const within = (a, b) => {
+    const of = new Set(b);
+    return a.every((x) => of.has(x));
+  };
+  const images = (s) => (s.media || []).filter((m) => m.src).map((m) => `${cleanFileName(fileNameOf(m.src))}|${m.alt}`);
+  return (
+    !diffSnapshots(made, snap).some((r) => !/^(Images|Collections|Sales channels)$/.test(r.field)) &&
+    within(images(made), images(snap)) &&
+    within((made.collections || []).map((c) => c.id), (snap.collections || []).map((c) => c.id)) &&
+    within((made.publications || []).map(canonical), (snap.publications || []).map(canonical))
+  );
+}
+
 // Short labels of what changed, for the version list.
 export function changedFields(from, to) {
   if (!from) return ["First backup"];

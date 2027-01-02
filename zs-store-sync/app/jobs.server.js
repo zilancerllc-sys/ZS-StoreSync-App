@@ -134,7 +134,7 @@ export async function failStaleJobs(shop) {
     where: staleWhere,
     select: {
       id: true, shop: true, sourceShop: true, mode: true, scheduleId: true, instantSyncIds: true,
-      dataTypes: true, resumeJson: true, resumeCount: true, cancelRequested: true,
+      dataTypes: true, resumeJson: true, resumeCount: true, cancelRequested: true, createdAt: true,
     },
   });
   for (const job of stale) {
@@ -254,6 +254,7 @@ async function resumeJob(job) {
         progress: [progress.all],
         progressSeq: progress.seq,
         created: (made || []).map((x) => x.gid),
+        startedAt: job.createdAt,
       },
     });
   } catch (err) {
@@ -436,6 +437,7 @@ async function requeueInstantSync(job) {
 
 async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId, productFilter, options, instantSync, epoch = 0, earlier = null }) {
   const logs = earlier ? [...earlier.logs] : [];
+  const begunAt = earlier?.startedAt || new Date();
   // this runner's row: not one that another server went on with since
   const mine = { id: jobId, resumeCount: epoch };
   let progressSeq = earlier?.progressSeq || 0;
@@ -635,6 +637,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
       onBackup: keepBackups ? backupWriter(jobId, shop) : null,
       options,
       pairingKey: `${sourceShop}>${shop}`,
+      startedAt: begunAt,
       isCreatedItem: (gid) => isCreatedForPairing(db, { shop, sourceShop, gid }),
       recentCreatedItems: async (type, withinMs) =>
         (

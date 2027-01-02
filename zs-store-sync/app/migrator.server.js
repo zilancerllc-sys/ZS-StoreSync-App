@@ -14,7 +14,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { randomUUID } from "node:crypto";
-import { policyUndoGid, metafieldUndoGid } from "./lib/undo-gids.js";
+import { policyUndoGid, metafieldUndoGid, madeSince } from "./lib/undo-gids.js";
 import { Buffer } from "node:buffer";
 import { customerRef } from "./redact.server";
 import {
@@ -69,6 +69,7 @@ import { inputUnchanged, metafieldsOf, PRODUCT_FIELDS, COLLECTION_FIELDS, ARTICL
 import { mediaFailures, mediaTimeouts, mediaFailureKey } from "./lib/media-failures.js";
 import { isTimeoutTransferError, TIMEOUTS_BEFORE_FAILURE } from "./lib/transfer-slots.js";
 import { rehostMedia } from "./media-transfer.server.js";
+import { writeKind } from "./lib/item-writes.js";
 import { channelPlan } from "./lib/channel-mirror.js";
 import {
   isCustomizationFile,
@@ -719,14 +720,14 @@ async function readWholeProduct(ctx, p) {
 const Q_TARGET_PRODUCT_BY_HANDLE = `#graphql
   query ByHandle($handle: String!) {
     productByHandle: productByIdentifier(identifier: { handle: $handle }) {
-      id handle title status
+      id handle title status createdAt
       variants(first: 20) { nodes { sku } }
     }
   }`;
 
 const Q_PRODUCT_BY_ID = `#graphql
   query ProductById($id: ID!) {
-    product(id: $id) { id handle title status }
+    product(id: $id) { id handle title status createdAt }
   }`;
 
 const Q_TARGET_BY_SKU = `#graphql
@@ -1772,7 +1773,7 @@ async function migrateProducts(ctx) {
       unfinished = !!existing && !!match.unfinished;
       // Being created when the server restarted, the answer never came: nothing
       // here had this handle then, so a draft that has it now is this run's.
-      if (existing && !unfinished && ctx.mode === "migrate" && ctx.inDoubt() && !ctx._createdSet.has(existing.id) && existing.status === "DRAFT" && existing.title === p.title) {
+      if (existing && !unfinished && ctx.mode === "migrate" && ctx.madeByRun(existing) && !ctx._createdSet.has(existing.id) && existing.status === "DRAFT" && existing.title === p.title) {
         ctx.record(existing.id);
         await ctx.saveCreated();
         await ctx.productLinks?.save(p.id, existing.id, { unfinished: true, created: true });
@@ -2125,7 +2126,7 @@ async function migrateProducts(ctx) {
         const made = await gql(target, Q_TARGET_PRODUCT_BY_HANDLE, { handle: p.handle })
           .then((d) => d?.productByHandle)
           .catch(() => null);
-        if (made?.status === "DRAFT" && made.title === p.title) {
+        if (made?.status === "DRAFT" && made.title === p.title && ctx.createdInRun(made)) {
           createdId = made.id;
           ctx.record(createdId);
           await ctx.saveCreated();
@@ -2176,7 +2177,7 @@ const Q_COLLECTIONS = `#graphql
 const Q_TARGET_COLLECTION_BY_HANDLE = `#graphql
   query ColByHandle($handle: String!) {
     collectionByHandle: collectionByIdentifier(identifier: { handle: $handle }) {
-      id
+      id title createdAt
       image { url altText }
     }
   }`;
@@ -2455,9 +2456,10 @@ async function migrateCollections(ctx) {
 
     // EXISTING collection: sync updates it, migrate skips it.
     if (existingCol) {
-      if (ctx.mode !== "sync" && ctx.inDoubt()) {
+      const noted = ctx.inDoubt() && ctx._createdSet.has(existingCol.id);
+      if (ctx.mode !== "sync" && (noted || (existingCol.title === c.title && ctx.madeByRun(existingCol)))) {
         // made by this run just before a restart: its channels and products
-        if (!ctx._createdSet.has(existingCol.id)) ctx.record(existingCol.id);
+        if (!noted) ctx.record(existingCol.id);
         await mirrorChannels(ctx, c.id, existingCol.id, c.title, true);
         if (!c.ruleSet) await linkCollectionProducts(ctx, existingCol.id, c);
         ctx.countAsCreated(c.title);
@@ -3763,6 +3765,7 @@ async function migrateMetaobjects(ctx) {
       continue;
     }
     // find or create the definition on target (incl. any types it references)
+    await ctx.closeItem();
     const targetDefId = await targetDefIdFor(ctx, def.id);
     if (!targetDefId) {
       // entries would all fail without the definition: each one is a failure
@@ -4250,6 +4253,7 @@ async function migrateMetafields(ctx) {
       await sleep(140);
     }
   }
+  await ctx.closeItem();
   await migrateShopMetafields(ctx);
 }
 
@@ -5608,6 +5612,8 @@ async function migrateBlogPosts(ctx) {
       /* metafields unreadable: the blog is still copied */
     }
 
+    // the blog before's last post is finished with
+    await ctx.closeItem();
     // dry run: a blog this store lacks would be created, and every article
     // in it with it (nothing is written)
     let blogWouldBeCreated = false;
@@ -9007,6 +9013,8 @@ export async function runMigration({
   options = {},
   // "source>target" shop domains, for per-pairing memory (lib/media-failures.js)
   pairingKey = null,
+  // when this run began, before any restart
+  startedAt = new Date(),
   // (gid) => Promise<boolean>: did an earlier StoreSync run create this item
   // on this store (JobCreatedItem)? Used before adding codes to a discount.
   isCreatedItem = null,
@@ -9050,8 +9058,11 @@ export async function runMigration({
   }
   const progress = runProgress({ rows: saved?.rows, save: dryRun ? null : saved?.save, sleep });
   const counters = { created: 0, updated: 0, skipped: 0, failed: 0, ...progress.at.counts };
-  // the item being worked on: { key, label, noted, doubt, skipped }
+  // the item being worked on: { key, label, noted, making, doubt, made, skipped }
+  //   doubt  an interrupted part of this run had begun to write it
+  //   made   … and was creating it, after not finding it on this store
   let item = null;
+  const createdInRun = (node) => madeSince(node?.createdAt, startedAt);
   if (progress.on) {
     // Before the first write for an item: note that it was begun, so that after
     // a restart it is known which single item may be half done. And what an
@@ -9060,9 +9071,13 @@ export async function runMigration({
     target = {
       graphql: async (query, options) => {
         if (/^\s*(#graphql\s*)?mutation\b/.test(query)) {
-          if (item && !item.noted) {
-            progress.set({ g: item.key });
+          // only a write for the item itself: see lib/item-writes.js
+          const kind = item && writeKind(currentType, query);
+          const makes = kind === "makes";
+          if (kind && (!item.noted || (makes && !item.making))) {
+            progress.set(makes ? { g: item.key, m: item.key } : { g: item.key });
             item.noted = await progress.flush();
+            item.making = makes && item.noted;
             // stock written but not noted could be written again after a restart
             if (!item.noted && currentType === "inventory") throw new Error("the progress of this run couldn't be saved, so nothing was changed");
           }
@@ -9136,6 +9151,7 @@ export async function runMigration({
     // images, when it matters: one that is skipped needs none)
     prepareTexts: async (items, textOf, isHere) => {
       if (dryRun || shouldStop()) return;
+      await settle(); // the uploads below aren't the item before's
       try {
         const texts = [];
         let room = ctx.quotaLeft(currentType);
@@ -9160,12 +9176,18 @@ export async function runMigration({
       await settle();
       const k = `${currentType}|${itemKey(key)}`;
       if (progress.done.has(k)) return false;
-      item = { key: k, label, noted: false, doubt: progress.begun === k, skipped: counters.skipped };
+      item = { key: k, label, noted: false, making: false, doubt: progress.begun === k, made: progress.making === k, skipped: counters.skipped };
       return true;
     },
     isDone: (key) => progress.done.has(`${currentType}|${itemKey(key)}`),
     // the restart came while this item was being written
     inDoubt: () => !!item?.doubt,
+    // … while it was being created, and `node` appeared on this store since the
+    // run began: proof enough that it is this run's own
+    madeByRun: (node) => !!item?.made && createdInRun(node),
+    createdInRun,
+    // No item is being worked on: call it before a write between two items.
+    closeItem: settle,
     // the same, for an item that isn't the one being worked on
     wasCutOff: (key) => progress.begun === `${currentType}|${itemKey(key)}`,
     // it comes again later in this run
@@ -9302,7 +9324,7 @@ export async function runMigration({
   // The item before is done: noted, then billed.
   async function settle() {
     const was = item;
-    if (was?.doubt && mode === "migrate" && counters.skipped > was.skipped) {
+    if (was?.doubt && was.made && mode === "migrate" && counters.skipped > was.skipped) {
       // it is on this store because this run put it there
       const what = ONE_WRITE[currentType];
       counters.skipped--;

@@ -31,6 +31,15 @@ export function policyUndoVariables(gid) {
   return { shopPolicy: { type: q.get("type") || "", body: "" } };
 }
 
+// ── Proof that a run made it ────────────────────────────────────────────────
+// Shopify's own creation date of the item, against when the run began: what was
+// on the store before can't be the run's. (Two minutes for two clocks.)
+const CLOCKS_MS = 2 * 60 * 1000;
+export function madeSince(createdAt, startedAt) {
+  const made = new Date(createdAt || 0).getTime();
+  return made > 0 && made >= new Date(startedAt).getTime() - CLOCKS_MS;
+}
+
 // ── Undo order ───────────────────────────────────────────────────────────────
 // Items are undone newest first, so a child (a discount on a segment, a post
 // in a blog, an entry of a metaobject definition, media added to a product)

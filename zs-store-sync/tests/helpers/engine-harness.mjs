@@ -113,7 +113,7 @@ export function productLinks(rows = [], other = () => null) {
 export function targetStore(products, over = {}) {
   let n = 900;
   const byId = (id) => products.find((p) => p.id === id);
-  const brief = (p) => p && { id: p.id, handle: p.handle, title: p.title, status: p.status, variants: conn(p.vs) };
+  const brief = (p) => p && { id: p.id, handle: p.handle, title: p.title, status: p.status, createdAt: p.createdAt || "2020-01-01T00:00:00Z", variants: conn(p.vs) };
   const c = client({
     BySku: ({ q }) => ({
       productVariants: conn(
@@ -138,7 +138,7 @@ export function targetStore(products, over = {}) {
         return { productCreate: { userErrors: [{ field: ["handle"], message: `Handle '${p.handle}' already in use.` }] } };
       }
       const x = {
-        id: `gid://shopify/Product/${++n}`, handle: p.handle, title: p.title, status: p.status,
+        id: `gid://shopify/Product/${++n}`, handle: p.handle, title: p.title, status: p.status, createdAt: new Date().toISOString(),
         vs: [{ id: `V${n}`, price: "0.00", sku: "", title: "Default Title", selectedOptions: [] }],
       };
       products.push(x);

@@ -707,6 +707,7 @@ async function migrateShippingLegacy(ctx) {
       }
     }
     if (!added && !p.default && ctx.mode === "sync" && !ctx.dryRun) {
+      await ctx.closeItem();
       // keep product links of an existing custom profile current (a sync only:
       // Migrate leaves what is already on this store as it is)
       let why = "";
@@ -1389,8 +1390,8 @@ const M_CATALOG_DELETE = `#graphql
 
 // A catalog with the source catalog's title that is already here. One this run
 // was still filling when the server restarted is removed, to be made again in
-// full; one left as a draft by an earlier run is reported, every time, until
-// the merchant switches it on.
+// full. Any other draft is named and left as it is: the merchant may have
+// switched it off, and one a run couldn't finish was counted as failed then.
 // → is it here (nothing more to do)?
 async function catalogIsHere(ctx, cat, here, label) {
   if (!here) return false;
@@ -1400,10 +1401,9 @@ async function catalogIsHere(ctx, cat, here, label) {
     const { errs } = await mutate(ctx, M_CATALOG_DELETE, { id: here.id }, "catalogDelete").catch((err) => ({ errs: [{ message: short(err) }] }));
     if (!errs.length) return false;
     leftAsDraft(ctx, cat, here.id, label, `the server restarted while it was being copied (${errText(errs)})`);
-  } else if (ctx._createdSet.has(here.id) || (await ctx.isCreatedItem?.(here.id).catch(() => false))) {
-    leftAsDraft(ctx, cat, here.id, label, "its copy wasn't finished by an earlier run");
   } else {
-    ctx.onLog(`  ⚠ ${label}: catalog "${cat.title}" is a draft on this store and active on the source, so customers here don't see it. It was left as it is.`);
+    const copied = ctx._createdSet.has(here.id) || (await ctx.isCreatedItem?.(here.id).catch(() => false));
+    ctx.onLog(`  ⚠ ${label}: catalog "${cat.title}" is a draft on this store and active on the source, so customers here don't see it. It was left as it is.${copied ? " If you didn't switch it off yourself, check its products and prices, then set it to Active." : ""}`);
   }
   return true;
 }

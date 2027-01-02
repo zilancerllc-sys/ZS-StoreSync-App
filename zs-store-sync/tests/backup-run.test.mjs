@@ -380,3 +380,34 @@ test("a product the merchant made by hand while the restore was down keeps what 
   const vendors = versions.map((v) => unpackJson(fs.readFileSync(path.join(dir, v.r2Key))).vendor);
   assert.ok(vendors.includes("mine"), vendors.join());
 });
+test("… also when only its images, collections or sales channels are its own", async () => {
+  const gid = (t, n) => `gid://shopify/${t}/${n}`;
+  const same = (o) => fullProduct(1, { id: gid("Product", 77), createdAt: new Date().toISOString(), ...o });
+  const CASES = [
+    [{ media: [{ id: gid("MediaImage", 771), mediaContentType: "IMAGE", alt: "mine", url: "https://cdn.shopify.com/s/files/1/1/files/mine.jpg?v=1" }] }, true],
+    [{ collections: [gid("Collection", 1), gid("Collection", 2)] }, true],
+    [{ publications: [gid("Publication", 1), gid("Publication", 2)] }, true],
+    [{ media: [], collections: [], publications: [] }, false], // what the restore itself leaves half done
+  ];
+  for (const [own, kept] of CASES) {
+    const w = setup([fullProduct(1)]);
+    await w.backup();
+    const id = w.products[0].id;
+    w.products.splice(0);
+    await w.backup();
+    let stopped;
+    w.hooks.BackupRestoreSet = () => new Promise(() => { stopped = true; });
+    await SB.startRestore(SHOP, [{ productGid: id }]);
+    while (!stopped) await tick();
+    delete w.hooks.BackupRestoreSet;
+    w.products.push(same(own));
+    w.collections.push({ id: gid("Collection", 2), handle: "mine", title: "Mine" });
+    const before = w.db.tables.productVersion.length;
+    w.db.tables.backupRestore.at(-1).heartbeatAt = new Date(Date.now() - 3600e3);
+    const S2 = await load(`store-backup.server.js?own${CASES.findIndex(([x]) => x === own)}`);
+    await S2.resumeRestores();
+    await w.settle();
+    assert.equal(w.db.tables.backupRestore.at(-1).status, "completed", w.db.tables.backupRestore.at(-1).logJson);
+    assert.equal(w.db.tables.productVersion.length - before, kept ? 1 : 0, JSON.stringify(own));
+  }
+});
