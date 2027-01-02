@@ -157,6 +157,12 @@ function greetInChat(args) {
 // allowed to break the merchant's install.
 export async function onAppInstalled({ shop, admin }) {
   try {
+    // a redact still waiting belongs to the install before this one
+    await db.pendingRedact.deleteMany({ where: { shop } });
+  } catch (e) {
+    console.error("[lifecycle] pending redact:", e?.message || e);
+  }
+  try {
     let email = null;
     try {
       const res = await admin.graphql(Q_SHOP_EMAIL);
@@ -251,6 +257,8 @@ export async function onAppInstalled({ shop, admin }) {
 
 // ─── Uninstall ───────────────────────────────────────────────────────────────
 export async function onAppUninstalled(shop) {
+  // this uninstall gets its own redact in 48 hours; an older one is over
+  await db.pendingRedact.deleteMany({ where: { shop } }).catch(() => {});
   // Once per uninstall, however often Shopify retries the webhook: only the
   // call that flips an installed contact logs it. A store with no contact row
   // logs unless its last event already was one.

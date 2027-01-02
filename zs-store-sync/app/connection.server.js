@@ -190,6 +190,7 @@ export async function disconnectSource(ownerShop, sourceShop) {
   await db.$transaction([
     ...revokeSourcePairingsOps(sourceShop, ownerShop, { deleteSchedules: true }),
     db.storeConnection.deleteMany({ where: { ownerShop, sourceShop } }),
+    db.productLink.deleteMany({ where: { shop: ownerShop, sourceShop } }),
   ]);
 }
 
@@ -210,7 +211,10 @@ export async function revokePullingStore(sourceShop, connectionId) {
     select: { ownerShop: true },
   });
   if (!conn) return false;
-  await db.$transaction(revokeSourcePairingsOps(sourceShop, conn.ownerShop));
+  await db.$transaction([
+    ...revokeSourcePairingsOps(sourceShop, conn.ownerShop),
+    db.productLink.deleteMany({ where: { shop: conn.ownerShop, sourceShop } }),
+  ]);
   return true;
 }
 

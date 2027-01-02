@@ -12,6 +12,7 @@ async function redact({ session, admin }) {
       get: (_, k) => async () => {
         if (/^delete/.test(k) && m !== "pendingRedact") deletes.push(m);
         if (m === "session" && k === "findFirst") return session ? { id: "s" } : null;
+        if (m === "merchantContact" && k === "findUnique") return { uninstalledAt: new Date() };
         return k.startsWith("findMany") ? [] : { count: 0 };
       },
     }),
@@ -46,13 +47,14 @@ test("really gone (no session, or its token is refused): everything is deleted",
 
 // M4: no clear answer is remembered here, and never holds the data for ever.
 const { runPendingRedacts } = await load("lib/redact-shop.server.js");
-const TABLES = "session storeConnection syncSchedule migrationJob jobCreatedItem pendingProductSync syncBackup productLink mediaLink liveInventorySync pendingInventorySync inFlightInventorySync subscription shopSecret feedback merchantContact storeMeta appEvent migrationQuote jobLogChunk".split(" ");
+const TABLES = "session storeConnection syncSchedule migrationJob jobCreatedItem pendingProductSync syncBackup productLink mediaLink liveInventorySync pendingInventorySync inFlightInventorySync subscription shopSecret feedback merchantContact storeMeta appEvent migrationQuote jobLogChunk productVersion backupProduct backupImage backupRun backupRestore productDeletion storeBackup".split(" ");
 const A = "a.myshopify.com";
-function waiting() {
+function waiting({ back = false } = {}) {
   const db = memoryDb({ pendingRedact: {}, ...Object.fromEntries(TABLES.map((t) => [t, {}])) });
   stub.db = new Proxy(db, { get: (d, k) => d[k] ?? new Proxy({}, { get: () => async () => [] }) });
   db.tables.session.push({ id: "s", shop: A, isOnline: false });
   db.tables.storeConnection.push({ id: "c", ownerShop: A, sourceShop: "b" });
+  db.tables.merchantContact.push({ id: "m", shop: A, uninstalledAt: back ? null : new Date() });
   stub.webhook = async () => ({ shop: A, topic: "SHOP_REDACT", payload: {} });
   return { db, left: () => db.tables.storeConnection.length, send: async () => (await action({ request: new Request("https://x/", { method: "POST" }) })).status };
 }
@@ -80,10 +82,12 @@ for (const [name, admin] of [
 test("a refused refresh token: gone at once", async () => {
   class InvalidJwtError extends Error {}
   for (const err of [new InvalidJwtError("x"), Object.assign(new Error("x"), { response: { code: 400, body: { error: "invalid_subject_token" } } })]) {
-    const w = waiting();
-    stub.admin = async () => { throw err; };
-    assert.equal(await w.send(), 200);
-    assert.equal(w.left(), 0);
+    for (const back of [false, true]) {
+      const w = waiting({ back });
+      stub.admin = async () => { throw err; };
+      assert.equal(await w.send(), 200);
+      assert.equal(w.left(), back ? 1 : 0); // installed again: one refusal proves nothing
+    }
   }
 });
 test("it answers after all, and the app is installed again: kept", async () => {
@@ -94,4 +98,37 @@ test("it answers after all, and the app is installed again: kept", async () => {
   await runPendingRedacts(new Date(Date.now() + 9000 * 24 * H));
   assert.equal(w.left(), 1);
   assert.equal(w.db.tables.pendingRedact.length, 0);
+});
+
+// Installed again meanwhile: a session, and onAppInstalled cleared uninstalledAt.
+test("installed again and Shopify gives no clear answer: never deleted", async () => {
+  for (const admin of [async () => { throw new Response(undefined, { status: 500 }); }, async () => { throw new Response(undefined, { status: 401 }); }]) {
+    const w = waiting({ back: true });
+    stub.admin = admin;
+    await w.send();
+    const start = (clock += 1e6 * H);
+    for (const h of [2, 25, 200]) assert.match((await runPendingRedacts(new Date(start + h * H)))[0], /waiting/);
+    assert.equal(w.left(), 1);
+  }
+});
+test("installing again drops a redact that is still waiting", async () => {
+  const { onAppInstalled } = await load("lifecycle.server.js");
+  const w = waiting();
+  w.db.tables.pendingRedact.push({ id: "p", shop: A, firstUnclearAt: new Date(0) }, { id: "q", shop: "other", firstUnclearAt: new Date(0) });
+  await onAppInstalled({ shop: A, admin: client({}) });
+  assert.deepEqual(w.db.tables.pendingRedact.map((r) => r.shop), ["other"]);
+  assert.equal(w.db.tables.merchantContact[0].uninstalledAt, null);
+});
+test("the backup files can't be deleted now: remembered, and deleted by the next hourly pass", async () => {
+  const w = waiting();
+  w.db.tables.session.length = 0;
+  w.db.tables.productVersion.push({ id: "v", shop: A });
+  const real = w.db.productVersion.deleteMany;
+  w.db.productVersion.deleteMany = async () => { throw new Error("storage down"); };
+  assert.equal(await w.send(), 200);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual([w.left(), w.db.tables.productVersion.length, w.db.tables.pendingRedact.length], [0, 1, 1]);
+  w.db.productVersion.deleteMany = real;
+  await runPendingRedacts(new Date((clock += 1e6 * H)));
+  assert.deepEqual([w.db.tables.productVersion.length, w.db.tables.pendingRedact.length], [0, 0]);
 });

@@ -20,6 +20,7 @@ import db from "./db.server";
 import { unauthenticated } from "./shopify.server";
 import { gql, sleep } from "./migrator.server";
 import { classifyGqlError } from "./lib/gql-errors.js";
+import { forgetPairsOf } from "./lib/product-links.server.js";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { backupStore } from "./lib/backup-store.server.js";
 import { forEachGrouped } from "./lib/bulk-jsonl-join.js";
@@ -1285,6 +1286,8 @@ async function restoreOne(admin, shop, item, ctx) {
     const ue = refused || d?.productSet?.userErrors || [];
     const newId = d?.productSet?.product?.id;
     if (!ue.length && newId) {
+      // what it is now comes from the backup: no noted pair may overwrite it
+      await forgetPairsOf(db, shop, [item.productGid, newId]).catch((err) => console.error("[backup] pairs not forgotten:", err?.message || err));
       const pubs = (snap.publications || []).filter((p) => ctx.publications.has(p));
       let pubNote = "";
       if (pubs.length) {

@@ -19,6 +19,8 @@ import { notifyLiveStockPaused, notifyLiveStockProblem } from "./notify.server";
 import {
   pickTargetVariant,
   planInventoryWrites,
+  dropsToZero,
+  tooManyZeros,
   normalizeGuards,
   cleanLocationMap,
   requeueRows,
@@ -205,14 +207,18 @@ export async function saveLiveSettings({ ownerShop, sourceShop, enabled, locatio
 }
 
 // "These changes are right, copy them": ends a safety pause and lets what is
-// queued at this moment through the safety check, one time. Changes that come
-// in later are checked as always. → { ok: true, queued } | { error }
-export async function approveLiveChanges(ownerShop, sourceShop, now = new Date()) {
+// queued at this moment through the safety check, one time. `zeros` is the
+// number of variants going to 0 that the merchant was shown (pausedLiveChanges)
+// and confirmed: when more than that would, sync pauses again. Changes that
+// come in later are checked as always. → { ok: true, queued } | { error }
+export async function approveLiveChanges(ownerShop, sourceShop, zeros, now = new Date()) {
+  const confirmed = /^\d{1,9}$/.test(String(zeros ?? "").trim()) ? Number(zeros) : null;
+  if (confirmed === null) return { error: "The waiting changes are still being counted. Reload this page and try again." };
   const usage = await getUsage(ownerShop);
   if (!planHas(usage.plan, "liveInventory")) return { error: "Live stock sync is on the Growth and Pro plans." };
   const { count } = await db.liveInventorySync.updateMany({
     where: { ownerShop, sourceShop, enabled: true, pausedAt: { not: null } },
-    data: { approvedAt: now, pausedAt: null, pauseReason: null, lastSummary: null },
+    data: { approvedAt: now, approvedZeros: confirmed, pausedAt: null, pauseReason: null, lastSummary: null },
   });
   if (!count) return { error: "Live stock sync isn't paused." };
   return { ok: true, queued: await countQueuedLive(ownerShop, sourceShop) };
@@ -221,6 +227,69 @@ export async function approveLiveChanges(ownerShop, sourceShop, now = new Date()
 // How many stock changes wait for this pairing.
 export async function countQueuedLive(ownerShop, sourceShop) {
   return db.pendingInventorySync.count({ where: { ownerShop, sourceShop } });
+}
+
+// For the Rules page while live stock sync is paused:
+// → { waiting, zeros, counting }
+//   waiting   stock changes in the queue
+//   zeros     how many of them would set a variant here to 0; null while that
+//             was never counted (nothing can be confirmed then)
+//   counting  true: a (newer) number is on its way, ask again in some seconds
+// Counting reads both stores, which takes a while for a long queue, so it runs
+// behind the page, and again only when something was queued since.
+const COUNT_AGAIN_MS = 2 * 60000;
+const counts = new Map(); // settings id → { running, at }
+export async function pausedLiveChanges(ownerShop, sourceShop, now = new Date()) {
+  const waiting = await countQueuedLive(ownerShop, sourceShop);
+  const row = await db.liveInventorySync.findUnique({ where: { ownerShop_sourceShop: { ownerShop, sourceShop } } });
+  if (!row?.enabled || !row.pausedAt) return { waiting, zeros: null, counting: false };
+  const at = row.zerosCountedAt && new Date(row.zerosCountedAt);
+  const last = counts.get(row.id);
+  if (!last?.running && !(last && now - last.at < COUNT_AGAIN_MS && at)) {
+    const fresh = at && !(await db.pendingInventorySync.count({ where: { ownerShop, sourceShop, createdAt: { gt: at } } }));
+    if (!fresh && !(last?.failed && now - last.at < 15000)) startCount(row, now);
+  }
+  const state = counts.get(row.id);
+  return { waiting, zeros: row.queuedZeros ?? null, counting: !!state?.running || row.queuedZeros == null };
+}
+
+function startCount(row, now) {
+  const state = { at: now, failed: false };
+  counts.set(row.id, state);
+  state.running = countZeros(row)
+    .then((n) =>
+      // only for the pause it was counted in
+      db.liveInventorySync.updateMany({ where: { id: row.id, pausedAt: row.pausedAt }, data: { queuedZeros: n, zerosCountedAt: now } }),
+    )
+    .catch((err) => {
+      state.failed = true;
+      console.error("[live-stock] counting the waiting changes failed:", String(err?.message || err).slice(0, 200));
+    })
+    .finally(() => { state.running = null; });
+}
+// for tests
+export const countingDone = () => Promise.all([...counts.values()].map((s) => s.running));
+
+async function countZeros(settings) {
+  const { ownerShop, sourceShop } = settings;
+  const { admin: source } = await unauthenticated.admin(sourceShop);
+  const { admin: target } = await unauthenticated.admin(ownerShop);
+  const map = parseLocationMap(settings.locationMapJson);
+  let zeros = 0;
+  let after = "";
+  for (;;) {
+    const rows = await db.pendingInventorySync.findMany({
+      where: { ownerShop, sourceShop, id: { gt: after } },
+      orderBy: { id: "asc" },
+      take: ITEMS_PER_TICK,
+    });
+    if (!rows.length) return zeros;
+    after = rows.at(-1).id;
+    const { items, answered, lastError } = await readItems(source, target, rows);
+    if (!answered) throw lastError;
+    for (const it of items) it.approved = true;
+    zeros += planInventoryWrites(items, map, { ...settings, approvedZeros: Infinity }).writes.filter(dropsToZero).length;
+  }
 }
 
 async function saveLiveRow(tx, { ownerShop, sourceShop, enabled, map, g }) {
@@ -468,10 +537,12 @@ function levelsOf(nodes) {
   return out;
 }
 
-async function pause(settings, reason) {
+// again: the one-time approval didn't cover this, and is over
+async function pause(settings, reason, again = false) {
   await db.liveInventorySync.update({
     where: { id: settings.id },
-    data: { pausedAt: new Date(), pauseReason: reason.slice(0, 400), lastRunAt: new Date(), lastSummary: LIVE_PAUSED_SUMMARY },
+    data: { pausedAt: new Date(), pauseReason: reason.slice(0, 400), lastRunAt: new Date(), lastSummary: LIVE_PAUSED_SUMMARY,
+      queuedZeros: null, zerosCountedAt: null, ...(again ? { approvedAt: null, approvedZeros: null } : {}) },
   });
   try {
     const to = await mailAddress(settings);
@@ -688,15 +759,9 @@ async function mailAddress({ ownerShop, sourceShop }) {
   return schedule?.notifyEmail || (contact?.uninstalledAt ? null : contact?.email) || null;
 }
 
-// claim.open: the rows are still to be put back or removed
-async function drainClaimed(settings, rows, claim) {
-  const { ownerShop, sourceShop } = settings;
-  const { admin: source } = await unauthenticated.admin(sourceShop).catch((err) => {
-    throw new SourceDown(err);
-  });
-  const { admin: target } = await unauthenticated.admin(ownerShop);
-  const locationMap = parseLocationMap(settings.locationMapJson);
-
+// Reads both stores for queue rows; writes nothing. items[i] belongs to rows[i].
+// → { items, answered: did the source store answer at all, lastError }
+async function readItems(source, target, rows) {
   const items = []; // items[i] belongs to rows[i]
   const onSource = new Map(); // exact SKU / barcode hits of each store
   const here = new Map();
@@ -761,7 +826,6 @@ async function drainClaimed(settings, rows, claim) {
         // a partial level list would under-count a merged location
         Object.assign(item, { skip: NO_ANSWER, again: true });
       }
-      item.approved = !!settings.approvedAt && part[k].createdAt <= settings.approvedAt;
     }
     const want = matched.filter((m) => !m.item.skip);
     if (want.length) {
@@ -789,7 +853,20 @@ async function drainClaimed(settings, rows, claim) {
     }
     await sleep(200);
   }
+  return { items, answered, lastError };
+}
+
+// claim.open: the rows are still to be put back or removed
+async function drainClaimed(settings, rows, claim) {
+  const { ownerShop, sourceShop } = settings;
+  const { admin: source } = await unauthenticated.admin(sourceShop).catch((err) => {
+    throw new SourceDown(err);
+  });
+  const { admin: target } = await unauthenticated.admin(ownerShop);
+  const locationMap = parseLocationMap(settings.locationMapJson);
+  const { items, answered, lastError } = await readItems(source, target, rows);
   if (!answered) throw new SourceDown(lastError);
+  items.forEach((it, i) => { it.approved = !!settings.approvedAt && rows[i].createdAt <= settings.approvedAt; });
   if (settings.sourceDownSince) {
     await db.liveInventorySync.update({ where: { id: settings.id }, data: { sourceDownSince: null, sourceDownMailAt: null } });
   }
@@ -799,7 +876,7 @@ async function drainClaimed(settings, rows, claim) {
     // kept for after Resume, like the changes that come in meanwhile
     await putBack(rows);
     claim.open = false;
-    await pause(settings, plan.pause);
+    await pause(settings, plan.pause, plan.approvalUsedUp);
     return "paused";
   }
 
@@ -815,6 +892,24 @@ async function drainClaimed(settings, rows, claim) {
     return writes.filter((w) => mine.has(rowOf.get(w.inventoryItemId)));
   };
   plan.writes = plan.writes.length ? await stillMine(plan.writes) : [];
+
+  // Take the zeros from the number the merchant confirmed before writing them:
+  // both servers can work on one approval. What isn't written is given back.
+  const zeros = items[0]?.approved ? plan.writes.filter(dropsToZero).length : 0;
+  const approval = { id: settings.id, approvedAt: settings.approvedAt };
+  if (zeros) {
+    const { count } = await db.liveInventorySync.updateMany({
+      where: { ...approval, approvedZeros: { gte: zeros } },
+      data: { approvedZeros: { increment: -zeros } },
+    });
+    if (!count) {
+      await putBack(rows);
+      claim.open = false;
+      const now = await db.liveInventorySync.findFirst({ where: approval, select: { approvedZeros: true } });
+      await pause(settings, tooManyZeros(zeros, now?.approvedZeros || 0), true);
+      return "paused";
+    }
+  }
 
   const activity = [];
   const note = (label, error) => activity.push({ at: new Date().toISOString(), label, error });
@@ -844,6 +939,10 @@ async function drainClaimed(settings, rows, claim) {
   }
   const result = await writeLevels(target, plan.writes, problems, stillMine);
   const written = result.written.length;
+  const unused = zeros - result.written.filter(dropsToZero).length;
+  if (zeros && unused > 0) {
+    await db.liveInventorySync.updateMany({ where: approval, data: { approvedZeros: { increment: unused } } });
+  }
   const failed = result.refused.length + result.later.length;
   for (const w of result.written) {
     activity.push({ at: new Date().toISOString(), label: w.label, from: w.from, to: w.quantity, location: w.locationId });

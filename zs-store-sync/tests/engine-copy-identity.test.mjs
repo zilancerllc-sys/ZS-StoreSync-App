@@ -87,11 +87,14 @@ test("migrate: a finished free product the merchant renamed and made a draft is 
     assert.equal(r.skipped, 1);
   }
 });
-test("migrate: finishing keeps the text and prices the merchant gave the draft meanwhile; once live it isn't touched", async () => {
+test("migrate: finishing keeps the text and prices the merchant gave the draft meanwhile, and leaves it a draft; once live it isn't touched", async () => {
   const mine = () => draft({ title: "My mug", vs: [{ id: "V1", sku: "OWN", price: "7.00", title: "Default Title", selectedOptions: [] }] });
   let t = targetStore([mine()]);
-  await runEngine({ source: sourceStore([mug()]), target: t, mode: "migrate", productLinks: begun() });
-  assert.deepEqual(show(t), ["T1 mug|My mug|ACTIVE|OWN=7.00"]);
+  const links = begun();
+  const r = await runEngine({ source: sourceStore([mug()]), target: t, mode: "migrate", productLinks: links });
+  assert.deepEqual(show(t), ["T1 mug|My mug|DRAFT|OWN=7.00"]);
+  assert.equal(links.rows[0].unfinished, false);
+  assert.match(r.logs.join("\n"), /Finished: Mug.*stays a draft/);
   for (const status of ["ACTIVE", "ARCHIVED"]) {
     t = targetStore([{ ...draft(), status }]);
     await runEngine({ source: sourceStore([mug()]), target: t, mode: "migrate", productLinks: begun() });

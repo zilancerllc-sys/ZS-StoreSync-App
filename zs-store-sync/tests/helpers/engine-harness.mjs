@@ -92,11 +92,14 @@ export const sourceStore = (list, over = {}) =>
   });
 
 // The app's notes of which product is whose copy (ProductLink), in memory.
-export function productLinks(rows = []) {
+// other(targetGid): the other source store it is the copy of.
+export function productLinks(rows = [], other = () => null) {
   return {
     rows,
     get: async (sourceGid) => rows.find((r) => r.sourceGid === sourceGid) || null,
     sourceOf: async (targetGid) => rows.findLast((r) => r.targetGid === targetGid)?.sourceGid || null,
+    otherStore: async (targetGid) => other(targetGid),
+    remove: async (sourceGid) => { const i = rows.findIndex((x) => x.sourceGid === sourceGid); if (i >= 0) rows.splice(i, 1); },
     save: async (sourceGid, targetGid, o = {}) => {
       const r = rows.find((x) => x.sourceGid === sourceGid);
       if (r) Object.assign(r, { targetGid, ...o });
