@@ -73,6 +73,8 @@ model ProductLink {
   sourceGid  String
   targetGid  String
   unfinished Boolean  @default(false)
+  // true: a run of ours made the copy; false: it was only found to match
+  created    Boolean  @default(false)
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
 
@@ -424,6 +426,11 @@ model LiveInventorySync {
   pauseReason     String?
   // the merchant said the changes queued up to now are right (one time)
   approvedAt      DateTime?
+  // how many of the variants confirmed with it may still drop to 0
+  approvedZeros   Int?
+  // while paused: how many waiting changes would set a variant to 0
+  queuedZeros     Int?
+  zerosCountedAt  DateTime?
   // since when the source store can't be reached, and when that was mailed
   sourceDownSince  DateTime?
   sourceDownMailAt DateTime?

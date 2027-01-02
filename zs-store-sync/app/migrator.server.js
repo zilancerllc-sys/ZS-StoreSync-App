@@ -792,11 +792,47 @@ const sameTitle = (a, b) => {
   return t(a) !== "" && t(a) === t(b);
 };
 
+// Is a noted pair still right? Both stores may have changed since.
+// → { use: product } | { unsure, later?, advice? } | {} (not the same any more)
+async function checkPair(ctx, p, link, linked) {
+  const handleSame = !!p.handle && linked.handle === p.handle;
+  if (handleSame) return { use: linked };
+  const own = skusOf(p.variants);
+  const here = skusOf((await readTargetVariants(ctx, linked.id))?.variants);
+  const sharesSku = (list) => list.some((s) => own.includes(s));
+  const fits = (title, skus) => Number(title) + Number(sharesSku(skus));
+  const linkedFits = fits(sameTitle(linked, p), here);
+  const name = (x) => `"${x.title || x.handle}"`;
+  if (!linkedFits) {
+    // Another handle and title, and no SKU in common. A product that was only
+    // found to match may be the merchant's own, put back since: matched as new
+    // when its SKUs say so. A copy this app made was renamed on the source, or
+    // reworked here; without SKUs to tell, it stays the copy.
+    const skusDiffer = own.length > 0 && here.length > 0;
+    if (!link.created && skusDiffer) return {};
+    if (ctx.mode === "sync" && (!link.created || skusDiffer)) {
+      return {
+        unsure: `${name(linked)}, its copy on this store so far, now has another handle and title${skusDiffer ? " and other SKUs" : ""}`,
+        advice: `If it is still the same product, give it the handle ${p.handle} here. If it isn't, disconnect the two stores and connect them again, so they are matched anew`,
+      };
+    }
+  }
+  if (ctx.mode !== "sync" || !p.handle) return { use: linked };
+  // the source's handle is on another product here: the update would be refused
+  const hit = (await gql(ctx.target, Q_TARGET_PRODUCT_BY_HANDLE, { handle: p.handle }))?.productByHandle;
+  if (!hit || hit.id === linked.id) return { use: linked };
+  const blocked = `its copy on this store is ${name(linked)}, but ${name(hit)} has the handle ${p.handle} here`;
+  if (ctx._claimedProducts?.has(hit.id) || (await otherOwner(ctx, hit, p))) return { unsure: blocked, later: true };
+  const hitFits = fits(sameTitle(hit, p), skusOf(hit.variants));
+  if (hitFits && hitFits >= linkedFits) return { use: hit };
+  return { unsure: blocked, advice: `Give ${name(hit)} another handle here, or delete the one you don't need` };
+}
+
 // This store's copy of a source product (lib/product-match.js), most certain
 // first: the one the app noted as its copy (ProductLink), the one with the same
 // handle (unless it is clearly another source product's copy), else one with
 // its SKU whose handle changed and that is clearly the same.
-// → { existing, unfinished? } | { unsure: reason, later? } | {}
+// → { existing, unfinished? } | { unsure: reason, later?, advice? } | {}
 // later: its handle is still on another product's copy, which a sync may
 // rename further on in this run.
 async function findTargetProduct(ctx, p) {
@@ -805,8 +841,17 @@ async function findTargetProduct(ctx, p) {
   const taken = (hit) => ({ unsure: `"${hit.title || hit.handle}" on this store was already matched to ${claimed.get(hit.id)}` });
   // A sync notes the pair, so a later rename on either store can't mix it up.
   const use = async (hit) => {
+    if (ctx.mode === "sync" && links) {
+      const other = await links.otherStore(hit.id);
+      if (other) {
+        return {
+          unsure: `"${hit.title || hit.handle}" on this store is the copy of a product of ${other}`,
+          advice: `Give one of the two source products another handle and SKU, or disconnect ${other} if it shouldn't be copied from any more`,
+        };
+      }
+      await links.save(p.id, hit.id, { unfinished: false, created: !!(await ctx.isCreatedItem?.(hit.id)) });
+    }
     claimed.set(hit.id, p.title);
-    if (ctx.mode === "sync") await links?.save(p.id, hit.id);
     return { existing: hit };
   };
 
@@ -814,6 +859,12 @@ async function findTargetProduct(ctx, p) {
   const linked = link && (await gql(ctx.target, Q_PRODUCT_BY_ID, { id: link.targetGid }))?.product;
   if (linked) {
     if (claimed.has(linked.id)) return taken(linked);
+    const mine = await checkPair(ctx, p, link, linked);
+    if (mine.use) return mine.use.id === linked.id ? keepPair() : use(mine.use);
+    if (mine.unsure) return mine;
+    if (!ctx.dryRun) await links.remove(p.id); // no longer the same product: matched as new
+  }
+  function keepPair() {
     claimed.set(linked.id, p.title);
     return { existing: linked, unfinished: !!link.unfinished };
   }
@@ -1604,8 +1655,30 @@ async function freeByMistake(ctx, targetId, p) {
 
 // A copy an earlier run began and was stopped on (ProductLink.unfinished).
 // Migrate completes it: what is missing, never what the merchant may have
-// changed since. → what is still wrong, or null
+// changed since. A draft the merchant has worked on stays a draft.
+// → { wrong: what is still wrong, or null, kept: true when it stays a draft }
 async function finishCopy(ctx, existing, p, status) {
+  const reworked = await changedHere(ctx, existing, p);
+  const wrong = await finishSteps(ctx, existing, p, reworked ? existing.status : status);
+  return { wrong, kept: reworked && status !== existing.status };
+}
+
+// Has somebody changed this unfinished copy since the run that began it? Its
+// title, its handle, or a variant that isn't the one that run would have made.
+async function changedHere(ctx, existing, p) {
+  if (!sameTitle(existing, p) || (p.handle && existing.handle !== p.handle)) return true;
+  const here = ((await readTargetVariants(ctx, existing.id))?.variants?.edges || []).map((e) => e.node).filter((v) => !isPlaceholder(v));
+  const from = (p.variants?.edges || []).map((e) => e.node);
+  const bySig = new Map(from.map((v) => [variantSignature(v), v]));
+  return here.some((v) => {
+    const sv = hasRealOptions(p) ? bySig.get(variantSignature(v)) : from[0];
+    if (!sv || String(sv.sku ?? "").trim() !== String(v.sku ?? "").trim()) return true;
+    const { price } = priceFieldsFor(sv, ctx.priceRule, { existing: false, decimals: ctx.priceDecimals }).fields;
+    return price != null && v.price != null && Number(price) !== Number(v.price);
+  });
+}
+
+async function finishSteps(ctx, existing, p, status) {
   const { problem } = await syncVariants(ctx, existing.id, p, "finish");
   await addMissingMedia(ctx, existing.id, p);
   await linkVariantMedia(ctx, existing.id, p);
@@ -1667,9 +1740,9 @@ async function migrateProducts(ctx) {
       }
       if (match.unsure) {
         counters.failed++;
-        const advice = match.later
+        const advice = match.advice || (match.later
           ? "Give that product another handle here"
-          : "If it is the same product (renamed or translated), give it the same handle here or the same barcode on both stores; if not, give them different SKUs";
+          : "If it is the same product (renamed or translated), give it the same handle here or the same barcode on both stores; if not, give them different SKUs");
         onLog(`✕ Not copied: ${p.title} — ${match.unsure}. Nothing was changed. ${advice}.`);
         continue;
       }
@@ -1729,14 +1802,14 @@ async function migrateProducts(ctx) {
           continue;
         }
         onLog(`  … finishing ${p.title}, which an earlier run was stopped on`);
-        const wrong = await finishCopy(ctx, existing, p, product.status).catch((err) => String(err.message).slice(0, 120));
+        const { wrong, kept } = await finishCopy(ctx, existing, p, product.status).catch((err) => ({ wrong: String(err.message).slice(0, 120) }));
         if (wrong) {
           counters.failed++;
           onLog(`✕ Not finished: ${p.title} — ${wrong}. It stays off sale; run this again to finish it.`);
         } else {
           await ctx.productLinks.save(p.id, existing.id, { unfinished: false });
           counters.updated++;
-          onLog(`↻ Finished: ${p.title}`);
+          onLog(`↻ Finished: ${p.title}${kept ? " — it was changed on one of the stores meanwhile, so it stays a draft; publish it when it is ready" : ""}`);
         }
         await sleep(200);
         continue;
@@ -1797,15 +1870,20 @@ async function migrateProducts(ctx) {
         }
       }
 
-      // Variants are synced independently of the product update: a metafield or
-      // core-field problem above must not silently skip them.
+      // A refused product update means this may not be what we think it is, or
+      // can't be written now: its variants and images are left alone too. (A bad
+      // metafield doesn't get here: it is left out above.)
+      if (detailsFailed) {
+        await sleep(200);
+        continue;
+      }
       const variants = await syncVariants(ctx, existing.id, p, unfinished ? "unfinished" : null);
       const variantsSent = variants.sent;
       let variantProblem = variants.problem;
       // media the source has and this product lacks, then variant images
       const mediaAdded = await addMissingMedia(ctx, existing.id, p);
       const imagesLinked = await linkVariantMedia(ctx, existing.id, p);
-      if (goLive && !detailsFailed) {
+      if (goLive) {
         variantProblem ||= await freeByMistake(ctx, existing.id, p);
         if (!variantProblem) {
           const notLive = await setProductStatus(ctx, existing.id, product.status);
@@ -1815,12 +1893,10 @@ async function migrateProducts(ctx) {
           onLog(`  ⚠ ${p.title} stays off sale until its variants are right`);
         }
       }
-      if (unfinished && !detailsFailed && !variantProblem) {
+      if (unfinished && !variantProblem) {
         await ctx.productLinks?.save(p.id, existing.id, { unfinished: false });
       }
-      if (detailsFailed) {
-        /* counted above */
-      } else if (variantProblem) {
+      if (variantProblem) {
         // prices or stock settings didn't land: never reported as updated
         counters.failed++;
         onLog(`✕ Not fully synced: ${p.title} — ${variantProblem}`);
@@ -1880,7 +1956,7 @@ async function migrateProducts(ctx) {
       createdId = newProduct.id;
       ctx.record(createdId);
       await ctx.saveCreated();
-      await ctx.productLinks?.save(p.id, createdId, { unfinished: true });
+      await ctx.productLinks?.save(p.id, createdId, { unfinished: true, created: true });
       const sourceVariants = (p.variants?.edges || []).map((e) => e.node);
 
       // which target media copies which source media (MediaLink), so a later
@@ -1981,7 +2057,7 @@ async function migrateProducts(ctx) {
           continue;
         }
       }
-      await ctx.productLinks?.save(p.id, newProduct.id, { unfinished: false });
+      await ctx.productLinks?.save(p.id, newProduct.id, { unfinished: false, created: true });
 
       counters.created++;
       consume(); // already recorded for Undo above
@@ -2005,7 +2081,7 @@ async function migrateProducts(ctx) {
           createdId = made.id;
           ctx.record(createdId);
           await ctx.saveCreated();
-          await ctx.productLinks?.save(p.id, createdId, { unfinished: true }).catch(() => {});
+          await ctx.productLinks?.save(p.id, createdId, { unfinished: true, created: true }).catch(() => {});
         }
       }
       if (createdId) onLog(`  ⚠ ${p.title} was left as an unfinished draft — run this again to finish it, or Undo to remove it`);
@@ -8712,7 +8788,8 @@ export async function runMigration({
   mediaLinks = null,
   // which product here is the copy of which source product (ProductLink):
   // { get(sourceGid) → { targetGid, unfinished } | null, sourceOf(targetGid) →
-  //   sourceGid | null, save(sourceGid, targetGid, { unfinished }?) }
+  //   sourceGid | null, otherStore(targetGid) → shop | null, remove(sourceGid),
+  //   save(sourceGid, targetGid, { unfinished, created }?) }
   productLinks = null,
   // (type, withinMs) => Promise<[gid]>: items of that kind ("Order",
   // "DraftOrder") StoreSync created on this store lately (JobCreatedItem)

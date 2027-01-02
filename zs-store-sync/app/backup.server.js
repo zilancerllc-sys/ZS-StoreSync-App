@@ -9,6 +9,7 @@ import db from "./db.server";
 import { unauthenticated } from "./shopify.server";
 import { gql, sleep } from "./migrator.server";
 import { redactPII } from "./redact.server";
+import { forgetPairsOf } from "./lib/product-links.server.js";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { safeLogsJson, startJobHeartbeat } from "./jobs.server";
 import { sourcesFromRuleSet, metafieldDefinitionKey } from "./lib/collection-sources";
@@ -409,6 +410,9 @@ async function runRestore(restoreJobId, targetJobId, shop) {
       }
       const label = `${row.kind === "placement" ? "sales channels / collection products of" : row.kind} ${row.label || row.gid.split("/").pop()}`;
       try {
+        // it is what the merchant had before the sync again, and maybe no copy
+        // at all: a noted pair must not overwrite it on the next sync
+        if (row.kind === "product") await forgetPairsOf(db, row.shop, [row.gid]);
         const r = await restoreOne(admin, row, ctx);
         if (r.ok) {
           restored++;

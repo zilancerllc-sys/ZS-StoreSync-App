@@ -35,7 +35,7 @@ async function setup({ set, now = live({ title: "Typed today" }), others = {} } 
     backupRestore: { defaults: () => ({ status: "running", done: 0, restored: 0, failed: 0, skipped: 0, logJson: "[]" }) },
     backupProduct: { rows: [{ id: "b", shop: SHOP, productGid: G, title: "Saved", handle: "mug", latestHash: "h1", versionCount: 1, deletedAt: null }] },
     productVersion: { defaults: () => ({ capturedAt: new Date() }), rows: [{ id: "v", shop: SHOP, productGid: G, hash: "h1", r2Key: "v1", capturedAt: old }] },
-    backupImage: {}, backupRun: {},
+    backupImage: {}, backupRun: {}, productLink: { rows: [{ id: "l", shop: SHOP, targetGid: G }, { id: "l2", shop: SHOP, targetGid: "other" }] },
   });
   const sets = [];
   const admin = client({
@@ -51,7 +51,7 @@ async function setup({ set, now = live({ title: "Typed today" }), others = {} } 
   stub.admin = async () => ({ admin });
   const restore = async (opts, items = [{ productGid: G, versionId: "v" }]) => {
     const r = await SB.startRestore(SHOP, items, opts);
-    for (let i = 0; i < 2000 && db.tables.backupRestore.at(-1)?.status === "running"; i++) await new Promise((f) => setImmediate(f));
+    for (const end = Date.now() + 15000; db.tables.backupRestore.at(-1)?.status === "running" && Date.now() < end; ) await new Promise((f) => setTimeout(f, 0));
     const job = db.tables.backupRestore.at(-1);
     return { r, job, log: JSON.parse(job?.logJson || "[]") };
   };
@@ -67,6 +67,8 @@ test("what the product has now is saved as a version before it is overwritten, a
   assert.equal(kept.length, 1);
   assert.equal((await readVersion(kept[0])).title, "Typed today");
   assert.equal(w.db.tables.backupProduct[0].latestHash, kept[0].hash);
+  // no noted pair may overwrite what was just put back
+  assert.deepEqual(w.db.tables.productLink.map((l) => l.id), ["l2"]);
   await w.restore({}, [{ productGid: G, versionId: kept[0].id }]);
   assert.equal(w.sets.at(-1).input.title, "Typed today");
 });

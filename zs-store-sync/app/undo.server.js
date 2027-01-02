@@ -14,6 +14,7 @@ import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { safeLogsJson, startJobHeartbeat } from "./jobs.server";
 import { zoneUndoVariables, metafieldUndoVariables, policyUndoVariables, undoOrder } from "./lib/undo-gids.js";
 import { OPTION_GID_TYPES, optionUndoVariables } from "./lib/market-shipping-core.js";
+import { forgetPairsOf } from "./lib/product-links.server.js";
 import { undoneGiftCardNote } from "./lib/gift-card-note.js";
 
 export const UNDO_DAYS = 30;
@@ -552,6 +553,7 @@ async function runUndo(undoJobId, targetJobId, shop) {
       if (result.ok) {
         removed++;
         await db.jobCreatedItem.delete({ where: { id: item.id } }).catch(() => {});
+        if (gidType(item.gid) === "Product") await forgetPairsOf(db, shop, [item.gid]).catch(() => {});
         // a removed product media is no longer the copy of its source media
         // (MediaLink, kept for sync), so the next sync may add it again
         if (MEDIA_GID_TYPES.has(gidType(item.gid))) {
