@@ -101,14 +101,18 @@ test("it answers after all, and the app is installed again: kept", async () => {
 });
 
 // Installed again meanwhile: a session, and onAppInstalled cleared uninstalledAt.
-test("installed again and Shopify gives no clear answer: never deleted", async () => {
+test("installed again and Shopify gives no clear answer: kept for four weeks", async () => {
   for (const admin of [async () => { throw new Response(undefined, { status: 500 }); }, async () => { throw new Response(undefined, { status: 401 }); }]) {
     const w = waiting({ back: true });
     stub.admin = admin;
     await w.send();
     const start = (clock += 1e6 * H);
-    for (const h of [2, 25, 200]) assert.match((await runPendingRedacts(new Date(start + h * H)))[0], /waiting/);
+    w.db.tables.pendingRedact[0].firstUnclearAt = new Date(start);
+    for (const h of [2, 25, 200, 27 * 24]) assert.match((await runPendingRedacts(new Date(start + h * H)))[0], /waiting/);
     assert.equal(w.left(), 1);
+    // Never one clear answer in all that time: the uninstall itself didn't reach us.
+    await runPendingRedacts(new Date(start + 29 * 24 * H));
+    assert.equal(w.left(), 0);
   }
 });
 test("installing again drops a redact that is still waiting", async () => {

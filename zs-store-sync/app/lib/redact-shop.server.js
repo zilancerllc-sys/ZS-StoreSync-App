@@ -10,6 +10,9 @@ const HOUR = 60 * 60 * 1000;
 // Shopify stops sending a webhook again after a few hours, so the wait is
 // kept here (PendingRedact) and ends by itself.
 const UNCLEAR_MAX_MS = 24 * HOUR;
+// A store that looks installed again but never once answers clearly: most
+// likely the uninstall itself never reached us. Shopify allows 30 days.
+const BACK_MAX_MS = 28 * 24 * HOUR;
 
 // Resolves once the backup files are gone too. `onRows` runs before that, when
 // the database part is done (the webhook answers then).
@@ -97,7 +100,7 @@ export async function redactShop(shop, now = new Date(), onPurge = null) {
   const back = await cameBack(shop);
   if (back || state === "unknown") {
     const row = await db.pendingRedact.upsert({ where: { shop }, create: { shop, firstUnclearAt: now }, update: {} });
-    if (back || now - new Date(row.firstUnclearAt) < UNCLEAR_MAX_MS) return "waiting";
+    if (now - new Date(row.firstUnclearAt) < (back ? BACK_MAX_MS : UNCLEAR_MAX_MS)) return "waiting";
   }
   await new Promise((resolve, reject) => {
     const files = purgeShop(shop, resolve);
