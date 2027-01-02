@@ -1727,7 +1727,10 @@ async function migrateProducts(ctx) {
     }
 
     try {
-      if (!later.has(p)) await readWholeProduct(ctx, p);
+      if (!later.has(p)) {
+        await readWholeProduct(ctx, p);
+        ctx.noteTextImages(p.descriptionHtml);
+      }
     } catch (err) {
       // Never copy half a product silently: say so and move on.
       counters.failed++;
@@ -2365,6 +2368,7 @@ async function migrateCollections(ctx) {
       break;
     }
     // one failed lookup fails this collection, not the rest of the step
+    ctx.noteTextImages(c.descriptionHtml);
     let existingCol;
     let collectionMf;
     let units = null;
@@ -3114,6 +3118,7 @@ async function migratePages(ctx) {
       onLog("Quota reached — stopping pages.");
       break;
     }
+    ctx.noteTextImages(pg.body);
     const pageMf = await metafieldsInput(ctx, pg);
     const pageBody = {
       title: pg.title,
@@ -5637,6 +5642,7 @@ async function migrateBlogPosts(ctx) {
         onLog("Quota reached — stopping blog posts.");
         return;
       }
+      ctx.noteTextImages(a.body);
       const articleMf = await metafieldsInput(ctx, a);
       const article = {
         blogId: targetBlogId,
@@ -8906,6 +8912,8 @@ export async function runMigration({
     onConsume(type);
   };
 
+  // texts that show an image from the source store's files, see noteTextImages
+  let textImages = 0;
   // the plan's monthly limit left items uncopied: said in the run's summary
   let limitReached = false;
   // the orchestrator tracks the current type so each runner checks its own quota
@@ -8921,6 +8929,11 @@ export async function runMigration({
       onLog(msg);
     },
     counters,
+    // The HTML of a description, page or post is copied as it is, so an image
+    // in it keeps loading from the source store's files.
+    noteTextImages: (html) => {
+      if (/<img[^>]+(cdn\.shopify\.com\/s\/files|\/cdn\/shop\/)/i.test(html || "")) textImages++;
+    },
     mode,
     productQuery,
     hasQuota: () => hasQuota(currentType),
@@ -9061,6 +9074,10 @@ export async function runMigration({
       counters.failed++;
       onLog(`✕ Linking references failed: ${String(err.message).slice(0, 160)}`);
     }
+  }
+
+  if (textImages) {
+    onLog(`⚠ ${textImages} description(s), page(s) or post(s) show images that are still loaded from the source store's files. They work while that store is open; before you close it, choose those images from Files on this store (see Manual steps).`);
   }
 
   const stopped = shouldStop();

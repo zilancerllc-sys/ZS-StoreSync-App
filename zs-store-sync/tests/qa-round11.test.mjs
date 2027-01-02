@@ -263,3 +263,10 @@ test("webhooks: an endless body is refused before it fills the memory; a real on
   const forged = await authenticateWebhook(new Request("https://x/", { method: "POST", body: text + " ", headers })).catch((e) => e);
   assert.equal(forged.status, 401);
 });
+test("images inside a text that still load from the source store are named in the run", async () => {
+  const html = (src) => `<p>x</p><img src="${src}">`;
+  const list = ["https://cdn.shopify.com/s/files/1/2/files/a.png", "//old.com/cdn/shop/files/b.png", "https://other.example/c.png"].map((u, i) =>
+    product({ id: `gid://shopify/Product/${i}`, handle: `p${i}`, title: `P${i}`, descriptionHtml: html(u), variants: [variant({ id: `v${i}`, sku: `S${i}` })] }));
+  const r = await runEngine({ source: sourceStore(list), target: targetStore([]), mode: "migrate" });
+  assert.ok(r.logs.some((l) => /^⚠ 2 description.*before you close it/.test(l)), r.logs.join("\n"));
+});

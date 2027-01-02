@@ -92,6 +92,12 @@ export const MANUAL_STEPS = [
     appPath: "/app/theme-guide",
   },
   {
+    id: "text-images",
+    title: "Images inside descriptions, pages and posts",
+    why: "Product photos are copied. An image placed inside a text still loads from the old store's file address and may stop working when that store is closed. Before you close it, open those texts and choose the same image from Files on this store.",
+    path: "content/files",
+  },
+  {
     id: "history",
     title: "Tracking numbers and refund details on old orders",
     why: "Orders are copied as fulfilled, with their items, customer, taxes, shipping, discounts, payments and refunds. No emails are sent and stock is not changed. Tracking numbers and which items were refunded stay on the original store.",
