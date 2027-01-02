@@ -470,7 +470,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
     const keepBackups = mode === "sync" && planHas(usage.plan, "backups");
     if (keepBackups) {
       await purgeOldBackups(shop).catch(() => {});
-      onLog("Backup on: anything this sync changes on existing products, collections, pages, blog posts, menus, redirects, store policies and store metafields can be restored from History for 30 days. Other data is overwritten without a backup.");
+      onLog("Backup on: anything this sync changes on existing products, collections, pages, blog posts, menus, redirects, store policies and store metafields, the sales channels it switches and the products it adds to collections can be restored from History for 30 days. An item whose backup can't be saved is left as it is. Images a sync adds are removed with Undo. Other data is overwritten without a backup.");
     }
 
     const result = await runMigration({

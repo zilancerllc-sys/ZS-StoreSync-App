@@ -492,6 +492,25 @@ async function targetPublishedIds(ctx, targetId) {
 // store won't tell us its channels, fall back to the Online Store rule.
 // → how many channel changes were sent (the fallback's publish isn't counted:
 // it changes nothing when the item is already on the Online Store)
+// What mirrorChannels would change on an item already here, for the backup
+// taken before it: { published: [ids], unpublished: [ids] }, or null when it
+// changes nothing or the channels can't be read (then the fallback applies).
+async function plannedChannelChanges(ctx, sourceId, targetId) {
+  try {
+    const nodes = (await gql(ctx.source, Q_SOURCE_CHANNELS, { id: sourceId }))?.node?.resourcePublications?.nodes;
+    const pubs = Array.isArray(nodes) ? await targetPublications(ctx) : null;
+    if (!pubs?.length) return null;
+    const on = await targetPublishedIds(ctx, targetId);
+    if (!on) return null;
+    const plan = channelPlan(nodes.map((n) => n.publication?.name).filter(Boolean), pubs);
+    const published = plan.publish.filter((id) => !on.has(id));
+    const unpublished = plan.unpublish.filter((id) => on.has(id));
+    return published.length || unpublished.length ? { published, unpublished } : null;
+  } catch {
+    return null;
+  }
+}
+
 async function mirrorChannels(ctx, sourceId, targetId, label, publishedFallback) {
   let names = null;
   try {
@@ -1534,7 +1553,7 @@ async function migrateProducts(ctx) {
       // Keep what this store has before overwriting it (paid plans): taken
       // only when the product or its variants would change (productWouldChange).
       if (ctx.backup) {
-        await ctx.backup.product(
+        const kept = await ctx.backup.product(
           existing.id,
           p.title,
           input,
@@ -1545,6 +1564,10 @@ async function migrateProducts(ctx) {
             ...backupSellingFields(e.node),
           })),
         );
+        if (!kept || !(await ctx.backup.placement(existing.id, p.title, { channels: await plannedChannelChanges(ctx, p.id, existing.id) }))) {
+          await sleep(200);
+          continue; // no backup, no overwrite (logged and counted)
+        }
       }
       // product fields the same here already: not sent; the product is
       // counted below, once its variants, media and channels are done
@@ -1937,15 +1960,17 @@ async function ruleSourceIds(ctx, collectionId) {
 // Products of a manual collection, linked after the collection itself was
 // written (and counted): a failure here is a warning on that collection, never
 // a second count for it nor the end of the Collections step.
-async function linkCollectionProducts(ctx, collectionId, sourceCollection) {
+// backup: the collection was already here, so which products are added to it is
+// kept for Restore
+async function linkCollectionProducts(ctx, collectionId, sourceCollection, { backup = false } = {}) {
   try {
-    await linkCollectionProductsInner(ctx, collectionId, sourceCollection);
+    await linkCollectionProductsInner(ctx, collectionId, sourceCollection, backup);
   } catch (err) {
     ctx.onLog(`  ⚠ Products not linked to ${sourceCollection.title} — ${String(err?.message || err).slice(0, 100)}`);
   }
 }
 
-async function linkCollectionProductsInner(ctx, collectionId, sourceCollection) {
+async function linkCollectionProductsInner(ctx, collectionId, sourceCollection, backup) {
   const { source, target, onLog } = ctx;
 
   let cur = null;
@@ -1963,6 +1988,7 @@ async function linkCollectionProductsInner(ctx, collectionId, sourceCollection) 
 
   // products already in this store's collection are not added again
   const already = new Set();
+  let read = true;
   try {
     let tcur = null;
     do {
@@ -1974,7 +2000,9 @@ async function linkCollectionProductsInner(ctx, collectionId, sourceCollection) 
     } while (tcur);
   } catch {
     already.clear(); // unreadable: every product is sent (adding is harmless)
+    read = false;
   }
+  if (!read && backup) throw new Error("the products already in it couldn't be read, so they can't be backed up");
   const missing = handles.filter((h) => !already.has(h));
   if (handles.length && !missing.length) {
     onLog(`  → all ${handles.length} products already in ${sourceCollection.title}`);
@@ -1992,6 +2020,8 @@ async function linkCollectionProductsInner(ctx, collectionId, sourceCollection) 
       /* product not on target — skip */
     }
   }
+
+  if (backup && !(await ctx.backup.placement(`${collectionId}?products`, sourceCollection.title, { addedProducts: ids }))) return;
 
   let linked = 0;
   for (let i = 0; i < ids.length; i += 100) {
@@ -2096,16 +2126,24 @@ async function migrateCollections(ctx) {
       // the same file (and alt text) as here already: not sent again
       if (collection.image && !collectionImageNeeded(input.image, existingCol.image)) delete collection.image;
       // smart collections' rules are always sent again (not compared here)
+      if (ctx.backup && !(await ctx.backup.placement(existingCol.id, c.title, { channels: await plannedChannelChanges(ctx, c.id, existingCol.id) }))) {
+        await sleep(180);
+        continue;
+      }
       if (!sources && (await syncUnchanged(ctx, "collection", existingCol.id, collection))) {
         counters.skipped++;
         onLog(`↪︎ Skipped (unchanged): ${c.title}`);
         await mirrorChannels(ctx, c.id, existingCol.id, c.title, true);
-        await linkCollectionProducts(ctx, existingCol.id, c);
+        await linkCollectionProducts(ctx, existingCol.id, c, { backup: !!ctx.backup });
         await sleep(180);
         continue;
       }
-      if (ctx.backup) {
-        await ctx.backup.collection(existingCol.id, c.title, input, c.ruleSet || null, statusConditionsFromSources(c.sources));
+      if (
+        ctx.backup &&
+        !(await ctx.backup.collection(existingCol.id, c.title, input, c.ruleSet || null, statusConditionsFromSources(c.sources)))
+      ) {
+        await sleep(180);
+        continue;
       }
       try {
         if (sources) {
@@ -2125,7 +2163,7 @@ async function migrateCollections(ctx) {
           onLog(`↻ Updated: ${c.title}`);
           await mirrorChannels(ctx, c.id, existingCol.id, c.title, true);
           if (!c.ruleSet) {
-            await linkCollectionProducts(ctx, existingCol.id, c);
+            await linkCollectionProducts(ctx, existingCol.id, c, { backup: !!ctx.backup });
           }
         }
       } catch (err) {
@@ -2487,8 +2525,11 @@ const Q_PENDING_METAFIELDS_BEFORE = `#graphql
     }
   }`;
 
+// → the sets that may be written: one whose current value couldn't be kept is
+// left out (logged and counted by the backup recorder).
 async function backupPendingMetafields(ctx, sets) {
-  if (!ctx.backup || ctx.mode !== "sync") return;
+  if (!ctx.backup || ctx.mode !== "sync") return sets;
+  const unkept = new Set();
   const byOwner = new Map();
   for (const m of sets) {
     if (ctx._createdSet?.has(m.ownerId)) continue; // made by this run: nothing to put back
@@ -2510,13 +2551,16 @@ async function backupPendingMetafields(ctx, sets) {
       const cur = new Map(current.map((c) => [`${c.namespace}.${c.key}`, c.value]));
       const changing = list.filter((m) => cur.get(`${m.namespace}.${m.key}`) !== m.value);
       if (!changing.length) continue;
-      await ctx.backup.raw("referenceMetafields", ownerId, list[0].label || "references", {
+      const kept = await ctx.backup.raw("referenceMetafields", ownerId, list[0].label || "references", {
         metafields: metafieldBefore(changing, current),
       });
+      if (!kept) unkept.add(ownerId);
     } catch (err) {
-      ctx.onLog(`  ⚠ Backup of ${list[0].label || ownerId} not kept — ${String(err.message).slice(0, 100)}`);
+      unkept.add(ownerId);
+      ctx.backup.failed(`references of ${list[0].label || ownerId}`, err);
     }
   }
+  return sets.filter((m) => !unkept.has(m.ownerId));
 }
 
 // A metaobject entry the metaobjects step couldn't create because a
@@ -2580,7 +2624,7 @@ async function retryPendingReferences(ctx) {
   const state = { missing: 0 };
 
   // metafields, grouped into metafieldsSet batches of 25
-  const sets = [];
+  let sets = [];
   // store metafields this pass creates count against the "metafields" quota
   // (the step that runs last is not the one they belong to)
   let newShopKeys = 0;
@@ -2603,7 +2647,7 @@ async function retryPendingReferences(ctx) {
     if (createsShopKey) newShopKeys++;
     sets.push({ ownerId, namespace: r.namespace, key: r.key, type: r.type, value, label: r.label, shopRef, createsShopKey });
   }
-  await backupPendingMetafields(ctx, sets);
+  sets = await backupPendingMetafields(ctx, sets);
   // store metafields in their own batches, so a new one can be recorded for Undo
   const batches = [...chunk(sets.filter((m) => !m.shopRef), 25), ...chunk(sets.filter((m) => m.shopRef), 25)];
   for (const batch of batches) {
@@ -2776,7 +2820,10 @@ async function migratePages(ctx) {
         await sleep(160);
         continue;
       }
-      if (ctx.backup) await ctx.backup.page(existingPageId, pg.title, pageBody);
+      if (ctx.backup && !(await ctx.backup.page(existingPageId, pg.title, pageBody))) {
+        await sleep(160);
+        continue;
+      }
       try {
         const { errs: uerrs } = await sendDroppingBadMetafields(ctx, pg.title, pageBody, async (page) => {
           const d = await gql(target, M_PAGE_UPDATE, { id: existingPageId, page });
@@ -3622,7 +3669,7 @@ async function migrateShopMetafields(ctx) {
     title: "Store metafields",
     metafields: { edges: src.edges.filter((e) => !isReservedNamespace(e.node.namespace)) },
   });
-  const todo = [];
+  let todo = [];
   let newKeys = 0;
   for (const m of all) {
     const k = `${m.namespace}.${m.key}`;
@@ -3646,12 +3693,13 @@ async function migrateShopMetafields(ctx) {
   // keep the values a sync overwrites (store metafields that were already set)
   const overwritten = todo.filter((m) => m.existed);
   if (ctx.backup && overwritten.length) {
-    await ctx.backup.raw(
+    const kept = await ctx.backup.raw(
       "shopMetafields",
       tgt.id,
       "store metafields",
       { metafields: metafieldBefore(overwritten, tgt.edges.map((e) => e.node)) },
     );
+    if (!kept) todo = todo.filter((m) => !m.existed); // new keys overwrite nothing
   }
   for (let i = 0; i < todo.length; i += 25) {
     const batch = todo.slice(i, i + 25);
@@ -4868,8 +4916,11 @@ async function updateRedirect(ctx, existingRedirect, r) {
     onLog(`↪︎ Skipped (unchanged): ${r.path}`);
     return;
   }
-  if (ctx.backup) {
-    await ctx.backup.raw("redirect", existingRedirect.id, r.path, { path: existingRedirect.path, target: existingRedirect.target });
+  if (
+    ctx.backup &&
+    !(await ctx.backup.raw("redirect", existingRedirect.id, r.path, { path: existingRedirect.path, target: existingRedirect.target }))
+  ) {
+    return;
   }
   try {
     const upd = await gql(target, M_REDIRECT_UPDATE, {
@@ -5271,7 +5322,10 @@ async function migrateBlogPosts(ctx) {
             await sleep(160);
             continue;
           }
-          if (ctx.backup) await ctx.backup.article(existingArticleId, a.title, articleNoBlog);
+          if (ctx.backup && !(await ctx.backup.article(existingArticleId, a.title, articleNoBlog))) {
+            await sleep(160);
+            continue;
+          }
           const sent = await sendDroppingBadMetafields(
             ctx,
             a.title,
@@ -5586,7 +5640,10 @@ async function migrateMenus(ctx) {
         );
         continue;
       }
-      if (ctx.backup) await ctx.backup.menu(existingMenuId, m.title);
+      if (ctx.backup && !(await ctx.backup.menu(existingMenuId, m.title))) {
+        await sleep(180);
+        continue;
+      }
       try {
         // this store's own account links (Orders, Profile) in the menu being
         // replaced: kept, since the source's can't be sent here
@@ -6938,8 +6995,11 @@ async function migratePolicies(ctx) {
       counters.skipped++;
       continue;
     }
-    if (ctx.backup && existing.trim() && tgtIds.get(p.type)) {
-      await ctx.backup.raw("policy", tgtIds.get(p.type), label, { type: p.type, body: existing });
+    if (
+      ctx.backup && existing.trim() && tgtIds.get(p.type) &&
+      !(await ctx.backup.raw("policy", tgtIds.get(p.type), label, { type: p.type, body: existing }))
+    ) {
+      continue;
     }
     try {
       const d = await gql(target, M_SHOP_POLICY_UPDATE, { shopPolicy: { type: p.type, body: p.body } });
@@ -7305,8 +7365,8 @@ async function migrateTheme(ctx) {
 //
 //  Reads what an existing target item looks like just before a sync writes to
 //  it, and hands a snapshot to onBackup when the write would change something.
-//  A failed read never blocks the sync, but it is logged, so the merchant knows
-//  that item has no backup.
+//  An item whose backup can't be read or saved (after two more tries) is left
+//  as it is: the sync promised it could be put back.
 // ═════════════════════════════════════════════════════════════════════════════
 const Q_BACKUP_PRODUCT = `#graphql
   query BackupProduct($id: ID!, $keys: [String!], $cursor: String, $vfirst: Int!, $vkeys: [String!], $vmfFirst: Int!) {
@@ -7405,89 +7465,86 @@ const Q_BACKUP_MENU = `#graphql
 const mfKeys = (mfs) => (mfs || []).map((m) => `${m.namespace}.${m.key}`).slice(0, 250);
 
 function makeBackupRecorder(ctx, onBackup) {
-  const failed = (label, err) =>
-    ctx.onLog(`  ⚠ No backup for ${label} — ${String(err?.message || err).slice(0, 100)}`);
+  // → false; the caller then doesn't write this item
+  const failed = (label, err) => {
+    ctx.counters.failed++;
+    ctx.onLog(`✕ Left as it was: ${label} — a backup of it couldn't be saved (${String(err?.message || err).slice(0, 100)})`);
+    return false;
+  };
+  // keep: reads and saves one backup. → true once it is done (or not needed)
+  const attempt = async (label, keep) => {
+    for (let n = 1; ; n++) {
+      try {
+        await keep();
+        return true;
+      } catch (err) {
+        if (n >= 3) return failed(label, err);
+        await sleep(1000 * n);
+      }
+    }
+  };
+  const save = onBackup;
   return {
-    async product(gid, label, input, variantFields) {
-      try {
-        let cursor = null;
-        let tp = null;
-        const edges = [];
-        // variant metafield keys the sync writes; fewer variants per page when
-        // there are any, to keep the query under Shopify's cost limit
-        const vkeys = [...new Set(variantFields.flatMap((f) => (f.metafields || []).map((m) => `${m.namespace}.${m.key}`)))].slice(0, 50);
-        const vfirst = vkeys.length ? Math.max(5, Math.floor(600 / (vkeys.length + 2))) : 250;
-        for (let page = 0; page < 500; page++) {
-          const d = await gql(ctx.target, Q_BACKUP_PRODUCT, {
-            id: gid,
-            keys: mfKeys(input.metafields),
-            cursor,
-            vfirst: Math.min(vfirst, 250),
-            vkeys,
-            vmfFirst: Math.max(1, vkeys.length),
-          });
-          if (!d?.product) return;
-          if (!tp) tp = d.product;
-          edges.push(...(d.product.variants?.edges || []));
-          cursor = d.product.variants?.pageInfo?.hasNextPage ? d.product.variants.pageInfo.endCursor : null;
-          if (!cursor) break;
-        }
-        const snap = productSnapshot({ ...tp, variants: { edges } }, input.metafields, vkeys);
-        if (productWouldChange(snap, input, variantFields)) await onBackup("product", gid, label, snap);
-      } catch (err) {
-        failed(label, err);
+    failed,
+    product: (gid, label, input, variantFields) => attempt(label, async () => {
+      let cursor = null;
+      let tp = null;
+      const edges = [];
+      // variant metafield keys the sync writes; fewer variants per page when
+      // there are any, to keep the query under Shopify's cost limit
+      const vkeys = [...new Set(variantFields.flatMap((f) => (f.metafields || []).map((m) => `${m.namespace}.${m.key}`)))].slice(0, 50);
+      const vfirst = vkeys.length ? Math.max(5, Math.floor(600 / (vkeys.length + 2))) : 250;
+      for (let page = 0; page < 500; page++) {
+        const d = await gql(ctx.target, Q_BACKUP_PRODUCT, {
+          id: gid,
+          keys: mfKeys(input.metafields),
+          cursor,
+          vfirst: Math.min(vfirst, 250),
+          vkeys,
+          vmfFirst: Math.max(1, vkeys.length),
+        });
+        if (!d?.product) return;
+        if (!tp) tp = d.product;
+        edges.push(...(d.product.variants?.edges || []));
+        cursor = d.product.variants?.pageInfo?.hasNextPage ? d.product.variants.pageInfo.endCursor : null;
+        if (!cursor) break;
       }
-    },
-    async collection(gid, label, input, newRuleSet, newStatusConditions) {
-      try {
-        const d = await gql(ctx.target, Q_BACKUP_COLLECTION, { id: gid, keys: mfKeys(input.metafields) });
-        if (!d?.collection) return;
-        const snap = collectionSnapshot(d.collection, input.metafields);
-        if (collectionWouldChange(snap, input, newRuleSet, newStatusConditions, { metaobjectIds: ctx._ruleMetaobjectIds })) {
-          await onBackup("collection", gid, label, snap);
-        }
-      } catch (err) {
-        failed(label, err);
+      const snap = productSnapshot({ ...tp, variants: { edges } }, input.metafields, vkeys);
+      if (productWouldChange(snap, input, variantFields)) await save("product", gid, label, snap);
+    }),
+    collection: (gid, label, input, newRuleSet, newStatusConditions) => attempt(label, async () => {
+      const d = await gql(ctx.target, Q_BACKUP_COLLECTION, { id: gid, keys: mfKeys(input.metafields) });
+      if (!d?.collection) return;
+      const snap = collectionSnapshot(d.collection, input.metafields);
+      if (collectionWouldChange(snap, input, newRuleSet, newStatusConditions, { metaobjectIds: ctx._ruleMetaobjectIds })) {
+        await save("collection", gid, label, snap);
       }
-    },
-    async page(gid, label, input) {
-      try {
-        const d = await gql(ctx.target, Q_BACKUP_PAGE, { id: gid, keys: mfKeys(input.metafields) });
-        if (!d?.page) return;
-        const snap = pageSnapshot(d.page, input.metafields);
-        if (pageWouldChange(snap, input)) await onBackup("page", gid, label, snap);
-      } catch (err) {
-        failed(label, err);
-      }
-    },
-    async article(gid, label, input) {
-      try {
-        const d = await gql(ctx.target, Q_BACKUP_ARTICLE, { id: gid, keys: mfKeys(input.metafields) });
-        if (!d?.article) return;
-        const snap = articleSnapshot(d.article, input.metafields);
-        if (articleWouldChange(snap, input)) await onBackup("article", gid, label, snap);
-      } catch (err) {
-        failed(label, err);
-      }
-    },
+    }),
+    page: (gid, label, input) => attempt(label, async () => {
+      const d = await gql(ctx.target, Q_BACKUP_PAGE, { id: gid, keys: mfKeys(input.metafields) });
+      if (!d?.page) return;
+      const snap = pageSnapshot(d.page, input.metafields);
+      if (pageWouldChange(snap, input)) await save("page", gid, label, snap);
+    }),
+    article: (gid, label, input) => attempt(label, async () => {
+      const d = await gql(ctx.target, Q_BACKUP_ARTICLE, { id: gid, keys: mfKeys(input.metafields) });
+      if (!d?.article) return;
+      const snap = articleSnapshot(d.article, input.metafields);
+      if (articleWouldChange(snap, input)) await save("article", gid, label, snap);
+    }),
     // menus are replaced whole, so the whole menu is kept
-    async menu(gid, label) {
-      try {
-        const d = await gql(ctx.target, Q_BACKUP_MENU, { id: gid });
-        if (!d?.menu) return;
-        await onBackup("menu", gid, label, menuSnapshot(d.menu));
-      } catch (err) {
-        failed(label, err);
-      }
-    },
+    menu: (gid, label) => attempt(label, async () => {
+      const d = await gql(ctx.target, Q_BACKUP_MENU, { id: gid });
+      if (d?.menu) await save("menu", gid, label, menuSnapshot(d.menu));
+    }),
+    // Sales channels switched and products added to a collection:
+    // { channels: { published, unpublished } | null } or { addedProducts: [ids] }
+    placement: async (gid, label, { channels = null, addedProducts = [] }) =>
+      !channels && !addedProducts.length
+        ? true
+        : attempt(label, () => save("placement", gid, label, { channels, addedProducts })),
     // what the caller already read from this store (policy text, a redirect)
-    async raw(kind, gid, label, snap) {
-      try {
-        await onBackup(kind, gid, label, snap);
-      } catch (err) {
-        failed(label, err);
-      }
-    },
+    raw: (kind, gid, label, snap) => attempt(label, () => save(kind, gid, label, snap)),
   };
 }
 
