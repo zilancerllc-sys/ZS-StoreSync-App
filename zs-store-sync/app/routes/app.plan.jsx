@@ -628,9 +628,10 @@ function buildFeatures(planId, L, t) {
       }),
       ok: (L.locations || 0) > 0,
     },
-    { text: t("{n} Markets with currencies, languages and price lists", { n: fmt(L.markets) }), ok: (L.markets || 0) > 0 },
-    { text: t("{n} Selling plan groups (subscriptions, pre-orders)", { n: fmt(L.sellingPlans) }), ok: (L.sellingPlans || 0) > 0 },
-    { text: t("{n} B2B companies with catalogs (Shopify Plus stores)", { n: fmt(L.b2b) }), ok: (L.b2b || 0) > 0 },
+    // A type the plan doesn't have is left out: "0 Markets" reads like an offer.
+    L.markets > 0 && { text: t("{n} Markets with currencies, languages and price lists", { n: fmt(L.markets) }), ok: true },
+    L.sellingPlans > 0 && { text: t("{n} Selling plan groups (subscriptions, pre-orders)", { n: fmt(L.sellingPlans) }), ok: true },
+    L.b2b > 0 && { text: t("{n} B2B companies with catalogs (Shopify Plus stores)", { n: fmt(L.b2b) }), ok: true },
     { text: t("Manual steps checklist for what Shopify keeps out of apps"), ok: true },
     { text: t(sync.text), ok: sync.ok },
     // every plan with automatic sync has it (app.sync.jsx, plan-features.js)
@@ -646,7 +647,7 @@ function buildFeatures(planId, L, t) {
       ok: !!STORE_BACKUP[planId],
     },
     { text: t("Live stock sync from the source store"), ok: planHas(planId, "liveInventory") },
-  ];
+  ].filter(Boolean);
 }
 
 // ─── Component ────────────────────────────────────────────────────────────────

@@ -4,6 +4,7 @@
 import { registerHooks } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { transformSync } from "esbuild"; // comes with vite; reads the JSX of a route
 
 const APP = new URL("../../app/", import.meta.url).href;
 export const load = (path) => import(APP + path);
@@ -21,14 +22,14 @@ const SOURCES = {
   db: "export default new Proxy({}, { get: (_, k) => globalThis.__engineStub.db[k] });",
   shopify:
     "const s = globalThis.__engineStub; export const unauthenticated = { admin: (shop) => s.admin(shop) };" +
-    "export const authenticate = { webhook: (r) => s.webhook(r) }; export const sessionStorage = {}; export default {};",
+    "export const authenticate = { webhook: (r) => s.webhook(r), admin: (r) => s.authAdmin(r) }; export const sessionStorage = {}; export default {};",
 };
 registerHooks({
   resolve(spec, ctx, next) {
     if (/\/db\.server(\.js)?$/.test(spec)) return { url: "stub:db", shortCircuit: true };
     if (/\/shopify\.server(\.js)?$/.test(spec)) return { url: "stub:shopify", shortCircuit: true };
     if (/^\.\.?\//.test(spec) && !/\.(js|jsx|mjs|json)$/.test(spec) && ctx.parentURL?.startsWith("file:")) {
-      for (const ext of [".js", ".jsx"]) {
+      for (const ext of [".js", ".jsx", "/index.js"]) {
         const u = new URL(spec + ext, ctx.parentURL);
         if (existsSync(fileURLToPath(u))) return next(u.href, ctx);
       }
@@ -38,7 +39,8 @@ registerHooks({
   load(url, ctx, next) {
     if (url.startsWith("stub:")) return { format: "module", source: SOURCES[url.slice(5)], shortCircuit: true };
     if (url.startsWith("file:") && url.endsWith(".jsx")) {
-      return { format: "module", source: readFileSync(fileURLToPath(url), "utf8"), shortCircuit: true };
+      const { code } = transformSync(readFileSync(fileURLToPath(url), "utf8"), { loader: "jsx", jsx: "automatic" });
+      return { format: "module", source: code, shortCircuit: true };
     }
     return next(url, ctx);
   },

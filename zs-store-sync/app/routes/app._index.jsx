@@ -383,7 +383,7 @@ const pageStyles = `
   .ma-slider{overflow-x:auto;position:relative;z-index:1;scroll-behavior:smooth;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding:12px 4px;margin:-12px -4px;}
   .ma-slider::-webkit-scrollbar {display:none;}
   .ma-track{display:flex;gap:12px;}
-  .ma-card{flex:0 0 calc((100% - 24px) / 3);background:var(--zs-white);border:1px solid var(--zs-border);border-radius:12px;padding:.95rem 1rem 1rem;transition:transform .18s,box-shadow .18s,border-color .18s;position:relative;overflow:hidden;display:flex;flex-direction:column;}
+  .ma-card{flex:0 0 calc((100% - 24px) / 3);min-width:0;box-sizing:border-box;background:var(--zs-white);border:1px solid var(--zs-border);border-radius:12px;padding:.95rem 1rem 1rem;transition:transform .18s,box-shadow .18s,border-color .18s;position:relative;overflow:hidden;display:flex;flex-direction:column;}
   .ma-card::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--rose);transform:scaleY(0);transform-origin:bottom;transition:transform .22s;}
   .ma-card:hover{transform:translateY(-2px);box-shadow:var(--shadow-rose);border-color:transparent;}
   .ma-card:hover::before{transform:scaleY(1);}
@@ -398,8 +398,8 @@ const pageStyles = `
   .ma-name-wrap{flex:1;min-width:0;}
   .ma-name{font-family:var(--zs-font-display);font-size:14px;font-weight:600;color:var(--zs-dark);line-height:1.2;letter-spacing:-.005em;}
   .ma-cat{font-size:10px;color:var(--zs-muted);font-weight:600;margin-top:2px;text-transform:uppercase;letter-spacing:.5px;}
-  .ma-desc{font-size:12.5px;color:var(--zs-muted);line-height:1.5;margin-bottom:12px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}
-  .ma-card-bottom{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;padding-top:10px;border-top:1px solid var(--zs-border);}
+  .ma-desc{font-size:12.5px;color:var(--zs-muted);line-height:1.5;margin-bottom:12px;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;}
+  .ma-card-bottom{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;padding-top:10px;border-top:1px solid var(--zs-border);}
   .ma-pill{font-size:10.5px;font-weight:700;color:#3a4a28;background:var(--zs-sage-soft);padding:4px 10px;border-radius:20px;letter-spacing:.2px;white-space:nowrap;}
   .ma-cta{font-size:12px;font-weight:600;color:var(--rose);text-decoration:none;display:inline-flex;align-items:center;gap:4px;padding:5px 11px;border:1px solid var(--rose-soft);border-radius:18px;background:var(--zs-white);transition:all .15s;white-space:nowrap;}
   .ma-cta:hover{background:var(--rose);color:#fff;border-color:var(--rose);}
@@ -1140,12 +1140,12 @@ export default function Index() {
                           </div>
                           <div className="ma-name-wrap">
                             <div className="ma-name">{app.name}</div>
-                            <div className="ma-cat">{app.category}</div>
+                            <div className="ma-cat">{t(app.category)}</div>
                           </div>
                         </div>
-                        <p className="ma-desc">{app.description}</p>
+                        <p className="ma-desc">{t(app.description)}</p>
                         <div className="ma-card-bottom">
-                          <span className="ma-pill">{app.badge}</span>
+                          <span className="ma-pill">{t(app.badge)}</span>
                           <a
                             href={app.link}
                             target="_blank"

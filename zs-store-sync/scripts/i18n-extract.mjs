@@ -25,6 +25,9 @@ const SOURCES = [
   "app/lib/manual-steps.js",
   "app/lib/inventory-guards.js",
   "app/lib/price-rules.js",
+  "app/lib/status-text.js",
+  "app/live-inventory.server.js",
+  "app/recommended-apps.js",
   "app/routes/webhooks.app.uninstalled.jsx",
   "app/jobs.server.js", // job errors (e.g. failStaleJobs) shown on History / Migrate / Sync
 ];
@@ -52,12 +55,25 @@ for (const file of [...new Set(SOURCES.flatMap(files))]) {
     /\b(?:error|lastError|tagline|featureLabel|badge|q|a|text|name|label)\s*:\s*\n?\s*"((?:[^"\\]|\\.)*)"/g,
   )) {
     const s = unescape(m[1]);
+    if (file.endsWith("recommended-apps.js")) continue; // names aren't translated; the rest is read below
     if (/^[A-Z★].*[a-z]/.test(s) && !/^https?:|^[A-Z_]+$/.test(s)) keys.add(s);
   }
 
   // The Manual steps checklist renders its title / why fields through t().
   if (file.endsWith("manual-steps.js")) {
     for (const m of src.matchAll(/\b(?:title|why)\s*:\s*"((?:[^"\\]|\\.)*)"/g)) keys.add(unescape(m[1]));
+  }
+
+  // Stored status lines, split into a key and values (tStatus).
+  if (file.endsWith("status-text.js")) {
+    for (const m of src.matchAll(/\bkey\s*:\s*"((?:[^"\\]|\\.)*)"/g)) keys.add(unescape(m[1]));
+    const lines = src.match(/STATUS_LINES = \[([\s\S]*?)\];/)?.[1] || "";
+    for (const m of lines.matchAll(/"((?:[^"\\]|\\.)*)"/g)) keys.add(unescape(m[1]));
+  }
+
+  // The dashboard's "More apps" cards.
+  if (file.endsWith("recommended-apps.js")) {
+    for (const m of src.matchAll(/\b(?:category|description|badge)\s*:\s*"((?:[^"\\]|\\.)*)"/g)) keys.add(unescape(m[1]));
   }
 
   // Form checks that return the message itself (guardsFormError, priceRuleFormError).

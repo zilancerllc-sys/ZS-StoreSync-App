@@ -11,12 +11,14 @@ import {
   getLiveSettings,
   saveLiveSettings,
   approveLiveChanges,
+  countQueuedLive,
   readLocations,
   parseLocationMap,
   parseActivity,
   LIVE_PAUSED_SUMMARY,
 } from "../live-inventory.server";
 import { brandStyles } from "./zs-styles.js";
+import ConfirmPanel from "../components/ConfirmPanel";
 import { useT } from "../i18n";
 import {
   normalizePriceRule,
@@ -36,6 +38,12 @@ const fmtDate = (d) =>
   d
     ? new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" }).format(d)
     : null;
+
+// What a pause is holding back: { waiting, zeros }, zeros being how many of
+// those changes would set stock to 0 here (null = not known).
+async function readLiveWaiting(ownerShop, sourceShop) {
+  return { waiting: await countQueuedLive(ownerShop, sourceShop), zeros: null };
+}
 
 export const loader = async ({ request }) => {
   const { session, admin } = await authenticate.admin(request);
@@ -88,6 +96,10 @@ export const loader = async ({ request }) => {
       enabled: !!settings?.enabled && !liveOffByPlan,
       paused: !!settings?.pausedAt,
       pauseReason: settings?.pauseReason || null,
+      // how many stock changes the pause is holding back
+      ...(settings?.enabled && settings.pausedAt
+        ? await readLiveWaiting(shop, conn.sourceShop)
+        : { waiting: 0, zeros: null }),
       pausedLabel: fmtDate(settings?.pausedAt),
       lastRunLabel: fmtDate(settings?.lastRunAt),
       // The pause text only means something while paused (the pause banner
@@ -519,6 +531,20 @@ function LiveStockCard({ source, live, canLive }) {
   const t = useT();
   const fetcher = useFetcher();
   const [map, setMap] = useState(live?.locationMap || {});
+  // "These changes are right, copy them": its own fetcher, so limits that were
+  // changed but not saved stay as they are.
+  const approveFetcher = useFetcher();
+  const [askApprove, setAskApprove] = useState(false);
+  // The numbers the merchant says yes to: the ones on screen when the question
+  // was asked, not newer ones that came in while it was open.
+  const [shown, setShown] = useState({ waiting: 0, zeros: null });
+  const approving = approveFetcher.state !== "idle";
+  const approved = !approving && approveFetcher.data?.approved ? approveFetcher.data : null;
+  const approveError = !approving && approveFetcher.data && !approveFetcher.data.ok ? approveFetcher.data.error : null;
+  const stillPaused = !!live?.enabled && !!live?.paused;
+  useEffect(() => {
+    if (!stillPaused) setAskApprove(false);
+  }, [stillPaused]);
   const [edited, setEdited] = useState(false);
   const change = (fn) => (e) => { setEdited(true); fn(e.target.value); };
   const [maxZero, setMaxZero] = useState(live?.maxZeroPerBatch ?? 20);
@@ -571,13 +597,67 @@ function LiveStockCard({ source, live, canLive }) {
           <PauseCircle size={16} />
           <span>
             <b>{t("Paused by the safety check on {date} UTC — nothing in that batch was written.", { date: live.pausedLabel })}</b>{" "}
-            {tStatus(t, live.pauseReason)}. {t("Check the stock on the source store. If it is right, raise the limit below and then press Resume; the waiting changes are then copied. With the same limit it pauses again.")}
+            {tStatus(t, live.pauseReason)}.{" "}
+            {live.waiting > 0
+              ? t("Stock changes waiting: {n}. Check the stock on the source store. If it is right, copy them once with the button below, or raise the limit and press Resume. With the same limit, Resume pauses again.", { n: live.waiting })
+              : t("No stock change is waiting. Press Resume to switch it on again.")}
           </span>
         </div>
       )}
-      {live.enabled && !live.paused && (
-        <div className="zs-banner ok">
+      {stillPaused && live.waiting > 0 && !askApprove && (
+        <div className="zs-actions" style={{ marginTop: 12, marginBottom: 16 }}>
+          <button type="button" className="zs-btn" disabled={busy || approving || !canLive} onClick={() => {
+              setShown({ waiting: live.waiting, zeros: live.zeros ?? null });
+              setAskApprove(true);
+            }}>
+            <CheckCircle2 size={15} /> {t("These changes are right, copy them ({n})", { n: live.waiting })}
+          </button>
+        </div>
+      )}
+      {stillPaused && askApprove && (
+        <ConfirmPanel
+          title={t("Copy all waiting stock changes to this store?")}
+          cancel={t("Not yet")}
+          confirm={approving ? t("Starting…") : t("Yes, copy them")}
+          busy={approving}
+          error={approveError}
+          onCancel={() => setAskApprove(false)}
+          onConfirm={() => approveFetcher.submit({ intent: "approveLive", sourceShop: source, zeros: shown.zeros ?? "" }, { method: "post" })}
+        >
+          <ul>
+            <li>{t("Every change that is waiting now ({n}) is copied, also the ones above your limits.", { n: shown.waiting })}</li>
+            <li>
+              <b>
+                {shown.zeros == null
+                  ? t("Variants can drop to 0 and sell out on this store.")
+                  : shown.zeros > 0
+                    ? t("Of these, {n} would set the stock to 0 here, so those variants sell out on this store.", { n: shown.zeros })
+                    : t("None of them sets the stock to 0 here.")}
+              </b>
+            </li>
+            <li>{t("This counts one time. Your limits stay as they are and check every later change again.")}</li>
+          </ul>
+        </ConfirmPanel>
+      )}
+      {approved && (
+        <div className="zs-banner ok" role="status">
           <CheckCircle2 size={16} />
+          <span>
+            {approved.queued > 0
+              ? t("Approved. Stock changes being copied: {n}, up to 100 per minute. The list below shows them as they are written.", { n: approved.queued })
+              : t("Approved. Nothing was waiting any more; live stock sync is on again.")}
+          </span>
+        </div>
+      )}
+      {approveError && !askApprove && (
+        <div className="zs-banner err" role="alert">
+          <AlertCircle size={16} /> {t(approveError)}
+        </div>
+      )}
+      {live.enabled && !live.paused && (
+        // no green tick while the source store doesn't answer
+        <div className={/^Can't reach/.test(live.lastSummary || "") ? "zs-banner info" : "zs-banner ok"}>
+          {/^Can't reach/.test(live.lastSummary || "") ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
           <span>
             {t("Live stock sync is on.")}
             {live.lastRunLabel && live.lastSummary
@@ -702,12 +782,12 @@ function LiveStockCard({ source, live, canLive }) {
             {live.activity.map((a, i) => (
               <tr key={i}>
                 <td>{a.atLabel}</td>
-                <td>{a.label}</td>
+                <td>{tStatus(t, a.label)}</td>
                 <td>
                   {a.error
-                    ? `✕ ${a.error}`
+                    ? `✕ ${tStatus(t, a.error)}`
                     : a.skipped
-                      ? `↪ ${a.skipped}`
+                      ? `↪ ${tStatus(t, a.skipped)}`
                       : `${a.from ?? "—"} → ${a.to}`}
                 </td>
               </tr>
