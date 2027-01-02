@@ -37,6 +37,8 @@ export const PERIODS = {
   all: { label: "All time", days: null },
 };
 
+// runs that copy something: not previews, undos or restores
+const COPY_RUNS = { mode: { notIn: ["undo", "dryrun", "restore"] } };
 const STUCK_AFTER_MS = 2 * DAY;
 
 const startOfUtcDay = (t) => {
@@ -64,11 +66,11 @@ export async function loadOwnerDashboard(periodKey = "7d") {
       prisma.subscription.findMany({ select: { shop: true, plan: true, status: true, pendingPlan: true, lockedUntil: true, usageJson: true, periodStart: true } }),
       prisma.storeConnection.groupBy({ by: ["ownerShop"], _count: { _all: true } }),
       prisma.storeConnection.findMany({ select: { sourceShop: true }, distinct: ["sourceShop"] }),
-      prisma.migrationJob.groupBy({ by: ["shop", "status"], _count: { _all: true } }),
-      prisma.migrationJob.groupBy({ by: ["shop"], _max: { createdAt: true } }),
+      prisma.migrationJob.groupBy({ by: ["shop", "status"], where: COPY_RUNS, _count: { _all: true } }),
+      prisma.migrationJob.groupBy({ by: ["shop"], where: COPY_RUNS, _max: { createdAt: true } }),
       prisma.migrationJob.groupBy({
         by: ["shop"],
-        where: { createdAt: { gte: new Date(start), lte: new Date(end) }, mode: { notIn: ["undo", "dryrun", "restore"] }, status: { in: ["completed", "partial"] } },
+        where: { createdAt: { gte: new Date(start), lte: new Date(end) }, ...COPY_RUNS, status: { in: ["completed", "partial"] } },
         _count: { _all: true },
         _sum: { createdCount: true },
       }),

@@ -182,3 +182,17 @@ test("the sync page names what is overwritten for good before the sync is starte
   assert.deepEqual(overwrittenForGood(["products", "inventory", "metaobjects", "translations"], true), ["Stock levels", "Metaobjects", "Translations"]);
   assert.deepEqual(overwrittenForGood(["products", "pages", "files"], false), ["Products", "Pages"]);
 });
+test("owner page: a store that only ran a preview doesn't count as having copied", async () => {
+  const { loadOwnerDashboard } = await load("lib/owner-dashboard.server.js");
+  const at = new Date(Date.now() - 5 * 86400e3);
+  const counted = (w) => !w?.mode?.notIn?.includes("dryrun");
+  const table = { findMany: async () => [], groupBy: async () => [] };
+  stub.db = new Proxy({
+    session: { findMany: async () => [{ shop: "a.myshopify.com", email: "a@b.co", accessToken: "x" }] },
+    merchantContact: { findMany: async () => [{ shop: "a.myshopify.com", email: "a@b.co", installedAt: at }] },
+    migrationJob: { findMany: async () => [], groupBy: async ({ where }) => (counted(where) ? [{ shop: "a.myshopify.com", status: "completed", _count: { _all: 1 }, _max: { createdAt: at }, _sum: {} }] : []) },
+  }, { get: (d, k) => d[k] ?? table });
+  const { rows } = await loadOwnerDashboard("7d");
+  assert.equal(rows[0].jobsDone, 0);
+  assert.equal(rows[0].stuck, true);
+});

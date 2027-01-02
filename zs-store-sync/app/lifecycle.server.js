@@ -529,7 +529,7 @@ export async function offerSetupByHand(shop) {
   try {
     const [conns, done, schedules] = await Promise.all([
       db.storeConnection.count({ where: { ownerShop: shop } }),
-      db.migrationJob.count({ where: { shop, status: { in: ["completed", "partial"] } } }),
+      db.migrationJob.count({ where: finishedRunWhere(shop) }),
       db.syncSchedule.count({ where: { ownerShop: shop, enabled: true } }),
     ]);
     kind = done > 0 || schedules > 0 ? "more" : conns > 0 ? "connected" : "start";
