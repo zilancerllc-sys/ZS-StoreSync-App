@@ -1183,7 +1183,11 @@
   "stock levels could not be read in full": "在庫数をすべて読み取れませんでした",
   "it is a draft or archived on the source store, and an active product there has the same SKU or barcode": "コピー元ストアでは下書きまたはアーカイブ済みで、同じSKUまたはバーコードの販売中の商品が別にあります",
   "Every change that is waiting now ({n}) is copied, also the ones above your limits.": "現在保留中の変更（{n}件）は、上限を超えるものも含めてすべてコピーされます。",
-  "Variants can drop to 0 and sell out on this store.": "このストアで在庫が0になり、売り切れになるバリエーションが出る場合があります。",
   "Of these, {n} would set the stock to 0 here, so those variants sell out on this store.": "このうち{n}件は在庫が0になり、そのバリエーションはこのストアで売り切れになります。",
-  "None of them sets the stock to 0 here.": "在庫が0になる変更はありません。"
+  "None of them sets the stock to 0 here.": "在庫が0になる変更はありません。",
+  "{count} variants would drop to 0 now, more than the {left} left of the number you confirmed. Check the source store, then confirm again": "現在{count}件のバリエーションが0になり、確認した件数の残り{left}件を超えます。コピー元ストアを確認してから、もう一度承認してください",
+  "The waiting changes are still being counted. Reload this page and try again.": "保留中の変更をまだ数えています。このページを再読み込みして、もう一度お試しください。",
+  "Counting how many of them would set the stock to 0 here. This can take a few minutes; the button works when it is done.": "このうち何件がこのストアの在庫を0にするかを数えています。数分かかることがあります。終わるとボタンが使えるようになります。",
+  "New changes came in; the number of variants going to 0 is being counted again.": "新しい変更が届いたため、在庫が0になるバリエーションの件数を数え直しています。",
+  "You approve up to {n} variants going to 0. If it would be more, live stock sync pauses again.": "在庫が0になるバリエーションを{n}件まで承認します。それを超える場合、在庫のリアルタイム同期は再び一時停止します。"
 }

@@ -35,6 +35,11 @@ const PATTERNS = [
     key: "{updated} updated · {unchanged} already right · {skipped} skipped",
     vars: (m) => ({ updated: m[1], unchanged: m[2], skipped: m[3] }),
   },
+  {
+    re: /^(\d+) variants would drop to 0 now, more than the (\d+) left of the number you confirmed\. Check the source store, then confirm again$/,
+    key: "{count} variants would drop to 0 now, more than the {left} left of the number you confirmed. Check the source store, then confirm again",
+    vars: (m) => ({ count: m[1], left: m[2] }),
+  },
   // Live stock: a source store that is gone, and why a variant was left alone
   // (live-inventory.server.js, inventory-guards.js).
   {

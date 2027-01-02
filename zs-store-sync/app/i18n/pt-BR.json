@@ -1183,7 +1183,11 @@
   "stock levels could not be read in full": "não foi possível ler todos os níveis de estoque",
   "it is a draft or archived on the source store, and an active product there has the same SKU or barcode": "o item é um rascunho ou está arquivado na loja de origem, e um produto ativo de lá tem o mesmo SKU ou código de barras",
   "Every change that is waiting now ({n}) is copied, also the ones above your limits.": "Todas as alterações em espera agora ({n}) são copiadas, inclusive as que passam dos seus limites.",
-  "Variants can drop to 0 and sell out on this store.": "Variantes podem cair para 0 e esgotar nesta loja.",
   "Of these, {n} would set the stock to 0 here, so those variants sell out on this store.": "Dessas, {n} deixariam o estoque em 0 aqui, e essas variantes se esgotam nesta loja.",
-  "None of them sets the stock to 0 here.": "Nenhuma delas deixa o estoque em 0 aqui."
+  "None of them sets the stock to 0 here.": "Nenhuma delas deixa o estoque em 0 aqui.",
+  "{count} variants would drop to 0 now, more than the {left} left of the number you confirmed. Check the source store, then confirm again": "{count} variantes cairiam para 0 agora, mais do que as {left} que restam do número que você confirmou. Confira a loja de origem e confirme de novo",
+  "The waiting changes are still being counted. Reload this page and try again.": "As alterações em espera ainda estão sendo contadas. Recarregue esta página e tente de novo.",
+  "Counting how many of them would set the stock to 0 here. This can take a few minutes; the button works when it is done.": "Contando quantas delas deixariam o estoque em 0 aqui. Isso pode levar alguns minutos; depois o botão fica ativo.",
+  "New changes came in; the number of variants going to 0 is being counted again.": "Chegaram novas alterações; o número de variantes que caem para 0 está sendo contado de novo.",
+  "You approve up to {n} variants going to 0. If it would be more, live stock sync pauses again.": "Você aprova até {n} variantes caindo para 0. Se forem mais, a sincronização de estoque em tempo real pausa de novo."
 }

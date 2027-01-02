@@ -1,6 +1,6 @@
 import { networkSafeAction } from "../network-safe.js";
-import { useEffect, useState } from "react";
-import { useLoaderData, useFetcher, useNavigate, Link as RouterLink } from "react-router";
+import { useEffect, useRef, useState } from "react";
+import { useLoaderData, useFetcher, useNavigate, useRevalidator, Link as RouterLink } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate, unauthenticated } from "../shopify.server";
 import db from "../db.server";
@@ -11,7 +11,7 @@ import {
   getLiveSettings,
   saveLiveSettings,
   approveLiveChanges,
-  countQueuedLive,
+  pausedLiveChanges,
   readLocations,
   parseLocationMap,
   parseActivity,
@@ -38,12 +38,6 @@ const fmtDate = (d) =>
   d
     ? new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" }).format(d)
     : null;
-
-// What a pause is holding back: { waiting, zeros }, zeros being how many of
-// those changes would set stock to 0 here (null = not known).
-async function readLiveWaiting(ownerShop, sourceShop) {
-  return { waiting: await countQueuedLive(ownerShop, sourceShop), zeros: null };
-}
 
 export const loader = async ({ request }) => {
   const { session, admin } = await authenticate.admin(request);
@@ -96,10 +90,11 @@ export const loader = async ({ request }) => {
       enabled: !!settings?.enabled && !liveOffByPlan,
       paused: !!settings?.pausedAt,
       pauseReason: settings?.pauseReason || null,
-      // how many stock changes the pause is holding back
-      ...(settings?.enabled && settings.pausedAt
-        ? await readLiveWaiting(shop, conn.sourceShop)
-        : { waiting: 0, zeros: null }),
+      // What the pause is holding back; zeros is null until it was counted.
+      ...(settings?.enabled && settings.pausedAt && !liveOffByPlan
+        ? await pausedLiveChanges(shop, conn.sourceShop)
+        : { waiting: 0, zeros: null, counting: false }),
+      pausedAt: settings?.pausedAt ? new Date(settings.pausedAt).toISOString() : null,
       pausedLabel: fmtDate(settings?.pausedAt),
       lastRunLabel: fmtDate(settings?.lastRunAt),
       // The pause text only means something while paused (the pause banner
@@ -210,7 +205,7 @@ export const action = async ({ request }) => {
 
   // "These changes are right, copy them", one time, while paused
   if (intent === "approveLive") {
-    const r = await approveLiveChanges(shop, sourceShop);
+    const r = await approveLiveChanges(shop, sourceShop, form.get("zeros"));
     return r.error ? { ok: false, intent, error: r.error } : { ok: true, intent, approved: true, queued: r.queued };
   }
 
@@ -539,12 +534,34 @@ function LiveStockCard({ source, live, canLive }) {
   // was asked, not newer ones that came in while it was open.
   const [shown, setShown] = useState({ waiting: 0, zeros: null });
   const approving = approveFetcher.state !== "idle";
-  const approved = !approving && approveFetcher.data?.approved ? approveFetcher.data : null;
-  const approveError = !approving && approveFetcher.data && !approveFetcher.data.ok ? approveFetcher.data.error : null;
   const stillPaused = !!live?.enabled && !!live?.paused;
+  // gone when it paused again: the banner then says what happened
+  const approved = !approving && !stillPaused && approveFetcher.data?.approved ? approveFetcher.data : null;
+  const approveError = !approving && approveFetcher.data && !approveFetcher.data.ok ? approveFetcher.data.error : null;
+  // the question belongs to one pause and its numbers
+  useEffect(() => setAskApprove(false), [live?.pausedAt]);
+  // Counting runs behind the page: look again until the number is there, less
+  // often when it takes long, and not while nobody is looking.
+  const revalidator = useRevalidator();
+  const look = useRef(null);
+  look.current = () => {
+    if (!document.hidden && revalidator.state === "idle") revalidator.revalidate();
+  };
+  const counting = stillPaused && live.waiting > 0 && !!live.counting;
   useEffect(() => {
-    if (!stillPaused) setAskApprove(false);
-  }, [stillPaused]);
+    if (!counting) return undefined;
+    let timer;
+    let wait = 3000;
+    const next = () => {
+      timer = setTimeout(() => {
+        look.current();
+        wait = Math.min(wait + 1000, 15000);
+        next();
+      }, wait);
+    };
+    next();
+    return () => clearTimeout(timer);
+  }, [counting]);
   const [edited, setEdited] = useState(false);
   const change = (fn) => (e) => { setEdited(true); fn(e.target.value); };
   const [maxZero, setMaxZero] = useState(live?.maxZeroPerBatch ?? 20);
@@ -552,7 +569,14 @@ function LiveStockCard({ source, live, canLive }) {
   // Reset only when the saved map really changes: every revalidation (any POST
   // on the page) returns a new object, which must not wipe unsaved choices.
   const savedMapKey = JSON.stringify(live?.locationMap || {});
-  useEffect(() => setMap(JSON.parse(savedMapKey)), [savedMapKey]);
+  // A reload that couldn't read the locations says nothing about the map.
+  const appliedMap = useRef(savedMapKey);
+  const unread = !!live?.locationError;
+  useEffect(() => {
+    if (unread || appliedMap.current === savedMapKey) return;
+    appliedMap.current = savedMapKey;
+    setMap(JSON.parse(savedMapKey));
+  }, [savedMapKey, unread]);
   if (!live) return null;
   const busy = fetcher.state !== "idle";
   const res = edited || busy ? null : fetcher.data;
@@ -606,12 +630,19 @@ function LiveStockCard({ source, live, canLive }) {
       )}
       {stillPaused && live.waiting > 0 && !askApprove && (
         <div className="zs-actions" style={{ marginTop: 12, marginBottom: 16 }}>
-          <button type="button" className="zs-btn" disabled={busy || approving || !canLive} onClick={() => {
-              setShown({ waiting: live.waiting, zeros: live.zeros ?? null });
+          <button type="button" className="zs-btn" disabled={busy || approving || !canLive || live.zeros == null} onClick={() => {
+              setShown({ waiting: live.waiting, zeros: live.zeros });
               setAskApprove(true);
             }}>
             <CheckCircle2 size={15} /> {t("These changes are right, copy them ({n})", { n: live.waiting })}
           </button>
+          {counting && (
+            <p role="status" style={{ flexBasis: "100%", margin: 0, fontSize: 13 }}>
+              {live.zeros == null
+                ? t("Counting how many of them would set the stock to 0 here. This can take a few minutes; the button works when it is done.")
+                : t("New changes came in; the number of variants going to 0 is being counted again.")}
+            </p>
+          )}
         </div>
       )}
       {stillPaused && askApprove && (
@@ -622,19 +653,18 @@ function LiveStockCard({ source, live, canLive }) {
           busy={approving}
           error={approveError}
           onCancel={() => setAskApprove(false)}
-          onConfirm={() => approveFetcher.submit({ intent: "approveLive", sourceShop: source, zeros: shown.zeros ?? "" }, { method: "post" })}
+          onConfirm={() => approveFetcher.submit({ intent: "approveLive", sourceShop: source, zeros: String(shown.zeros) }, { method: "post" })}
         >
           <ul>
             <li>{t("Every change that is waiting now ({n}) is copied, also the ones above your limits.", { n: shown.waiting })}</li>
             <li>
               <b>
-                {shown.zeros == null
-                  ? t("Variants can drop to 0 and sell out on this store.")
-                  : shown.zeros > 0
-                    ? t("Of these, {n} would set the stock to 0 here, so those variants sell out on this store.", { n: shown.zeros })
-                    : t("None of them sets the stock to 0 here.")}
+                {shown.zeros > 0
+                  ? t("Of these, {n} would set the stock to 0 here, so those variants sell out on this store.", { n: shown.zeros })
+                  : t("None of them sets the stock to 0 here.")}
               </b>
             </li>
+            <li>{t("You approve up to {n} variants going to 0. If it would be more, live stock sync pauses again.", { n: shown.zeros })}</li>
             <li>{t("This counts one time. Your limits stay as they are and check every later change again.")}</li>
           </ul>
         </ConfirmPanel>

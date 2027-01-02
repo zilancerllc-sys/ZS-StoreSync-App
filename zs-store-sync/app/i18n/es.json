@@ -1183,7 +1183,11 @@
   "stock levels could not be read in full": "no se pudieron leer todos los niveles de stock",
   "it is a draft or archived on the source store, and an active product there has the same SKU or barcode": "el artículo es un borrador o está archivado en la tienda de origen, y allí un producto activo tiene el mismo SKU o código de barras",
   "Every change that is waiting now ({n}) is copied, also the ones above your limits.": "Se copian todos los cambios en espera ({n}), también los que superan tus límites.",
-  "Variants can drop to 0 and sell out on this store.": "Algunas variantes pueden quedar en 0 y agotarse en esta tienda.",
   "Of these, {n} would set the stock to 0 here, so those variants sell out on this store.": "De ellos, {n} dejarían el stock en 0 aquí, así que esas variantes se agotan en esta tienda.",
-  "None of them sets the stock to 0 here.": "Ninguno deja el stock en 0 aquí."
+  "None of them sets the stock to 0 here.": "Ninguno deja el stock en 0 aquí.",
+  "{count} variants would drop to 0 now, more than the {left} left of the number you confirmed. Check the source store, then confirm again": "{count} variantes quedarían ahora en 0, más que las {left} que quedan del número que confirmaste. Revisa la tienda de origen y confirma de nuevo",
+  "The waiting changes are still being counted. Reload this page and try again.": "Los cambios en espera todavía se están contando. Recarga esta página e inténtalo de nuevo.",
+  "Counting how many of them would set the stock to 0 here. This can take a few minutes; the button works when it is done.": "Contando cuántos de ellos dejarían el stock en 0 aquí. Puede tardar unos minutos; después el botón estará activo.",
+  "New changes came in; the number of variants going to 0 is being counted again.": "Han llegado cambios nuevos; se está volviendo a contar cuántas variantes quedan en 0.",
+  "You approve up to {n} variants going to 0. If it would be more, live stock sync pauses again.": "Apruebas hasta {n} variantes que quedan en 0. Si fueran más, la sincronización de stock en vivo vuelve a pausarse."
 }

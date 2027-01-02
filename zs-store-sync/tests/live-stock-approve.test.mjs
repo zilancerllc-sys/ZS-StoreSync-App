@@ -6,15 +6,16 @@ import fs from "node:fs";
 import { load, stub } from "./helpers/engine-harness.mjs";
 import { memoryDb } from "./helpers/memory-db.mjs";
 import { tStatus, STATUS_LINES } from "../app/lib/status-text.js";
-import { pickTargetVariant, planInventoryWrites } from "../app/lib/inventory-guards.js";
+import { pickTargetVariant, planInventoryWrites, tooManyZeros } from "../app/lib/inventory-guards.js";
 
 const route = await load("routes/app.rules.jsx");
+const { countingDone } = await load("live-inventory.server.js");
 const OWN = "own.myshopify.com";
 const SRC = "src.myshopify.com";
 
 function setup({ plan = "growth", live = {}, waiting = 25, verified = true } = {}) {
   stub.db = memoryDb({
-    liveInventorySync: { rows: [{ id: "L1", ownerShop: OWN, sourceShop: SRC, enabled: true, pausedAt: new Date(), pauseReason: "25 variants would drop to 0 at once (your limit is 20)", approvedAt: null, locationMapJson: "{}", maxZeroPerBatch: 20, maxUnitChange: 1000, lastSummary: null, activityJson: "[]", ...live }] },
+    liveInventorySync: { rows: [{ id: "L1", ownerShop: OWN, sourceShop: SRC, enabled: true, pausedAt: new Date(), pauseReason: "25 variants would drop to 0 at once (your limit is 20)", approvedAt: null, approvedZeros: null, queuedZeros: 18, zerosCountedAt: new Date(), locationMapJson: "{}", maxZeroPerBatch: 20, maxUnitChange: 1000, lastSummary: null, activityJson: "[]", ...live }] },
     pendingInventorySync: { rows: Array.from({ length: waiting }, (_, i) => ({ id: `p${i}`, ownerShop: OWN, sourceShop: SRC, inventoryItemId: String(i), createdAt: new Date(Date.now() - 1000) })) },
     session: { rows: [{ id: "t", shop: SRC, isOnline: false, accessToken: "x" }] },
     storeConnection: { rows: [{ id: "c", ownerShop: OWN, sourceShop: SRC, codeVerified: true, authorized: verified }].filter(() => verified) },
@@ -30,37 +31,56 @@ const row = () => stub.db.tables.liveInventorySync[0];
 
 test("approveLive: lets what is waiting through once and keeps the limits", async () => {
   setup();
-  assert.deepEqual(await post({ intent: "approveLive", sourceShop: SRC }), { ok: true, intent: "approveLive", approved: true, queued: 25 });
+  assert.deepEqual(await post({ intent: "approveLive", sourceShop: SRC, zeros: "18" }), { ok: true, intent: "approveLive", approved: true, queued: 25 });
   assert.equal(row().pausedAt, null);
   assert.ok(row().approvedAt instanceof Date);
   assert.equal(row().maxZeroPerBatch, 20);
+  assert.equal(row().approvedZeros, 18, "the confirmed number is the limit of this approval");
+});
+
+test("approveLive: nothing is approved without the number that was shown", async () => {
+  for (const zeros of [undefined, "", "null", "-1"]) {
+    setup();
+    const r = await post({ intent: "approveLive", sourceShop: SRC, ...(zeros === undefined ? {} : { zeros }) });
+    assert.deepEqual(r, { ok: false, intent: "approveLive", error: "The waiting changes are still being counted. Reload this page and try again." });
+    assert.ok(row().pausedAt, "still paused");
+    assert.equal(row().approvedAt, null);
+  }
 });
 
 test("approveLive: refused when not paused, without the plan, and for an unknown store", async () => {
   setup({ live: { pausedAt: null } });
-  assert.deepEqual(await post({ intent: "approveLive", sourceShop: SRC }), { ok: false, intent: "approveLive", error: "Live stock sync isn't paused." });
+  assert.deepEqual(await post({ intent: "approveLive", sourceShop: SRC, zeros: "18" }), { ok: false, intent: "approveLive", error: "Live stock sync isn't paused." });
   setup({ plan: "starter" });
-  const r = await post({ intent: "approveLive", sourceShop: SRC });
+  const r = await post({ intent: "approveLive", sourceShop: SRC, zeros: "18" });
   assert.equal(r.ok, false);
   assert.ok(row().pausedAt, "still paused");
   setup({ verified: false });
-  assert.equal((await post({ intent: "approveLive", sourceShop: SRC })).ok, false);
+  assert.equal((await post({ intent: "approveLive", sourceShop: SRC, zeros: "18" })).ok, false);
   assert.ok(row().pausedAt, "still paused");
 });
 
-test("the page knows how many changes a pause is holding back", async () => {
-  const load = async () => (await route.loader({ request: new Request("http://app.test/app/rules") })).live;
+test("the page gets both numbers, and knows while they are still counted", async () => {
+  const page = async () => {
+    const { waiting, zeros, counting } = (await route.loader({ request: new Request("http://app.test/app/rules") })).live;
+    return { waiting, zeros, counting };
+  };
   setup({ waiting: 25 });
-  assert.equal((await load()).waiting, 25);
+  assert.deepEqual(await page(), { waiting: 25, zeros: 18, counting: false });
   setup({ waiting: 3, live: { pausedAt: null } });
-  assert.equal((await load()).waiting, 0);
+  assert.deepEqual(await page(), { waiting: 0, zeros: null, counting: false });
+  setup({ waiting: 0, live: { id: "L2", queuedZeros: null, zerosCountedAt: null } });
+  assert.deepEqual(await page(), { waiting: 0, zeros: null, counting: true });
+  await countingDone();
+  assert.deepEqual(await page(), { waiting: 0, zeros: 0, counting: false });
 });
 
 test("the confirm names both numbers and sends the confirmed zeros", () => {
   const src = fs.readFileSync(new URL("../app/routes/app.rules.jsx", import.meta.url), "utf8");
-  assert.match(src, /intent: "approveLive", sourceShop: source, zeros: shown\.zeros/);
+  assert.match(src, /intent: "approveLive", sourceShop: source, zeros: String\(shown\.zeros\)/);
   assert.match(src, /\{ n: shown\.waiting \}/);
-  assert.match(src, /\{ n: shown\.zeros \}/);
+  assert.match(src, /You approve up to \{n\} variants going to 0[^"]*", \{ n: shown\.zeros \}/);
+  assert.match(src, /\|\| live\.zeros == null\}/, "no button before the number is known");
 });
 
 const dict = (l) => JSON.parse(fs.readFileSync(new URL(`../app/i18n/${l}.json`, import.meta.url), "utf8"));
@@ -80,6 +100,7 @@ test("the engine's summary and activity lines are translated, also a reason insi
     "Gave up after 30 tries: the source store didn't answer",
     "Gave up after 5 tries: couldn't read this store (its stock wasn't returned)",
     "12 change(s) not written",
+    tooManyZeros(40, 7),
     "SKU A, SKU B, SKU C, SKU D, barcode 5 and 3 more",
     `on more than one variant each, so their stock isn't copied: ${fix}`,
     ambiguous,

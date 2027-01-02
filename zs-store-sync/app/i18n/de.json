@@ -1183,7 +1183,11 @@
   "stock levels could not be read in full": "die Bestände konnten nicht vollständig gelesen werden",
   "it is a draft or archived on the source store, and an active product there has the same SKU or barcode": "der Artikel ist im Quellshop ein Entwurf oder archiviert, und ein aktives Produkt dort hat dieselbe SKU oder denselben Barcode",
   "Every change that is waiting now ({n}) is copied, also the ones above your limits.": "Jede Änderung, die jetzt wartet ({n}), wird kopiert, auch die über deinen Limits.",
-  "Variants can drop to 0 and sell out on this store.": "Varianten können auf 0 fallen und in diesem Shop ausverkauft sein.",
   "Of these, {n} would set the stock to 0 here, so those variants sell out on this store.": "Davon setzen {n} den Bestand hier auf 0; diese Varianten sind dann in diesem Shop ausverkauft.",
-  "None of them sets the stock to 0 here.": "Keine davon setzt den Bestand hier auf 0."
+  "None of them sets the stock to 0 here.": "Keine davon setzt den Bestand hier auf 0.",
+  "{count} variants would drop to 0 now, more than the {left} left of the number you confirmed. Check the source store, then confirm again": "{count} Varianten würden jetzt auf 0 fallen, mehr als die {left}, die von der bestätigten Anzahl noch übrig sind. Prüfe den Quellshop und bestätige dann erneut",
+  "The waiting changes are still being counted. Reload this page and try again.": "Die wartenden Änderungen werden noch gezählt. Lade diese Seite neu und versuche es erneut.",
+  "Counting how many of them would set the stock to 0 here. This can take a few minutes; the button works when it is done.": "Es wird gezählt, wie viele davon den Bestand hier auf 0 setzen würden. Das kann ein paar Minuten dauern; danach ist die Schaltfläche aktiv.",
+  "New changes came in; the number of variants going to 0 is being counted again.": "Neue Änderungen sind eingegangen; die Anzahl der Varianten, die auf 0 fallen, wird neu gezählt.",
+  "You approve up to {n} variants going to 0. If it would be more, live stock sync pauses again.": "Du gibst bis zu {n} Varianten frei, die auf 0 fallen. Wären es mehr, pausiert die Live-Bestandssynchronisierung wieder."
 }

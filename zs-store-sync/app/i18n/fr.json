@@ -1183,7 +1183,11 @@
   "stock levels could not be read in full": "les stocks n'ont pas pu être lus en entier",
   "it is a draft or archived on the source store, and an active product there has the same SKU or barcode": "l'article est un brouillon ou archivé dans la boutique source, et un produit actif y a le même SKU ou code-barres",
   "Every change that is waiting now ({n}) is copied, also the ones above your limits.": "Chaque modification en attente ({n}) est copiée, même au-delà de vos limites.",
-  "Variants can drop to 0 and sell out on this store.": "Des variantes peuvent tomber à 0 et être épuisées dans cette boutique.",
   "Of these, {n} would set the stock to 0 here, so those variants sell out on this store.": "Parmi elles, {n} mettraient le stock à 0 ici : ces variantes seraient épuisées dans cette boutique.",
-  "None of them sets the stock to 0 here.": "Aucune ne met le stock à 0 ici."
+  "None of them sets the stock to 0 here.": "Aucune ne met le stock à 0 ici.",
+  "{count} variants would drop to 0 now, more than the {left} left of the number you confirmed. Check the source store, then confirm again": "{count} variantes tomberaient maintenant à 0, plus que les {left} restantes sur le nombre que vous avez confirmé. Vérifiez la boutique source, puis confirmez à nouveau",
+  "The waiting changes are still being counted. Reload this page and try again.": "Les modifications en attente sont encore en cours de comptage. Rechargez cette page et réessayez.",
+  "Counting how many of them would set the stock to 0 here. This can take a few minutes; the button works when it is done.": "Comptage des modifications qui mettraient le stock à 0 ici. Cela peut prendre quelques minutes ; le bouton sera ensuite actif.",
+  "New changes came in; the number of variants going to 0 is being counted again.": "De nouvelles modifications sont arrivées ; le nombre de variantes passant à 0 est recompté.",
+  "You approve up to {n} variants going to 0. If it would be more, live stock sync pauses again.": "Vous approuvez jusqu'à {n} variantes passant à 0. Au-delà, la synchronisation du stock en direct se remet en pause."
 }
