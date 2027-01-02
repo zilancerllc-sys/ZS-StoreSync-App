@@ -1371,12 +1371,13 @@ async function copyCatalog(ctx, cat, context, label) {
       problem = `it couldn't be switched on (${short(err)})`;
     }
   }
-  if (live && problem) leftAsDraft(ctx, cat, label, problem);
+  if (live && problem) leftAsDraft(ctx, cat, catalogId, label, problem);
   if (stopped) throw stopped;
   return catalogId;
 }
 
-function leftAsDraft(ctx, cat, label, problem) {
+function leftAsDraft(ctx, cat, id, label, problem) {
+  ctx.note?.("drafts", [...(ctx.notes?.drafts || []), id]);
   ctx.counters.failed++;
   ctx.onLog(`  ✕ ${label}: catalog "${cat.title}" is left as a draft, so customers don't see it — ${problem}. Check its products and prices in Shopify admin, then set it to Active (see Manual steps).`);
 }
@@ -1395,12 +1396,12 @@ async function catalogIsHere(ctx, cat, here, label) {
   if (!here) return false;
   const live = (cat.status || "ACTIVE") === "ACTIVE";
   if (!live || here.status !== "DRAFT" || ctx.dryRun) return true;
-  if (ctx.inDoubt() && ctx._createdSet.has(here.id)) {
+  if (ctx.inDoubt() && ctx._createdSet.has(here.id) && !ctx.notes.drafts?.includes(here.id)) {
     const { errs } = await mutate(ctx, M_CATALOG_DELETE, { id: here.id }, "catalogDelete").catch((err) => ({ errs: [{ message: short(err) }] }));
     if (!errs.length) return false;
-    leftAsDraft(ctx, cat, label, `the server restarted while it was being copied (${errText(errs)})`);
+    leftAsDraft(ctx, cat, here.id, label, `the server restarted while it was being copied (${errText(errs)})`);
   } else if (ctx._createdSet.has(here.id) || (await ctx.isCreatedItem?.(here.id).catch(() => false))) {
-    leftAsDraft(ctx, cat, label, "its copy wasn't finished by an earlier run");
+    leftAsDraft(ctx, cat, here.id, label, "its copy wasn't finished by an earlier run");
   } else {
     ctx.onLog(`  ⚠ ${label}: catalog "${cat.title}" is a draft on this store and active on the source, so customers here don't see it. It was left as it is.`);
   }
