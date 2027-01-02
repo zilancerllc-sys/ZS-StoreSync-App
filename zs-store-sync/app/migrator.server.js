@@ -503,33 +503,39 @@ async function targetPublishedIds(ctx, targetId) {
 // store won't tell us its channels, fall back to the Online Store rule.
 // → how many channel changes were sent (the fallback's publish isn't counted:
 // it changes nothing when the item is already on the Online Store)
-// What mirrorChannels would change on an item already here, for the backup
-// taken before it: { published: [ids], unpublished: [ids] }, or null when it
-// changes nothing or the channels can't be read (then the fallback applies).
+// What mirrorChannels will change on an item already here, for the backup taken
+// before it: { published: [ids], unpublished: [ids] }, or null for nothing.
+// What was read is kept for mirrorChannels, so it isn't read twice and only
+// what is in the backup is changed.
 async function plannedChannelChanges(ctx, sourceId, targetId) {
+  const read = (ctx._channelsRead = { targetId, names: null, on: null });
   try {
     const nodes = (await gql(ctx.source, Q_SOURCE_CHANNELS, { id: sourceId }))?.node?.resourcePublications?.nodes;
-    const pubs = Array.isArray(nodes) ? await targetPublications(ctx) : null;
-    if (!pubs?.length) return null;
-    const on = await targetPublishedIds(ctx, targetId);
-    if (!on) return null;
-    const plan = channelPlan(nodes.map((n) => n.publication?.name).filter(Boolean), pubs);
-    const published = plan.publish.filter((id) => !on.has(id));
-    const unpublished = plan.unpublish.filter((id) => on.has(id));
-    return published.length || unpublished.length ? { published, unpublished } : null;
+    if (Array.isArray(nodes)) read.names = nodes.map((n) => n.publication?.name).filter(Boolean);
   } catch {
-    return null;
+    /* source can't read publications */
   }
+  const pubs = read.names ? await targetPublications(ctx) : null;
+  if (!pubs?.length) return null;
+  read.on = await targetPublishedIds(ctx, targetId);
+  if (!read.on) return null;
+  const plan = channelPlan(read.names, pubs);
+  const published = plan.publish.filter((id) => !read.on.has(id));
+  const unpublished = plan.unpublish.filter((id) => read.on.has(id));
+  return published.length || unpublished.length ? { published, unpublished } : null;
 }
 
 async function mirrorChannels(ctx, sourceId, targetId, label, publishedFallback) {
-  let names = null;
-  try {
-    const d = await gql(ctx.source, Q_SOURCE_CHANNELS, { id: sourceId });
-    const nodes = d?.node?.resourcePublications?.nodes;
-    if (Array.isArray(nodes)) names = nodes.map((n) => n.publication?.name).filter(Boolean);
-  } catch {
-    /* source can't read publications */
+  const read = ctx._channelsRead?.targetId === targetId ? ctx._channelsRead : null;
+  let names = read?.names || null;
+  if (!read) {
+    try {
+      const d = await gql(ctx.source, Q_SOURCE_CHANNELS, { id: sourceId });
+      const nodes = d?.node?.resourcePublications?.nodes;
+      if (Array.isArray(nodes)) names = nodes.map((n) => n.publication?.name).filter(Boolean);
+    } catch {
+      /* source can't read publications */
+    }
   }
   const pubs = names ? await targetPublications(ctx) : null;
   if (!names || !pubs?.length) {
@@ -540,7 +546,11 @@ async function mirrorChannels(ctx, sourceId, targetId, label, publishedFallback)
   // channels the item is already on here (by publication id) are not
   // published again, nor ones it is already off unpublished; if that can't
   // be read, the whole plan is sent
-  const on = await targetPublishedIds(ctx, targetId);
+  const on = read ? read.on : await targetPublishedIds(ctx, targetId);
+  if (read && !on) {
+    ctx.onLog(`  ⚠ Sales channels left as they are: ${label} — the ones it is on now couldn't be read, so they can't be backed up`);
+    return 0;
+  }
   if (on) {
     plan.publish = plan.publish.filter((id) => !on.has(id));
     plan.unpublish = plan.unpublish.filter((id) => on.has(id));

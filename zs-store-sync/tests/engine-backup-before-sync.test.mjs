@@ -47,6 +47,7 @@ test("sales channels a sync switches are kept, and restore puts them back", asyn
   const s = sourceStore([red], { SourceChannels: { node: { resourcePublications: conn([{ publication: { name: "Online Store" } }]) } } });
   const rows = [];
   await runEngine({ source: s, target: t, onBackup: async (kind, gid, label, snap) => rows.push({ kind, gid, label, snap }) });
+  assert.equal(s.sent("SourceChannels").length, 1); // read once, for the backup and the change
   const row = rows.find((x) => x.kind === "placement");
   assert.deepEqual(row?.snap.channels, { published: ["P-on"], unpublished: ["P-shop"] });
   const { restoreOne } = await load("backup.server.js");

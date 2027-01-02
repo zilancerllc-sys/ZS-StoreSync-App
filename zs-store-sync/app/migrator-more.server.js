@@ -1751,6 +1751,7 @@ export async function migrateB2B(ctx) {
   try {
     list = await fetchAll(source, Q_COMPANY_LIST, "companies");
   } catch (err) {
+    if (err.stopped) throw err;
     if (permissionStop(ctx, err, "B2B companies")) return;
     onLog(`⚠ The source store has no B2B companies to read (B2B needs Shopify Plus): ${short(err)}`);
     return;

@@ -65,3 +65,69 @@ test("stock levels: a quantity Shopify didn't give is never written as 0", async
   assert.deepEqual(sent, []);
   assert.equal(r.failed, 1);
 });
+
+// ── shipping and B2B ────────────────────────────────────────────────────────
+function shipping({ here, mode = "sync", update = {} }) {
+  const profile = { id: "SP", name: "Heavy", default: false };
+  const store = (id, extra = {}) => client({
+    MoreShopFeatures: { shop: { currencyCode: "USD", features: {} } }, MoreShopCurrency: { shop: { currencyCode: "USD" } },
+    MoreLocations: { locations: conn([{ id: `${id}-loc`, name: "Main", isActive: true }]) },
+    MoreProfiles: { deliveryProfiles: conn([profile]) }, MoreTargetProfiles: { deliveryProfiles: conn([{ ...profile, id: "TP" }]) },
+    MoreProfile: { deliveryProfile: { id: "x", name: "Heavy", default: false, profileLocationGroups: [] } },
+    ...extra,
+  });
+  const source = store("S", { MoreProfileItems: { deliveryProfile: { profileItems: conn([{ product: { id: "p", handle: "anvil" }, variants: conn([{ title: "Default Title", sku: "ANV" }]) }]) } } });
+  const target = store("T", { ...here, MoreProfileUpdate: update });
+  target.graphql = ((real) => (q, o) => (/productByIdentifier|productByHandle/.test(q)
+    ? Promise.resolve({ json: async () => ({ data: { productByHandle: here.product ? { id: "TPr", variants: conn([here.product]) } : null } }) })
+    : real.call(target, q, o)))(target.graphql);
+  return { target, go: () => runEngine({ source, target, types: ["shipping"], mode }) };
+}
+const anvil = { id: "TV", title: "Default Title", sku: "ANV" };
+test("shipping: a sync links the products of an existing profile, Migrate leaves them alone", async () => {
+  let s = shipping({ here: { product: anvil } });
+  await s.go();
+  assert.deepEqual(s.target.sent("MoreProfileUpdate").map((v) => v.profile.variantsToAssociate), [["TV"]]);
+  s = shipping({ here: { product: anvil }, mode: "migrate" });
+  await s.go();
+  assert.equal(s.target.sent("MoreProfileUpdate").length, 0);
+});
+test("shipping: a refused link is said", async () => {
+  const s = shipping({ here: { product: anvil }, update: { deliveryProfileUpdate: { userErrors: [{ field: null, message: "Profile is locked" }] } } });
+  const r = await s.go();
+  assert.ok(r.logs.some((l) => /Profile is locked/.test(l)), r.logs.join("\n"));
+});
+test("shipping: another product of this store with the same SKU isn't moved", async () => {
+  const s = shipping({ here: { product: { id: "TV2", title: "Large", sku: "OTHER" }, MoreTVSku: { productVariants: conn([{ id: "OWN", sku: "ANV" }]) } } });
+  await s.go();
+  assert.equal(s.target.sent("MoreProfileUpdate").length, 0);
+});
+
+test("B2B: a contact is linked to the customer with exactly that email", async () => {
+  const contact = { customer: { defaultEmailAddress: { emailAddress: "jo@acme.com" } }, roleAssignments: conn([]) };
+  const any = (answers) => {
+    const log = [];
+    return { log, graphql: async (q, { variables } = {}) => {
+      log.push([q, variables]);
+      const hit = answers.find(([re]) => re.test(q));
+      return { json: async () => ({ data: hit ? hit[1] : {} }) };
+    } };
+  };
+  const company = { id: "C1", name: "Acme", externalId: null };
+  const source = any([
+    [/companies\(/, { companies: conn([company]) }],
+    [/contacts\(/, { company: { ...company, locations: conn([]), contacts: conn([contact]) } }],
+    [/company\(/, { company: { ...company, metafields: conn([]), locations: conn([]) } }],
+  ]);
+  const target = any([
+    [/companyCreate/, { companyCreate: { company: { id: "TC" }, userErrors: [] } }],
+    [/companyAssignCustomerAsContact/, { companyAssignCustomerAsContact: { companyContact: { id: "CC" }, userErrors: [] } }],
+    [/customerByIdentifier/, { customerByIdentifier: null }],
+    [/customers\(/, { customers: conn([{ id: "gid://shopify/Customer/similar" }]) }],
+    [/companies\(/, { companies: conn([]) }],
+  ]);
+  const r = await runEngine({ source, target, types: ["b2b"], mode: "migrate" });
+  assert.equal(r.created, 1, r.logs.join("\n"));
+  assert.ok(!target.log.some(([q]) => /companyAssignCustomerAsContact/.test(q)));
+  assert.ok(r.logs.some((l) => /1 contact\(s\) not linked/.test(l)), r.logs.join("\n"));
+});
