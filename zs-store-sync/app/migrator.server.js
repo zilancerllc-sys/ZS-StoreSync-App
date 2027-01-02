@@ -57,6 +57,7 @@ import {
   subscriptionRetryInputs,
   segmentFate,
 } from "./lib/discount-context.js";
+import { productsWithSku, decideSkuMatch, matchVariants } from "./lib/product-match.js";
 import { segmentStillUsed } from "./undo.server.js";
 import { giftCardNote, giftCardMarks } from "./lib/gift-card-note.js";
 import { pickUploadSource, mediaName, mediaToAdd, variantMediaLinks, pairAddedMedia } from "./lib/media-plan.js";
@@ -662,15 +663,73 @@ async function readWholeProduct(ctx, p) {
 
 const Q_TARGET_PRODUCT_BY_HANDLE = `#graphql
   query ByHandle($handle: String!) {
-    productByHandle: productByIdentifier(identifier: { handle: $handle }) { id handle }
+    productByHandle: productByIdentifier(identifier: { handle: $handle }) { id handle title status }
   }`;
 
-// look up a target product by the SKU of its first variant; the search is
-// fuzzy, so candidates are filtered to an exact SKU match (exactSkuHit)
 const Q_TARGET_BY_SKU = `#graphql
-  query BySku($q: String!) {
-    productVariants(first: 10, query: $q) { nodes { sku product { id handle } } }
+  query BySku($q: String!, $cursor: String) {
+    productVariants(first: 50, after: $cursor, query: $q) {
+      pageInfo { hasNextPage endCursor }
+      nodes { sku product { id handle title status } }
+    }
   }`;
+
+const Q_SOURCE_BY_SKU = `#graphql
+  query SourceBySku($q: String!, $cursor: String) {
+    productVariants(first: 50, after: $cursor, query: $q) {
+      pageInfo { hasNextPage endCursor }
+      nodes { sku product { id } }
+    }
+  }`;
+
+// Every product carrying exactly this SKU. The search is tokenised ("AB-1"
+// also returns "AB-10"), so it is paged; when even 20 pages don't end it, the
+// answer isn't known and that is an error, never "not here".
+async function productsBySku(admin, query, sku) {
+  const found = new Map();
+  let cursor = null;
+  for (let page = 0; page < 20; page++) {
+    const conn = (await gql(admin, query, { q: `sku:${qv(sku)}`, cursor }))?.productVariants;
+    for (const p of productsWithSku(conn?.nodes, sku)) found.set(p.id, p);
+    cursor = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+    if (!cursor) return [...found.values()];
+  }
+  throw new Error(`too many variants resemble SKU ${sku} to check it`);
+}
+
+// This store's copy of a source product (lib/product-match.js): the same
+// handle, else a product whose handle changed and that is clearly the same.
+// → { existing } | { unsure: reason } | {}
+async function findTargetProduct(ctx, p) {
+  const claimed = (ctx._claimedProducts ??= new Map());
+  if (p.handle) {
+    const hit = (await gql(ctx.target, Q_TARGET_PRODUCT_BY_HANDLE, { handle: p.handle }))?.productByHandle;
+    if (hit) {
+      if (claimed.has(hit.id)) {
+        return { unsure: `"${hit.title || hit.handle}" on this store was already matched to ${claimed.get(hit.id)}` };
+      }
+      claimed.set(hit.id, p.title);
+      return { existing: hit };
+    }
+  }
+  const sku = p.variants?.edges?.[0]?.node?.sku?.trim();
+  if (!sku) return {};
+  const found = await productsBySku(ctx.target, Q_TARGET_BY_SKU, sku);
+  // a product here whose handle another source product has is that one's copy
+  const candidates = [];
+  for (const c of found) {
+    if (candidates.length > 1) break; // already unclear
+    const r = c.handle ? await gql(ctx.source, Q_TARGET_PRODUCT_BY_HANDLE, { handle: c.handle }) : null;
+    const owner = r?.productByHandle?.id;
+    if (!owner || owner === p.id) candidates.push(c);
+  }
+  if (!candidates.length) return {};
+  const sourceCount = (await productsBySku(ctx.source, Q_SOURCE_BY_SKU, sku)).length;
+  const ours = candidates.length === 1 && ctx.isCreatedItem ? await ctx.isCreatedItem(candidates[0].id) : false;
+  const d = decideSkuMatch({ title: p.title, sku, candidates, sourceCount, copiedByUs: () => ours, claimed });
+  if (d.product) claimed.set(d.product.id, p.title);
+  return d.product ? { existing: d.product } : d;
+}
 
 const M_PRODUCT_CREATE = `#graphql
   mutation CreateProduct($product: ProductCreateInput!, $media: [CreateMediaInput!]) {
@@ -905,21 +964,28 @@ async function variantsWithoutBadMetafields(ctx, batch, send) {
 //   1. add any option the source has and the target lacks;
 //   2. if the target still only has the implicit default variant, rebuild the
 //      variants from the source and drop that placeholder;
-//   3. otherwise update matching variants (by SKU, else option signature) and
-//      create the ones the target is missing.
+//   3. otherwise update matching variants (by options, else by a SKU only one
+//      variant on each side has) and create the ones the target is missing.
 // Variants that exist only on the target are left alone — a sync never deletes
 // merchant data beyond the implicit default placeholder in step 2.
-// → how many variants (and options) were sent to this store (a partly
-// refused batch still counts: some of it may have been written)
+// → { sent, problem }: how many variants (and options) were sent to this store
+// (a partly refused batch still counts: some of it may have been written), and
+// what didn't work, or null. A product with a problem counts as failed.
 async function syncVariants(ctx, targetProductId, sourceProduct) {
   const { target, onLog } = ctx;
   let sent = 0;
+  let firstProblem = null;
+  const result = () => ({ sent, problem: firstProblem });
   const sourceVariants = (sourceProduct.variants?.edges || []).map(
     (e) => e.node,
   );
-  if (!sourceVariants.length) return 0;
+  if (!sourceVariants.length) return result();
 
   const label = sourceProduct.title;
+  const problem = (why) => {
+    firstProblem ??= why;
+    onLog(`  ⚠ ${label}: ${why}`);
+  };
   const sourceRealOptions = hasRealOptions(sourceProduct);
 
   // metafields are async to build, so precompute one input per source variant
@@ -930,7 +996,10 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
 
   try {
     let tp = await readTargetVariants(ctx, targetProductId);
-    if (!tp) return 0;
+    if (!tp) {
+      problem("its variants couldn't be read on this store");
+      return result();
+    }
 
     // ── 1. create options the target is missing ──────────────────────────────
     if (sourceRealOptions) {
@@ -955,7 +1024,7 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
         const oerrs = odata?.productOptionsCreate?.userErrors;
         sent += missing.length;
         if (oerrs?.length) {
-          onLog(`  ⚠ Options not added for ${label} — ${errText(oerrs)}`);
+          problem(`options not added — ${errText(oerrs)}`);
         } else {
           onLog(
             `  + ${missing.length} option(s) added to ${label}: ${missing.map((o) => o.name).join(", ")}`,
@@ -977,54 +1046,40 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
       );
       sent += sourceVariants.length;
       if (verrs?.length) {
-        onLog(`  ⚠ Variant rebuild partial for ${label} — ${errText(verrs)}`);
+        problem(`variants not all created — ${errText(verrs)}`);
       } else {
         onLog(`  + ${sourceVariants.length} variant(s) created for ${label}`);
       }
       await sleep(200);
-      return sent;
+      return result();
     }
 
     // ── 3. match, update, and create what's missing ───────────────────────────
-    const tBySku = new Map();
-    const tBySig = new Map();
-    for (const tv of targetVariants) {
-      const sku = tv.sku?.trim();
-      if (sku) tBySku.set(sku, tv);
-      const sig = variantSignature(tv);
-      if (sig && !tBySig.has(sig)) tBySig.set(sig, tv);
-    }
     // with one variant on each side and no real options, they correspond
     const singleton =
       !sourceRealOptions &&
       targetVariants.length === 1 &&
       sourceVariants.length === 1;
 
-    const updates = [];
-    const creates = [];
-    for (const sv of sourceVariants) {
-      const sku = sv.sku?.trim();
-      let tv = sku ? tBySku.get(sku) : null;
-      if (!tv) {
-        const sig = variantSignature(sv);
-        if (sig) tv = tBySig.get(sig);
-      }
-      if (!tv && singleton) tv = targetVariants[0];
-
-      if (tv) {
-        updates.push({ id: tv.id, ...variantBulkInput(sv, false, mfFor.get(sv), ctx, true) });
-      } else if (sourceRealOptions) {
-        // only meaningful with real options — otherwise there's nothing to
-        // distinguish a second variant by
-        creates.push(variantBulkInput(sv, true, mfFor.get(sv), ctx));
-      }
+    const match = singleton
+      ? { updates: [{ source: sourceVariants[0], target: targetVariants[0] }], creates: [], unsure: [] }
+      : matchVariants(sourceVariants, targetVariants, variantSignature);
+    const updates = match.updates.map(({ source: sv, target: tv }) => ({
+      id: tv.id,
+      ...variantBulkInput(sv, false, mfFor.get(sv), ctx, true),
+    }));
+    // only meaningful with real options — otherwise there's nothing to
+    // distinguish a second variant by
+    const creates = sourceRealOptions ? match.creates.map((sv) => variantBulkInput(sv, true, mfFor.get(sv), ctx)) : [];
+    if (match.unsure.length) {
+      problem(`${match.unsure.length} variant(s) not synced: SKU ${match.unsure[0].sku} is on several variants whose options don't match (nothing was changed on them)`);
     }
 
     if (updates.length) {
       const verrs = await bulkUpdateVariants(ctx, targetProductId, updates);
       sent += updates.length;
       if (verrs?.length) {
-        onLog(`  ⚠ Variant sync partial for ${label} — ${errText(verrs)}`);
+        problem(`variants not all updated — ${errText(verrs)}`);
       } else {
         onLog(`  ↻ ${updates.length} variant(s) synced`);
       }
@@ -1034,18 +1089,16 @@ async function syncVariants(ctx, targetProductId, sourceProduct) {
       const cerrs = await bulkCreateVariants(ctx, targetProductId, creates, "DEFAULT");
       sent += creates.length;
       if (cerrs?.length) {
-        onLog(`  ⚠ New variants partial for ${label} — ${errText(cerrs)}`);
+        problem(`new variants not all added — ${errText(cerrs)}`);
       } else {
         onLog(`  + ${creates.length} new variant(s) added to ${label}`);
       }
     }
   } catch (err) {
-    onLog(
-      `  ⚠ Variant sync failed for ${label} — ${String(err.message).slice(0, 120)}`,
-    );
+    problem(`variants not synced — ${String(err.message).slice(0, 120)}`);
   }
   await sleep(200);
-  return sent;
+  return result();
 }
 
 // Media past the first batch go through productUpdate(media:) in batches.
@@ -1382,26 +1435,19 @@ async function migrateProducts(ctx) {
       continue;
     }
 
-    const firstSku = p.variants?.edges?.[0]?.node?.sku?.trim();
-
-    // duplicate detection: by SKU first, then handle
+    // duplicate detection: by handle, then by SKU when that is clear
     // A failed lookup fails this product only — thrown, it ended the whole
     // products step and left every later product unprocessed and uncounted.
     let existing = null;
     let productMf;
     try {
-      if (firstSku) {
-        const r = await gql(target, Q_TARGET_BY_SKU, {
-          q: `sku:${qv(firstSku)}`,
-        });
-        existing = exactSkuHit(r?.productVariants?.nodes, firstSku)?.product ?? null;
+      const match = await findTargetProduct(ctx, p);
+      if (match.unsure) {
+        counters.failed++;
+        onLog(`✕ Not copied: ${p.title} — ${match.unsure}. Nothing was changed. If it is the same product, give both the same handle; if not, give them different SKUs.`);
+        continue;
       }
-      if (!existing && p.handle) {
-        const r = await gql(target, Q_TARGET_PRODUCT_BY_HANDLE, {
-          handle: p.handle,
-        });
-        existing = r?.productByHandle ?? null;
-      }
+      existing = match.existing || null;
       productMf = await metafieldsInput(ctx, p, { excludeSeo: true });
     } catch (err) {
       counters.failed++;
@@ -1468,6 +1514,7 @@ async function migrateProducts(ctx) {
       // counted below, once its variants, media and channels are done
       const detailsUnchanged = await syncUnchanged(ctx, "product", existing.id, input);
       let channelChanges = 0;
+      let detailsFailed = false; // already logged and counted
       if (detailsUnchanged) {
         channelChanges = await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
       } else {
@@ -1481,14 +1528,14 @@ async function migrateProducts(ctx) {
           });
 
           if (uerrs?.length) {
+            detailsFailed = true;
             counters.failed++;
             onLog(`✕ Update failed: ${p.title} — ${errText(uerrs)}`);
           } else {
-            counters.updated++;
-            onLog(`↻ Updated: ${p.title}`);
             await mirrorChannels(ctx, p.id, existing.id, p.title, !!p.publishedAt);
           }
         } catch (err) {
+          detailsFailed = true;
           counters.failed++;
           onLog(
             `✕ Update error: ${p.title} — ${String(err.message).slice(0, 160)}`,
@@ -1498,11 +1545,20 @@ async function migrateProducts(ctx) {
 
       // Variants are synced independently of the product update: a metafield or
       // core-field problem above must not silently skip them.
-      const variantsSent = await syncVariants(ctx, existing.id, p);
+      const { sent: variantsSent, problem: variantProblem } = await syncVariants(ctx, existing.id, p);
       // media the source has and this product lacks, then variant images
       const mediaAdded = await addMissingMedia(ctx, existing.id, p);
       const imagesLinked = await linkVariantMedia(ctx, existing.id, p);
-      if (detailsUnchanged) {
+      if (detailsFailed) {
+        /* counted above */
+      } else if (variantProblem) {
+        // prices or stock settings didn't land: never reported as updated
+        counters.failed++;
+        onLog(`✕ Not fully synced: ${p.title} — ${variantProblem}`);
+      } else if (!detailsUnchanged) {
+        counters.updated++;
+        onLog(`↻ Updated: ${p.title}`);
+      } else {
         // unchanged only when nothing at all was sent for it
         if (variantsSent || mediaAdded || imagesLinked || channelChanges) {
           counters.updated++;
