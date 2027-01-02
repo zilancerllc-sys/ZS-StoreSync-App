@@ -580,6 +580,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
         : mode === "sync"
         ? `${result.created} new · ${result.updated} updated · ${result.skipped} unchanged`
         : result.summary;
+    const limitNote = result.limitReached ? " · monthly plan limit reached, the rest was not copied" : "";
 
     clearInterval(flusher);
     await db.migrationJob.update({
@@ -591,7 +592,7 @@ async function runJob(jobId, { shop, sourceShop, types, limits, mode, scheduleId
         updatedCount: result.updated,
         skippedCount: result.skipped,
         failedCount: result.failed,
-        summary,
+        summary: summary + limitNote,
         statsJson: JSON.stringify(result.statsByType || {}),
         logJson: safeLogsJson(logs),
         finishedAt: new Date(),

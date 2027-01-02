@@ -114,6 +114,7 @@ const pageStyles = `
   .zs-btn{background:var(--zs-clay);color:#fff;border:none;padding:12px 22px;border-radius:var(--zs-r-sm);font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:8px;box-shadow:var(--zs-shadow-clay);}
   .zs-btn:disabled{opacity:.5;cursor:not-allowed;}
   .zs-btn-ghost{background:var(--zs-white);color:var(--zs-clay-deep);border:1px solid var(--zs-border);}
+  .zs-table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%;}
   .zs-table{width:100%;border-collapse:collapse;margin-top:16px;}
   .zs-table th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:var(--zs-muted);padding:10px 12px;border-bottom:1px solid var(--zs-border);}
   .zs-table td{padding:12px;border-bottom:1px solid var(--zs-border);font-size:14px;}
@@ -301,6 +302,7 @@ export default function Preview() {
               )}
 
               {data?.ok && data.counts && (
+                <div className="zs-table-wrap">
                 <table className="zs-table">
                   <thead>
                     <tr>
@@ -350,6 +352,7 @@ export default function Preview() {
                     })}
                   </tbody>
                 </table>
+                </div>
               )}
               {data?.ok && data.counts && (
                 <p style={{ fontSize: 12.5, color: "var(--zs-muted)", marginTop: 10, lineHeight: 1.55 }}>

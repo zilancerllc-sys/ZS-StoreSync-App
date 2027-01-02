@@ -1,6 +1,22 @@
 import crypto from "node:crypto";
 import { authenticate } from "../shopify.server";
 
+// Anyone can post here, and the signature can only be checked once the body is
+// read. Shopify's own are far smaller; more than this is not read into memory.
+const MAX_BODY = 20 * 1024 * 1024;
+async function readBody(request) {
+  const parts = [];
+  let size = 0;
+  if (request.body) {
+    for await (const part of request.body) {
+      size += part.byteLength;
+      if (size > MAX_BODY) throw new Response(undefined, { status: 413, statusText: "Payload Too Large" });
+      parts.push(part);
+    }
+  }
+  return Buffer.concat(parts);
+}
+
 /**
  * authenticate.webhook, but one that still works after the shop has gone.
  *
@@ -12,9 +28,12 @@ import { authenticate } from "../shopify.server";
  * failure we verify the HMAC ourselves and carry on without a session.
  */
 export async function authenticateWebhook(request) {
-  const copy = request.clone();
+  const body = await readBody(request);
+  const copy = { headers: request.headers };
   try {
-    return await authenticate.webhook(request);
+    return await authenticate.webhook(
+      new Request(request.url, { method: "POST", headers: request.headers, body }),
+    );
   } catch (err) {
     if (!(err instanceof Response) || err.status !== 500) throw err;
 
@@ -23,11 +42,11 @@ export async function authenticateWebhook(request) {
     const secret = process.env.SHOPIFY_API_SECRET;
     if (!secret) throw new Response(undefined, { status: 401, statusText: "Unauthorized" });
 
-    const rawBody = await copy.text();
+    const rawBody = body.toString("utf8");
     const header = copy.headers.get("x-shopify-hmac-sha256") || "";
     const digest = crypto
       .createHmac("sha256", secret)
-      .update(rawBody, "utf8")
+      .update(body)
       .digest("base64");
     const a = Buffer.from(digest);
     const b = Buffer.from(header);

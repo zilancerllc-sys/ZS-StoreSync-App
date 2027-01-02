@@ -429,6 +429,7 @@ const pageStyles = `
   .zs-spin{animation:zsRot 1s linear infinite;}
   @keyframes zsRot{to{transform:rotate(360deg);}}
   @media(max-width:780px){.zs-types{grid-template-columns:repeat(2,minmax(0,1fr));}.zs-result{grid-template-columns:repeat(2,minmax(0,1fr));}.zs-input.code{max-width:none;}}
+  @media(max-width:420px){.zs-type-chk{padding:10px 8px;gap:7px;}.zs-type-chk .ico{width:26px;height:26px;}.zs-type-chk .nm{font-size:12px;}}
 `;
 
 const PLAN_NAME = { free: "Free", starter: "Starter", growth: "Growth", pro: "Pro" };

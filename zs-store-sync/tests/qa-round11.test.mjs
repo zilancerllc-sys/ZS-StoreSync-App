@@ -224,3 +224,42 @@ test("a run whose row was given up stops, so two runs never copy side by side", 
   assert.equal(db.tables.migrationJob[0].status, "stopped");
   assert.ok(target.products.length < 30, `${target.products.length} products`);
 });
+test("a run the plan limit cut short says so in its result", async () => {
+  const list = [1, 2, 3].map((i) => product({ id: `gid://shopify/Product/${i}`, handle: `p${i}`, title: `P${i}`, variants: [variant({ id: `v${i}`, sku: `S${i}` })] }));
+  for (const mode of ["migrate", "sync"]) {
+    const some = await runEngine({ source: sourceStore(list), target: targetStore([]), mode, limits: { products: 2 } });
+    assert.equal(some.created, 2);
+    assert.equal(some.limitReached, true);
+    const all = await runEngine({ source: sourceStore(list), target: targetStore([]), mode, limits: { products: 9 } });
+    assert.equal(all.limitReached, false);
+  }
+});
+test("every table on the merchant pages scrolls inside its card on a phone", async () => {
+  const { readFileSync } = await import("node:fs");
+  for (const f of ["app.preview", "app.rules", "app.backups", "app.history"]) {
+    const src = readFileSync(new URL(`../app/routes/${f}.jsx`, import.meta.url), "utf8");
+    for (const m of src.matchAll(/<table className/g)) {
+      assert.match(src.slice(Math.max(0, m.index - 120), m.index), /className="(zs-table-wrap|zs-scroll|zs-bd-wrap)"/, `${f} at ${m.index}`);
+    }
+  }
+});
+test("webhooks: an endless body is refused before it fills the memory; a real one is verified as sent", async () => {
+  const { authenticateWebhook } = await load("lib/webhook-auth.server.js");
+  const { createHmac } = await import("node:crypto");
+  process.env.SHOPIFY_API_SECRET = "test";
+  let seen = null;
+  stub.webhook = async (r) => { seen = await r.text(); throw bare500(); };
+  let given = 0;
+  const body = new ReadableStream({ pull(c) { given++; if (given > 200) return c.close(); c.enqueue(new Uint8Array(1024 * 1024)); } });
+  const big = await authenticateWebhook(new Request("https://x/", { method: "POST", body, duplex: "half" })).catch((e) => e);
+  assert.equal(big.status, 413);
+  assert.ok(given < 30);
+  assert.equal(seen, null);
+  const text = JSON.stringify({ shop_domain: SHOP, note: "é" });
+  const headers = { "x-shopify-hmac-sha256": createHmac("sha256", "test").update(text).digest("base64"), "x-shopify-shop-domain": SHOP, "x-shopify-topic": "shop/redact" };
+  const ok = await authenticateWebhook(new Request("https://x/", { method: "POST", body: text, headers }));
+  assert.equal(seen, text);
+  assert.equal(ok.topic, "SHOP_REDACT");
+  const forged = await authenticateWebhook(new Request("https://x/", { method: "POST", body: text + " ", headers })).catch((e) => e);
+  assert.equal(forged.status, 401);
+});

@@ -8906,6 +8906,8 @@ export async function runMigration({
     onConsume(type);
   };
 
+  // the plan's monthly limit left items uncopied: said in the run's summary
+  let limitReached = false;
   // the orchestrator tracks the current type so each runner checks its own quota
   let currentType = null;
   const ctx = {
@@ -8913,7 +8915,10 @@ export async function runMigration({
     target,
     // A stopped run ends through the quota checks; don't report it as quota.
     onLog: (msg) => {
-      if (!(shouldStop() && /^Quota reached/.test(msg))) onLog(msg);
+      const quota = /^Quota reached/.test(msg);
+      if (quota && shouldStop()) return;
+      if (quota) limitReached = true;
+      onLog(msg);
     },
     counters,
     mode,
@@ -8946,6 +8951,7 @@ export async function runMigration({
         onLog(`• Would create: ${name}`);
       } else {
         counters.skipped++;
+        if (!shouldStop()) limitReached = true;
         onLog(`↪︎ Skipped (quota reached, not created): ${name}`);
       }
     },
@@ -9068,6 +9074,7 @@ export async function runMigration({
   return {
     ...counters,
     stopped,
+    limitReached,
     total,
     consumed: consumedTotal,
     consumedByType: consumed, // { products: 5, collections: 3, ... }
