@@ -11,7 +11,12 @@ const HOUR = 60 * 60 * 1000;
 // kept here (PendingRedact) and ends by itself.
 const UNCLEAR_MAX_MS = 24 * HOUR;
 
-export async function purgeShop(shop) {
+// Resolves once the backup files are gone too. `onRows` runs before that, when
+// the database part is done (the webhook answers then).
+export async function purgeShop(shop, onRows = () => {}) {
+  // Kept until everything is gone: when the backup files can't be deleted now,
+  // the hourly pass does it all again.
+  await db.pendingRedact.upsert({ where: { shop }, create: { shop }, update: {} });
   // Purge all shop-scoped records we persist.
   await db.session.deleteMany({ where: { shop } });
   await db.storeConnection.deleteMany({ where: { ownerShop: shop } });
@@ -62,24 +67,44 @@ export async function purgeShop(shop) {
   // data, and these jobs aren't deleted, so the cascade never reaches them.
   await db.jobLogChunk.deleteMany({ where: { job: { sourceShop: shop } } });
 
-  // Product backups (R2 copies and their index) last and without waiting: a
-  // big store has many thousands of objects, and Shopify wants a quick 200.
-  deleteAllBackups(shop).catch((err) => console.error("[shop/redact] backup purge failed:", shop, err?.message || err));
+  onRows();
+  // Product backups (R2 copies and their index) last: a big store has many
+  // thousands of objects, and Shopify wants a quick 200.
+  await deleteAllBackups(shop);
   await db.pendingRedact.deleteMany({ where: { shop } });
 }
 
+// Shopify sends the redact 48 hours after an uninstall, whatever happened
+// since. onAppInstalled clears uninstalledAt, so a session together with an
+// empty one means: installed again. Then a store that doesn't answer, or one
+// refused refresh, is no reason to delete anything.
+async function cameBack(shop) {
+  const [session, contact] = await Promise.all([
+    db.session.findFirst({ where: { shop, isOnline: false }, select: { id: true } }),
+    db.merchantContact.findUnique({ where: { shop }, select: { uninstalledAt: true } }),
+  ]);
+  return !!session && !!contact && !contact.uninstalledAt;
+}
+
 // → "installed" (nothing deleted) | "deleted" | "waiting"
-export async function redactShop(shop, now = new Date()) {
+// onPurge(promise): settles when the backup files are dealt with as well
+export async function redactShop(shop, now = new Date(), onPurge = null) {
   const state = await installState(shop);
   if (state === "installed") {
     await db.pendingRedact.deleteMany({ where: { shop } });
     return "installed";
   }
-  if (state === "unknown") {
+  const back = await cameBack(shop);
+  if (back || state === "unknown") {
     const row = await db.pendingRedact.upsert({ where: { shop }, create: { shop, firstUnclearAt: now }, update: {} });
-    if (now - new Date(row.firstUnclearAt) < UNCLEAR_MAX_MS) return "waiting";
+    if (back || now - new Date(row.firstUnclearAt) < UNCLEAR_MAX_MS) return "waiting";
   }
-  await purgeShop(shop);
+  await new Promise((resolve, reject) => {
+    const files = purgeShop(shop, resolve);
+    files.catch(reject); // the rows weren't done; after that it is only logged
+    const settled = files.catch((err) => console.error("[shop/redact] not everything deleted yet, tried again in an hour:", shop, err?.message || err));
+    onPurge?.(settled);
+  });
   return "deleted";
 }
 
@@ -89,9 +114,11 @@ export async function runPendingRedacts(now = new Date()) {
   if (now - lastRun < HOUR) return [];
   lastRun = +now;
   const out = [];
-  for (const { shop } of await db.pendingRedact.findMany({ orderBy: { firstUnclearAt: "asc" }, take: 50 })) {
+  for (const { shop } of await db.pendingRedact.findMany({ orderBy: { firstUnclearAt: "asc" }, take: 500 })) {
     try {
-      out.push(`${shop}: ${await redactShop(shop, now)}`);
+      let files = null;
+      out.push(`${shop}: ${await redactShop(shop, now, (p) => { files = p; })}`);
+      await files; // one store at a time
     } catch (err) {
       console.error("[shop/redact]", shop, err?.message || err);
     }

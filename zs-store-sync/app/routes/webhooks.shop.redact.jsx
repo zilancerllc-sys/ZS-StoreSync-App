@@ -12,6 +12,6 @@ export const action = async ({ request }) => {
   console.log(`Received ${topic} webhook for ${shop}`);
   const done = await redactShop(shop);
   if (done === "installed") console.warn(`[shop/redact] ${shop} has the app installed again, nothing deleted`);
-  if (done === "waiting") console.warn(`[shop/redact] couldn't tell whether ${shop} has the app installed; asked again every hour, deleted within a day`);
+  if (done === "waiting") console.warn(`[shop/redact] couldn't tell whether ${shop} has the app installed; asked again every hour`);
   return new Response();
 };
