@@ -452,6 +452,8 @@ export function diffSnapshots(from, to) {
     add(`${label}Barcode`, bcText(o), bcText(v));
     add(`${label}Cost`, o.inventoryItem?.cost, v.inventoryItem?.cost);
     add(`${label}Weight`, o.inventoryItem?.weight ? `${o.inventoryItem.weight.value} ${o.inventoryItem.weight.unit}` : "", v.inventoryItem?.weight ? `${v.inventoryItem.weight.value} ${v.inventoryItem.weight.unit}` : "");
+    add(`${label}Country of origin`, o.inventoryItem?.countryCodeOfOrigin, v.inventoryItem?.countryCodeOfOrigin);
+    add(`${label}HS code`, o.inventoryItem?.harmonizedSystemCode, v.inventoryItem?.harmonizedSystemCode);
     const vfm = new Set(mfText(o.metafields));
     const vtm = new Set(mfText(v.metafields));
     const vChanged = [...new Set([...vfm, ...vtm].filter((x) => !(vfm.has(x) && vtm.has(x))).map((x) => x.split("=")[0]))];
@@ -510,7 +512,9 @@ export function matchLiveVariants(variants, existing) {
 
 // snap → productSet input.
 // opts.imageUrl(media) → a URL Shopify can fetch the image from (R2 signed)
-// opts.existing        → { variantIds:Set, mediaIds:Set, variants? } when
+// opts.existing        → { variantIds:Set, mediaIds:Set, variants?, snap? } when
+//                        (snap: what it has now; a value it has and the version
+//                        hasn't is cleared)
 //                        updating the product in place; null when creating it
 //                        again (variants: see matchLiveVariants)
 // opts.collections     → Set of collection ids still on the store
@@ -534,7 +538,9 @@ export function productSetInput(snap, opts = {}) {
     requiresSellingPlan: !!snap.requiresSellingPlan,
   };
   if (snap.templateSuffix || existing) input.templateSuffix = snap.templateSuffix || null;
+  const clear = !skip.cleared;
   if (snap.category) input.category = snap.category;
+  else if (clear && existing?.snap?.category) input.category = null;
   if (!existing && snap.giftCard) {
     input.giftCard = true;
     if (snap.giftCardTemplateSuffix) input.giftCardTemplateSuffix = snap.giftCardTemplateSuffix;
@@ -579,6 +585,7 @@ export function productSetInput(snap, opts = {}) {
   let lostStock = 0;
   const stockCount = { wanted: 0, found: 0 };
   const idMap = matchLiveVariants(snap.variants, existing);
+  const nowById = new Map((existing?.snap?.variants || []).map((v) => [v.id, v]));
   input.variants = (snap.variants || []).map((v) => {
     const out = {
       optionValues: (v.selectedOptions || []).map((o) => ({ optionName: o.name, name: o.value })),
@@ -602,8 +609,14 @@ export function productSetInput(snap, opts = {}) {
     if (ii.harmonizedSystemCode) item.harmonizedSystemCode = ii.harmonizedSystemCode;
     if (ii.cost != null) item.cost = ii.cost;
     if (ii.weight?.value != null) item.measurement = { weight: { value: Number(ii.weight.value), unit: ii.weight.unit } };
+    const now = clear && out.id ? nowById.get(out.id) : null;
+    const has = now?.inventoryItem || {};
+    if (has.countryCodeOfOrigin && !ii.countryCodeOfOrigin) item.countryCodeOfOrigin = null;
+    if (has.harmonizedSystemCode && !ii.harmonizedSystemCode) item.harmonizedSystemCode = null;
+    if (has.cost != null && ii.cost == null) item.cost = null;
+    if (Number(has.weight?.value) && ii.weight?.value == null) item.measurement = { weight: { value: 0, unit: has.weight.unit } };
     if (Object.keys(item).length) out.inventoryItem = item;
-    if (!skip.metafields && v.metafields?.length) out.metafields = metafieldsOf(v.metafields);
+    if (!skip.metafields && (v.metafields?.length || now?.metafields?.length)) out.metafields = metafieldsOf(v.metafields);
     if (!skip.files && v.image && fileFor.has(v.image)) out.file = fileFor.get(v.image);
     if (!out.id && ii.tracked) stockCount.wanted++;
     if (!out.id && ii.tracked && stock?.[v.id]) {
@@ -629,7 +642,8 @@ export function productSetInput(snap, opts = {}) {
 
 // What to leave out of a productSet Shopify refused, so the rest is restored.
 // input: what was sent; errors: its userErrors ({ field, message });
-// left: what is left out already: { metafields, collections, files } and
+// left: what is left out already: { metafields, collections, files, cleared
+// (values the version doesn't have stay as they are) } and
 // fields, a Set of single metafields ("care" of variant 2 = "2:custom.care").
 // → a larger `left`, or null when there is nothing more to leave out.
 export function leaveOut(input, errors, left = {}) {
@@ -647,6 +661,8 @@ export function leaveOut(input, errors, left = {}) {
   }
   if (found) return { ...left, fields };
   const text = (errors || []).map((e) => `${[].concat(e?.field || []).join(".")} ${e?.message || ""}`).join(" ");
+  const clears = input.category === null || (input.variants || []).some((v) => Object.values(v.inventoryItem || {}).includes(null));
+  if (!left.cleared && clears && /category|country|harmonized|\bcost\b|weight|measurement/i.test(text)) return { ...left, cleared: true };
   const order = ["metafields", "collections", "files"];
   const named = order.filter((k) => !left[k] && { metafields: /metafield/i, collections: /collection/i, files: /\bfiles?\b|media|image|originalSource/i }[k].test(text));
   const next = named[0] || order.find((k) => !left[k]);
@@ -671,7 +687,8 @@ export function fallbackNote(skip) {
     const names = [...new Set([...skip.fields].map((f) => f.slice(f.indexOf(":") + 1)))];
     parts.push(`the metafield(s) ${names.slice(0, 5).join(", ")}${names.length > 5 ? "…" : ""}`);
   }
-  return parts.length ? `restored without ${parts.join(", ")} (Shopify refused them)` : null;
+  const kept = skip.cleared ? "category, cost, country, HS code and weight that were added since then are still there (Shopify didn't let them be removed)" : "";
+  return [parts.length ? `restored without ${parts.join(", ")} (Shopify refused them)` : "", kept].filter(Boolean).join("; ") || null;
 }
 
 // ── Stock sheets ────────────────────────────────────────────────────────────

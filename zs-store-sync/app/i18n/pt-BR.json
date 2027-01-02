@@ -1192,5 +1192,7 @@
   "You approve up to {n} variants going to 0. If it would be more, live stock sync pauses again.": "Você aprova até {n} variantes caindo para 0. Se forem mais, a sincronização de estoque em tempo real pausa de novo.",
   "Couldn't read both stores just now. Try again in a few minutes. If it happens again, open ZS Store Sync & Backup on the other store once.": "Não foi possível ler as duas lojas agora. Tente novamente em alguns minutos. Se acontecer de novo, abra o ZS Store Sync & Backup uma vez na outra loja.",
   "Images inside descriptions, pages and posts": "Imagens dentro de descrições, páginas e posts",
-  "Product photos are copied. An image placed inside a text still loads from the old store's file address and may stop working when that store is closed. Before you close it, open those texts and choose the same image from Files on this store.": "As fotos dos produtos são copiadas. Uma imagem dentro de um texto continua sendo carregada do endereço de arquivos da loja antiga e pode parar de funcionar quando essa loja for fechada. Antes de fechá-la, abra esses textos e escolha a mesma imagem em Arquivos desta loja."
+  "Product photos are copied. An image placed inside a text still loads from the old store's file address and may stop working when that store is closed. Before you close it, open those texts and choose the same image from Files on this store.": "As fotos dos produtos são copiadas. Uma imagem dentro de um texto continua sendo carregada do endereço de arquivos da loja antiga e pode parar de funcionar quando essa loja for fechada. Antes de fechá-la, abra esses textos e escolha a mesma imagem em Arquivos desta loja.",
+  "Country of origin": "País de origem",
+  "HS code": "Código SH"
 }

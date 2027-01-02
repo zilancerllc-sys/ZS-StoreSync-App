@@ -43,7 +43,7 @@ export const loader = async ({ request }) => {
       restores: undefined,
       runs: overview.runs.map((r) => ({ ...r, error: r.error ? r.error.split("\n").slice(0, 5).join("\n") : null })),
     },
-    restore: restore ? { ...restore, itemsJson: undefined, log: restore.logJson ? JSON.parse(restore.logJson).slice(-40) : [], logJson: undefined } : null,
+    restore: restore ? { ...restore, itemsJson: undefined, log: restore.logJson ? JSON.parse(restore.logJson).filter((l) => !l.making).slice(-40) : [], logJson: undefined } : null,
     deleted,
     products,
     history,

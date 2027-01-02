@@ -69,6 +69,8 @@ import {
   purgeAfterFor,
 } from "./lib/store-backup-core.js";
 
+const BOOTED_AT = new Date(Date.now() - process.uptime() * 1000);
+
 const adminFor = (shop) => refreshingAdmin(() => unauthenticated.admin(shop));
 const errs = (list) =>
   (list || []).map((e) => (e.field ? `${[].concat(e.field).join(".")}: ${e.message}` : e.message)).join(" | ").slice(0, 400);
@@ -100,15 +102,39 @@ const M_BULK = `#graphql
 const Q_BULK = `#graphql
   query BackupBulkStatus($id: ID!) {
     node(id: $id) {
-      ... on BulkOperation { id status errorCode objectCount url partialDataUrl }
+      ... on BulkOperation { id status errorCode objectCount fileSize url partialDataUrl }
     }
   }`;
 
 const BULK_MAX_MS = 3 * 60 * 60 * 1000;
+const NO_ROOM = "There was no room for this store's list on the backup server just now. Nothing was changed; the backup is tried again on its own.";
+const BULK_TMP = "zs-bulk-";
+
+async function countLines(file) {
+  let n = 0;
+  let last = 10;
+  for await (const chunk of fs.createReadStream(file)) {
+    for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) n++;
+    last = chunk[chunk.length - 1];
+  }
+  return last === 10 ? n : n + 1;
+}
+
+// Lists left by a run whose server stopped. One backup runs at a time, so at
+// the start of a run an older file belongs to nobody.
+async function sweepBulkFiles() {
+  const dir = os.tmpdir();
+  for (const name of await fs.promises.readdir(dir).catch(() => [])) {
+    const made = name.startsWith(BULK_TMP) ? Number(name.slice(BULK_TMP.length).split("-")[0]) : NaN;
+    if (made < BOOTED_AT.getTime()) await fs.promises.rm(path.join(dir, name), { force: true }).catch(() => {});
+  }
+}
 
 // Runs one bulk query and feeds every JSONL line to onLine, each top-level
 // object followed by its children (and theirs).
 // → { objects, orphans } (orphans: child lines whose parent never came)
+// Throws before the first line is handed on when the file is cut off: a
+// product without its last variants would be saved as its newest version.
 export async function runBulk(admin, query, onLine) {
   let op = null;
   for (let attempt = 1; ; attempt++) {
@@ -140,19 +166,30 @@ export async function runBulk(admin, query, onLine) {
     }
     if (Date.now() - started > BULK_MAX_MS) throw new Error("bulk operation took over 3 hours");
   }
-  if (!node.url) return { objects: 0, orphans: 0 };
+  const wanted = Number(node.objectCount) || 0;
+  if (!node.url) {
+    if (wanted) throw new Error("Shopify gave no file for what it read");
+    return { objects: 0, orphans: 0 };
+  }
   // Saved to a temp file before processing: copying images slows the reader
   // down, and Shopify's download link would otherwise stay open for hours on a
   // big first run, where one dropped connection fails the whole backup.
-  const tmp = path.join(os.tmpdir(), `zs-bulk-${Date.now()}-${Math.random().toString(36).slice(2)}.jsonl`);
+  const tmp = path.join(os.tmpdir(), `${BULK_TMP}${Date.now()}-${Math.random().toString(36).slice(2)}.jsonl`);
   try {
     for (let attempt = 1; ; attempt++) {
       try {
         const res = await fetch(node.url);
         if (!res.ok || !res.body) throw new Error(`bulk result download ${res.status}`);
         await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tmp));
+        // Shopify says how large the file is and how many lines it has: one
+        // that is short of both is cut off.
+        const size = (await fs.promises.stat(tmp)).size;
+        if (wanted && size < (Number(node.fileSize) || Infinity) && (await countLines(tmp)) < wanted) {
+          throw new Error("the list Shopify sent was cut off");
+        }
         break;
       } catch (err) {
+        if (err?.code === "ENOSPC") throw new Error(NO_ROOM);
         if (attempt >= 3) throw err;
         await sleep(10 * 1000 * attempt);
       }
@@ -220,9 +257,18 @@ const Q_PRODUCT_LIVE = `#graphql
       resourcePublications(first: 50, onlyPublished: true) { nodes { publication { id } } }
     }
   }`;
+const Q_COUNTS = `#graphql
+  query BackupCounts {
+    productsCount(limit: null) { count }
+    collectionsCount(limit: null, query: "collection_type:custom") { count }
+  }`;
+const Q_STILL_THERE = `#graphql
+  query BackupStillThere($ids: [ID!]!) {
+    nodes(ids: $ids) { id }
+  }`;
 const Q_BY_HANDLE = `#graphql
   query BackupByHandle($handle: String!) {
-    productByIdentifier(identifier: { handle: $handle }) { id }
+    productByIdentifier(identifier: { handle: $handle }) { id title createdAt }
   }`;
 const M_PRODUCT_SET = `#graphql
   mutation BackupRestoreSet($input: ProductSetInput!, $identifier: ProductSetIdentifiers) {
@@ -333,18 +379,77 @@ async function liveSnapshot(admin, gid) {
 // as failed so the next backup and "Back up now" aren't blocked for hours.
 const RUN_HEARTBEAT_MS = 60 * 1000;
 const RUN_STALE_MS = 30 * 60 * 1000;
+// One from before this server started can't be its own: a few missed
+// heartbeats are enough.
+const ORPHAN_MS = 3 * 60 * 1000;
+const RETRY_MS = 60 * 60 * 1000;
 async function failStaleRuns(shop) {
   const stale = new Date(Date.now() - RUN_STALE_MS);
-  await db.backupRun.updateMany({
-    where: {
-      shop,
-      status: "running",
-      OR: [{ heartbeatAt: { lt: stale } }, { heartbeatAt: null, startedAt: { lt: stale } }],
-    },
-    data: { status: "failed", finishedAt: new Date(), error: "interrupted (server restarted)" },
+  const quiet = {
+    ...(shop ? { shop } : {}),
+    status: "running",
+    OR: [
+      { heartbeatAt: { lt: stale } },
+      { heartbeatAt: null, startedAt: { lt: stale } },
+      { startedAt: { lt: BOOTED_AT }, heartbeatAt: { lt: new Date(Date.now() - ORPHAN_MS) } },
+    ],
+  };
+  const dead = await db.backupRun.findMany({ where: quiet, select: { id: true, shop: true } });
+  for (const run of dead) {
+    const closed = await db.backupRun.updateMany({
+      where: { ...quiet, id: run.id },
+      data: { status: "failed", finishedAt: new Date(), error: "interrupted (server restarted)" },
+    });
+    if (closed.count === 1) await retrySoon(run.shop, run.id, 0);
+  }
+}
+// The next backup can be a day away. After one that failed or was cut off, one
+// more is made soon; when that fails too, the usual time is kept.
+async function retrySoon(shop, runId, wait = RETRY_MS) {
+  const before = await db.backupRun.findFirst({
+    where: { shop, id: { not: runId } },
+    orderBy: { startedAt: "desc" },
+    select: { status: true, startedAt: true },
   });
+  if (before?.status === "failed" && Date.now() - new Date(before.startedAt) < 24 * 3600 * 1000) return;
+  const at = new Date(Date.now() + wait);
+  await db.storeBackup.updateMany({ where: { shop, enabled: true, nextRunAt: { gt: at } }, data: { nextRunAt: at } });
 }
 const IMAGE_MAX_BYTES = 25 * 1024 * 1024;
+// Four products are copied at once. Small images may share the memory; one
+// that is large (or doesn't say) waits until no other large one is held.
+const IMAGE_SMALL_BYTES = 4 * 1024 * 1024;
+let largeTurn = Promise.resolve();
+async function readImage(res) {
+  const declared = Number(res.headers.get("content-length") || 0);
+  const tooLarge = () => new Error("image over 25 MB");
+  if (declared > IMAGE_MAX_BYTES) {
+    await res.body?.cancel().catch(() => {});
+    throw tooLarge();
+  }
+  const parts = [];
+  let size = 0;
+  if (res.body) {
+    for await (const part of res.body) {
+      size += part.byteLength;
+      if (size > IMAGE_MAX_BYTES) throw tooLarge();
+      parts.push(part);
+    }
+  }
+  return Buffer.concat(parts);
+}
+async function inTurn(large, fn) {
+  if (!large) return fn();
+  const before = largeTurn;
+  let done;
+  largeTurn = new Promise((r) => (done = r));
+  await before;
+  try {
+    return await fn();
+  } finally {
+    done();
+  }
+}
 // an image server that stops answering must not hold up a backup or a restore
 const IMAGE_TIMEOUT_MS = 90 * 1000;
 
@@ -354,23 +459,32 @@ function imageCopier(shop, store, { bySrc, bySha, onStored = () => {} }) {
   return async (src) => {
     const sk = srcKeyOf(src);
     if (bySrc.has(sk)) return bySrc.get(sk);
-    const res = await fetch(src.startsWith("http") ? src : `https:${src}`, { signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS) });
-    if (!res.ok) throw new Error(`image ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > IMAGE_MAX_BYTES) throw new Error("image over 25 MB");
-    const sha = createHash("sha256").update(buf).digest("hex");
-    let key = bySha.get(sha);
-    if (!key) {
-      key = imageKey(shop, sha, cleanFileName(fileNameOf(src)));
-      await store.put(key, buf, res.headers.get("content-type") || "application/octet-stream");
-      bySha.set(sha, key);
-      onStored(buf.length);
-    }
+    const open = async () => {
+      const r = await fetch(src.startsWith("http") ? src : `https:${src}`, { signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS) });
+      if (!r.ok) throw new Error(`image ${r.status}`);
+      return r;
+    };
+    let res = await open();
+    const large = !(Number(res.headers.get("content-length")) <= IMAGE_SMALL_BYTES);
+    if (large) await res.body?.cancel().catch(() => {});
+    const { sha, key, bytes } = await inTurn(large, async () => {
+      if (large) res = await open();
+      const buf = await readImage(res);
+      const sum = createHash("sha256").update(buf).digest("hex");
+      let at = bySha.get(sum);
+      if (!at) {
+        at = imageKey(shop, sum, cleanFileName(fileNameOf(src)));
+        await store.put(at, buf, res.headers.get("content-type") || "application/octet-stream");
+        bySha.set(sum, at);
+        onStored(buf.length);
+      }
+      return { sha: sum, key: at, bytes: buf.length };
+    });
     try {
       await db.backupImage.upsert({
         where: { shop_srcKey: { shop, srcKey: sk } },
         update: {},
-        create: { shop, srcKey: sk, sha256: sha, r2Key: key, bytes: buf.length },
+        create: { shop, srcKey: sk, sha256: sha, r2Key: key, bytes },
       });
     } catch (err) {
       // Two products sharing this image copied it at the same time (4 run in
@@ -467,6 +581,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
 
   // a run left "running" by a machine that died
   await failStaleRuns(shop);
+  await sweepBulkFiles();
   let run;
   try {
     run = await db.backupRun.create({ data: { shop, trigger, heartbeatAt: new Date() } });
@@ -504,9 +619,21 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     const bySrc = new Map(images.map((i) => [i.srcKey, i.r2Key]));
     const bySha = new Map(images.map((i) => [i.sha256, i.r2Key]));
 
+    // What the store itself says it has. A bulk read that comes back empty or
+    // short says nothing about what was deleted, and a version saved without a
+    // product's collections would be worse than the one before it.
+    const counts = async () => {
+      const d = await gql(admin, Q_COUNTS);
+      return { products: d?.productsCount?.count ?? 0, collections: d?.collectionsCount?.count ?? 0 };
+    };
+    const before = await counts();
+
     // 1) manual collections → membership per product
     const cols = createCollectionIndex();
     await runBulk(admin, COLLECTIONS_BULK_QUERY, (o) => cols.push(o));
+    if (cols.collections.size < before.collections && cols.collections.size < (await counts()).collections) {
+      throw new Error("Shopify's list of collections came back incomplete. Nothing was changed; the backup is tried again on its own.");
+    }
     await beat();
 
     // 1b) every barcode of every variant (`barcode` alone is deprecated and
@@ -515,6 +642,9 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     // missing.
     const barcodes = createBarcodeIndex();
     const barcodeRead = await runBulk(admin, BARCODES_BULK_QUERY, (o) => barcodes.push(o));
+    if (!barcodeRead.objects && before.products) {
+      throw new Error("Shopify's list of barcodes came back empty. Nothing was changed; the backup is tried again on its own.");
+    }
     const barcodeOrphans = barcodes.end().orphans + barcodeRead.orphans;
     if (barcodeOrphans) problems.push(`${barcodeOrphans} barcode line(s) couldn't be matched to a variant`);
     await beat();
@@ -622,10 +752,25 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       });
     }
 
-    // 3) deleted since the last run: held, not deleted yet, and not read now.
-    // Only trusted when the read was clean.
+    // 3) deleted since the last run: held, not deleted yet, not read now, and
+    // Shopify, asked for each of them, has no such product. Products it still
+    // has were missing from the read.
+    const missing = [...known.values()].filter((r) => !r.deletedAt && !seen.has(r.productGid)).map((r) => r.productGid);
+    const gone = [];
+    let unread = 0;
+    for (let i = 0; i < missing.length; i += 100) {
+      const ids = missing.slice(i, i + 100);
+      const asked = ids.filter(isProductGid);
+      const nodes = asked.length ? (await gql(admin, Q_STILL_THERE, { ids: asked }))?.nodes : [];
+      if (!Array.isArray(nodes)) throw new Error("couldn't check which products were deleted");
+      const there = new Set(nodes.filter(Boolean).map((n) => n.id));
+      unread += there.size;
+      gone.push(...ids.filter((id) => !there.has(id)));
+    }
+    const sure = unread;
+    // products never backed up before can be missing too
+    if (seen.size < before.products) unread = Math.max(unread, Math.min(before.products, (await counts()).products) - seen.size);
     if (!orphans) {
-      const gone = [...known.values()].filter((r) => !r.deletedAt && !seen.has(r.productGid)).map((r) => r.productGid);
       for (let i = 0; i < gone.length; i += 500) {
         await db.backupProduct.updateMany({
           where: { shop, productGid: { in: gone.slice(i, i + 500) }, deletedAt: null },
@@ -642,7 +787,8 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     let sKey = null;
     try {
       const stock = createStockIndex();
-      await runBulk(admin, STOCK_BULK_QUERY, (o) => stock.push(o));
+      const read = await runBulk(admin, STOCK_BULK_QUERY, (o) => stock.push(o));
+      if (!read.objects && seen.size) throw new Error("Shopify sent no stock levels");
       sKey = stockKey(shop, run.id);
       const body = packJson(stock.sheet);
       await store.put(sKey, body, "application/gzip");
@@ -654,13 +800,24 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
       problems.push(`stock levels not saved (${short(err)})`);
     }
 
-    // nothing at all could be saved: not a good backup
-    const status = !stats.failed ? "ok" : stats.failed === kept ? "failed" : "partial";
+    if (unread > 0) {
+      problems.unshift(`Shopify's product list came back incomplete: ${unread} product(s) were missing from it. Their last saved versions are kept. The backup is tried again on its own.`);
+    }
+    // nothing at all could be saved, or products we know never came: not a
+    // good backup (a count that is a little off can be products made or
+    // removed during the read)
+    const status =
+      (stats.failed && stats.failed === kept) || sure > 0 || unread > Math.max(5, seen.size * 0.05) || (unread > 0 && !seen.size)
+        ? "failed"
+        : stats.failed || unread > 0
+          ? "partial"
+          : "ok";
     const summary =
       `${stats.productsSeen} products checked, ${stats.newVersions} new version(s), ${stats.imagesStored} new image(s)` +
       (stats.deletedFound ? `, ${stats.deletedFound} deleted since last backup` : "") +
       (stats.overCap ? `, ${stats.overCap} over the plan's ${rules.maxProducts}-product limit` : "") +
-      (stats.failed ? `, ${stats.failed} failed` : "");
+      (stats.failed ? `, ${stats.failed} failed` : "") +
+      (unread > 0 ? `, ${unread} missing from Shopify's list` : "");
     await db.backupRun.update({
       where: { id: run.id },
       data: {
@@ -684,11 +841,12 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
         lastStatus: status,
         lastSummary: summary,
         lastError: problems[0] || null,
-        productCount: stats.productsSeen,
+        productCount: stats.productsSeen + Math.max(0, unread),
         overCap: stats.overCap,
         ...(alertEmail ? { alertEmail } : {}),
       },
     });
+    if (status === "failed") await retrySoon(shop, run.id).catch(() => {});
     await pruneStockSheets(shop).catch(() => {});
     return { status, summary };
   } catch (err) {
@@ -697,6 +855,7 @@ export async function runBackup(shop, { trigger = "schedule" } = {}) {
     await db.storeBackup
       .update({ where: { shop }, data: { lastRunAt: startedAt, lastStatus: "failed", lastError: msg } })
       .catch(() => {});
+    await retrySoon(shop, run.id).catch(() => {});
     return { status: "failed", summary: msg };
   } finally {
     clearInterval(beatTimer);
@@ -943,6 +1102,8 @@ export async function runDueBackups(now = new Date()) {
   if (!backupStore()) return [];
   const notes = await reconcilePlans(now).catch((err) => [`plans: ${short(err)}`]);
   notes.push(...(await alertFailingBackups(now).catch((err) => [`failure alerts: ${short(err)}`])));
+  // a backup whose machine stopped is closed here, and made again soon
+  await failStaleRuns(null).catch((err) => notes.push(`stopped backups: ${short(err)}`));
   // a restore whose machine stopped is taken over here
   await resumeRestores().catch((err) => notes.push(`resume: ${short(err)}`));
   if (g.zsBackupBusy) return notes;
@@ -1102,7 +1263,10 @@ export async function restorePreview(shop, versionId) {
     return { error: "Couldn't read the product from Shopify just now. Please try again in a minute." };
   }
   if (!live) return { gone: true, rows: [], snap: { title: snap.title, handle: snap.handle } };
-  return { gone: false, rows: diffSnapshots(live.snap, snap), snap: { title: snap.title, handle: snap.handle } };
+  // A restore switches the version's sales channels on. It switches none off:
+  // one on now may not have existed when the version was saved.
+  const pubs = [...new Set([...live.snap.publications, ...(snap.publications || [])])].sort();
+  return { gone: false, rows: diffSnapshots(live.snap, { ...snap, publications: pubs }), snap: { title: snap.title, handle: snap.handle } };
 }
 
 // ─── Restore ─────────────────────────────────────────────────────────────────
@@ -1152,9 +1316,18 @@ async function pagedIds(admin, query, root) {
   return ids;
 }
 
-async function restoreOne(admin, shop, item, ctx) {
+// making: this item was being created again when the server running the restore
+// stopped (see noteMaking): { handle, at, free }
+async function restoreOne(admin, shop, item, ctx, making = null) {
   const store = backupStore();
   const bp = await db.backupProduct.findUnique({ where: { shop_productGid: { shop, productGid: item.productGid } } });
+  if (!bp && making) {
+    // it got as far as moving the history to the new product
+    const moved = await db.backupProduct.findFirst({
+      where: { shop, handle: making.handle, restoredAs: { not: null }, restoredAt: { gte: new Date(making.at) } },
+    });
+    if (moved) return { status: "restored", newId: moved.productGid, title: moved.title, note: "" };
+  }
   if (!bp) return { status: "failed", error: "not in the backup" };
   const version = item.versionId
     ? await db.productVersion.findFirst({ where: { id: item.versionId, shop, productGid: item.productGid } })
@@ -1178,15 +1351,25 @@ async function restoreOne(admin, shop, item, ctx) {
   // options/SKU (matchLiveVariants). Overwriting ANOTHER product matches by id
   // only, so that product's variants are replaced, not taken over.
   const idsOf = (x, inPlace = false) =>
-    x ? { variantIds: x.variantIds, mediaIds: x.mediaIds, ...(inPlace ? { variants: x.variants } : {}) } : null;
+    x ? { variantIds: x.variantIds, mediaIds: x.mediaIds, snap: x.snap, ...(inPlace ? { variants: x.variants } : {}) } : null;
   let overwritten = live;
   if (live) {
     existing = idsOf(live, true);
     targetId = item.productGid;
   } else {
     const h = await gql(admin, Q_BY_HANDLE, { handle: snap.handle });
-    const other = h?.productByIdentifier?.id;
-    if (other) {
+    const found = h?.productByIdentifier;
+    const other = found?.id;
+    // Nobody had this URL when the stopped restore began to create the product,
+    // and the one that has it now is newer and has the same name: it is that
+    // product. It is finished, not skipped, and its stock is left alone.
+    const ours =
+      other && making?.free && making.handle === snap.handle && found.title === snap.title &&
+      new Date(found.createdAt || 0).getTime() >= new Date(making.at).getTime() - 2 * 60 * 1000;
+    if (ours) {
+      existing = idsOf(await liveSnapshot(admin, other), true);
+      targetId = other;
+    } else if (other) {
       if (ctx.onHandleTaken !== "overwrite") {
         return { status: "skipped", error: `another product already uses the handle "${snap.handle}"` };
       }
@@ -1233,6 +1416,8 @@ async function restoreOne(admin, shop, item, ctx) {
   const matched = matchLiveVariants(snap.variants, existing);
   const needsStock = (snap.variants || []).some((v) => v.inventoryItem?.tracked && !matched.has(v.id));
   const stock = ctx.restoreStock && needsStock ? await ctx.stockFor(bp, item.productGid, snap) : null;
+
+  if (!live) await ctx.noteMaking?.({ handle: snap.handle, free: !targetId || !!(making?.free && targetId && !overwritten), at: making?.at || new Date().toISOString() });
 
   let lastErr = "";
   let skip = {};
@@ -1341,13 +1526,19 @@ async function restoreOne(admin, shop, item, ctx) {
 // machine takes it over only once that is RESTORE_STALE_MS old, so a restart or
 // deploy never runs the same restore twice (which would create duplicates).
 const RESTORE_STALE_MS = 10 * 60 * 1000;
+const quietRestore = () => [
+  { heartbeatAt: null },
+  { heartbeatAt: { lt: new Date(Date.now() - RESTORE_STALE_MS) } },
+  // begun before this server started: a few missed heartbeats are enough
+  { createdAt: { lt: BOOTED_AT }, heartbeatAt: { lt: new Date(Math.min(BOOTED_AT.getTime(), Date.now() - ORPHAN_MS)) } },
+];
 const RESTORE_HEARTBEAT_MS = 60 * 1000;
 async function claimRestore(id) {
   const r = await db.backupRestore.updateMany({
     where: {
       id,
       status: "running",
-      OR: [{ heartbeatAt: null }, { heartbeatAt: { lt: new Date(Date.now() - RESTORE_STALE_MS) } }],
+      OR: quietRestore(),
     },
     data: { heartbeatAt: new Date() },
   });
@@ -1382,6 +1573,20 @@ async function runClaimedRestore(id) {
       return [];
     }
   })();
+  // Written before a product is created again. If the server stops between that
+  // and the note that it was done, the next one finds its own product by this
+  // line instead of skipping it as somebody else's.
+  let making = log.find((l) => l.making)?.making || null;
+  const dropMaking = () => {
+    const i = log.findIndex((l) => l.making);
+    if (i >= 0) log.splice(i, 1);
+    making = null;
+  };
+  const noteMaking = async (m) => {
+    dropMaking();
+    log.push({ t: m.handle, s: "running", m: "", making: m });
+    await db.backupRestore.update({ where: { id }, data: { logJson: JSON.stringify(log.slice(-500)) } });
+  };
   const finish = (status, counts) =>
     db.backupRestore.update({
       where: { id },
@@ -1413,17 +1618,23 @@ async function runClaimedRestore(id) {
   for (let i = job.done; i < items.length; i++) {
     // before every item: Stop takes effect at once (and right after a takeover)
     const fresh = await db.backupRestore.findUnique({ where: { id }, select: { cancelRequested: true } });
-    if (fresh?.cancelRequested) {
+    // (a product the stopped server was creating is finished first)
+    if (fresh?.cancelRequested && !making) {
       await finish("stopped", counts);
       return;
     }
     await db.backupRestore.update({ where: { id }, data: { heartbeatAt: new Date() } }).catch(() => {});
     let r;
-    try {
-      r = await restoreOne(admin, shop, items[i], ctx);
-    } catch (err) {
-      r = { status: "failed", error: short(err) };
+    for (let attempt = 1; !r; attempt++) {
+      try {
+        r = await restoreOne(admin, shop, items[i], { ...ctx, noteMaking }, making);
+      } catch (err) {
+        // it may have been created already: once more, and it is found again
+        if (making && attempt === 1) await sleep(3000);
+        else r = { status: "failed", error: short(err) };
+      }
     }
+    dropMaking();
     counts.done++;
     if (r.status === "restored") counts.restored++;
     else if (r.status === "skipped") counts.skipped++;
@@ -1499,9 +1710,8 @@ async function restoreContext(admin, shop, job) {
 // Safe to call on every tick: runRestore only takes a restore whose heartbeat
 // has gone quiet (its machine stopped).
 export async function resumeRestores() {
-  const stale = new Date(Date.now() - RESTORE_STALE_MS);
   const open = await db.backupRestore.findMany({
-    where: { status: "running", OR: [{ heartbeatAt: null }, { heartbeatAt: { lt: stale } }] },
+    where: { status: "running", OR: quietRestore() },
     select: { id: true },
   });
   for (const r of open) runRestore(r.id).catch((err) => console.error("[store-backup] resume", r.id, short(err)));
