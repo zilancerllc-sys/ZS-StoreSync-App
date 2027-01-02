@@ -14,7 +14,7 @@ import { backupWriter, purgeOldBackups } from "./backup.server";
 import { parsePriceRule, ruleIsActive, describePriceRule } from "./lib/price-rules.js";
 import { planHas } from "./lib/plan-features.js";
 import { redactPII, redactCustomerFromLogs } from "./redact.server";
-import { notifyScheduledRun, shouldNotifyForJob } from "./notify.server";
+import { notifyScheduledRun, shouldNotifyForJob, onlyProblems } from "./notify.server";
 import { productSearchQuery } from "./lib/product-filter";
 import { refreshingAdmin } from "./lib/refreshing-admin.js";
 import { logChunksToWrite, mergeLogTail, LOG_TRIMMED } from "./lib/log-chunks.js";
@@ -246,11 +246,14 @@ export async function startMigrationJob({
   return job.id;
 }
 
+// A run that only had items it could not copy is mailed about this rarely.
+const PROBLEM_MAIL_EVERY_MS = 3 * 24 * 60 * 60 * 1000;
+
 // ─── Tell the merchant, but only when there is something to tell ─────────────
 // Manual runs are never mailed about: the merchant is watching the screen. A
 // scheduled run is mailed only when it failed or actually created something,
 // so a nightly sync over an unchanged catalogue stays silent.
-async function notifyIfScheduled(scheduleId, jobId) {
+export async function notifyIfScheduled(scheduleId, jobId) {
   if (!scheduleId) return;
   try {
     const [schedule, job] = await Promise.all([
@@ -259,6 +262,16 @@ async function notifyIfScheduled(scheduleId, jobId) {
     ]);
     if (!schedule?.notify || !schedule.notifyEmail) return;
     if (!shouldNotifyForJob(job)) return;
+    if (onlyProblems(job)) {
+      const { count } = await db.syncSchedule.updateMany({
+        where: {
+          id: scheduleId,
+          OR: [{ lastProblemMailAt: null }, { lastProblemMailAt: { lt: new Date(Date.now() - PROBLEM_MAIL_EVERY_MS) } }],
+        },
+        data: { lastProblemMailAt: new Date() },
+      });
+      if (!count) return;
+    }
     await notifyScheduledRun({
       to: schedule.notifyEmail,
       shop: job.shop,
@@ -283,6 +296,8 @@ async function requeueInstantSync(job) {
         sourceShop: job.sourceShop,
         mode: "sync",
         scheduleId: null,
+        // instant syncs only: a manual sync that failed says nothing about them
+        instantSyncIds: { not: null },
         status: "failed",
         finishedAt: { gte: new Date(Date.now() - REQUEUE_WINDOW_MS) },
       },

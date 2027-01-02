@@ -127,8 +127,12 @@ function statRow(label, value, color) {
 // Only called when there is something to say — see shouldNotifyForJob below.
 export async function notifyScheduledRun({ to, shop, sourceShop, job }) {
   const failed = job.status === "failed";
+  const problems = onlyProblems(job);
+  const notCopied = `${job.failedCount} item${job.failedCount === 1 ? "" : "s"} could not be copied`;
   const subject = failed
     ? `Automatic sync failed — ${shop}`
+    : problems
+    ? `Automatic sync: ${notCopied} to ${shop}`
     : `Automatic sync: ${job.createdCount} new item${job.createdCount === 1 ? "" : "s"} added to ${shop}`;
 
   const body = failed
@@ -152,7 +156,16 @@ export async function notifyScheduledRun({ to, shop, sourceShop, job }) {
          ${statRow("Updated", job.updatedCount || 0, "#8A9163")}
          ${statRow("Already up to date", job.skippedCount, "#8a7d70")}
          ${job.failedCount ? statRow("Failed", job.failedCount, "#9a3412") : ""}
-       </table>`;
+       </table>
+       ${
+         job.failedCount
+           ? `<p style="font-size:14px;line-height:1.6;margin:16px 0 0;">
+         ${esc(APP_NAME)} → History shows which items failed and why.${
+           problems ? " While this lasts we write at most every three days." : ""
+         }
+       </p>`
+           : ""
+       }`;
 
   return sendEmail({
     type: "merchant_alert",
@@ -160,7 +173,7 @@ export async function notifyScheduledRun({ to, shop, sourceShop, job }) {
     to,
     replyTo: REPLY_TO,
     subject,
-    html: shell(failed ? "A scheduled sync failed" : "Your scheduled sync ran", body),
+    html: shell(failed ? "A scheduled sync failed" : problems ? "Some items could not be copied" : "Your scheduled sync ran", body),
   });
 }
 
@@ -186,11 +199,18 @@ export async function notifySchedulePaused({ to, shop, sourceShop, reason }) {
   });
 }
 
-// A finished run is only worth an email if it failed or actually did something.
+// A finished run is only worth an email if it failed, actually did something,
+// or couldn't copy some items.
 // A daily sync that finds nothing new is the normal case and stays silent.
 export function shouldNotifyForJob(job) {
   if (!job) return false;
-  return job.status === "failed" || (job.createdCount || 0) > 0;
+  return job.status === "failed" || (job.createdCount || 0) > 0 || onlyProblems(job);
+}
+
+// The run worked and created nothing, but items failed. The same item fails
+// every run until someone fixes it, so this mail is limited (jobs.server.js).
+export function onlyProblems(job) {
+  return job?.status === "partial" && !job.createdCount && (job.failedCount || 0) > 0;
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
