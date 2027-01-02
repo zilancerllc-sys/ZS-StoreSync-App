@@ -846,7 +846,10 @@ async function findTargetProduct(ctx, p) {
       if (other) {
         return {
           unsure: `"${hit.title || hit.handle}" on this store is the copy of a product of ${other}`,
-          advice: `Give one of the two source products another handle and SKU, or disconnect ${other} if it shouldn't be copied from any more`,
+          // the same product in both source stores, or two that only share a handle
+          advice: sameTitle(hit, p) || skusOf(hit.variants).some((s) => skusOf(p.variants).includes(s))
+            ? `It is already kept up to date from ${other}, so this version was not copied. To take it from here instead, disconnect ${other}`
+            : `Give one of the two source products another handle and SKU, or disconnect ${other} if it shouldn't be copied from any more`,
         };
       }
       await links.save(p.id, hit.id, { unfinished: false, created: !!(await ctx.isCreatedItem?.(hit.id)) });
